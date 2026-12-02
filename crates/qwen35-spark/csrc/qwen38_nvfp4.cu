@@ -40,22 +40,13 @@ __global__ void pack_nvfp4_decode_weights(
     if ((lane & 1) == 0) tile.scales[lane / 2] = scales[offset];
 }
 
-__global__ void quantize_nvfp4_bf16(
-    const __nv_bfloat162* __restrict__ input,
-    uint32_t* __restrict__ values,
-    uint8_t* __restrict__ scales,
-    size_t input_elements,
+__device__ __forceinline__ void quantize_nvfp4_pairs(
+    const float2 (&pairs)[4],
+    float local_max,
+    size_t tid,
+    uint32_t* values,
+    uint8_t* scales,
     float input_scale_inverse) {
-    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (tid * 8 >= input_elements) return;
-
-    float2 pairs[4];
-    float local_max = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        pairs[i] = __bfloat1622float2(input[tid * 4 + i]);
-        local_max = fmaxf(local_max, fmaxf(fabsf(pairs[i].x), fabsf(pairs[i].y)));
-    }
     const float amax = fmaxf(local_max, __shfl_xor_sync(__activemask(), local_max, 1));
     const __nv_fp8_e4m3 scale((amax * reciprocal_ftz(6.0f)) * input_scale_inverse);
     const float rounded_scale = static_cast<float>(scale);
@@ -72,6 +63,54 @@ __global__ void quantize_nvfp4_bf16(
         data |= static_cast<uint32_t>(quantized.__x) << (8 * i);
     }
     values[tid] = data;
+}
+
+__global__ void quantize_nvfp4_bf16(
+    const __nv_bfloat162* __restrict__ input,
+    uint32_t* __restrict__ values,
+    uint8_t* __restrict__ scales,
+    size_t input_elements,
+    float input_scale_inverse) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid * 8 >= input_elements) return;
+
+    float2 pairs[4];
+    float local_max = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        pairs[i] = __bfloat1622float2(input[tid * 4 + i]);
+        local_max = fmaxf(local_max, fmaxf(fabsf(pairs[i].x), fabsf(pairs[i].y)));
+    }
+    quantize_nvfp4_pairs(pairs, local_max, tid, values, scales, input_scale_inverse);
+}
+
+__device__ __forceinline__ float swiglu_bf16(float gate, float up) {
+    // Preserve the configured vLLM path's BF16 boundaries at SiLU and multiply.
+    const float silu = __bfloat162float(__float2bfloat16_rn(__fdividef(gate, 1.0f + __expf(-gate))));
+    return __bfloat162float(__float2bfloat16_rn(silu * up));
+}
+
+__global__ void quantize_nvfp4_swiglu(
+    const __nv_bfloat162* __restrict__ gate_up,
+    uint32_t* __restrict__ values,
+    uint8_t* __restrict__ scales,
+    int width,
+    float input_scale_inverse) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width / 8) return;
+    const size_t tid = static_cast<size_t>(blockIdx.y) * (width / 8) + col;
+    const auto* gate = gate_up + static_cast<size_t>(blockIdx.y) * width + col * 4;
+    const auto* up = gate + width / 2;
+    float2 pairs[4];
+    float local_max = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 g = __bfloat1622float2(gate[i]);
+        const float2 u = __bfloat1622float2(up[i]);
+        pairs[i] = make_float2(swiglu_bf16(g.x, u.x), swiglu_bf16(g.y, u.y));
+        local_max = fmaxf(local_max, fmaxf(fabsf(pairs[i].x), fabsf(pairs[i].y)));
+    }
+    quantize_nvfp4_pairs(pairs, local_max, tid, values, scales, input_scale_inverse);
 }
 
 __device__ __forceinline__ void nvfp4_mma(
@@ -179,6 +218,18 @@ extern "C" int qwen38_nvfp4_quantize(
     quantize_nvfp4_bf16<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const __nv_bfloat162*>(input), reinterpret_cast<uint32_t*>(activation),
         scales, n, input_scale_inverse);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int qwen38_nvfp4_swiglu_quant(
+    const uint16_t* gate_up, uint8_t* activation, uint8_t* scales,
+    int m, int k, float input_scale_inverse, void* stream) {
+    if (m <= 0 || m > 16 || k <= 0 || k % K_TILE != 0) return -3;
+    constexpr int threads = 128;
+    const dim3 grid((k / 8 + threads - 1) / threads, m);
+    quantize_nvfp4_swiglu<<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const __nv_bfloat162*>(gate_up),
+        reinterpret_cast<uint32_t*>(activation), scales, k, input_scale_inverse);
     return static_cast<int>(cudaGetLastError());
 }
 

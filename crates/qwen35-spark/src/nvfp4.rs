@@ -32,6 +32,15 @@ unsafe extern "C" {
         input_scale_inverse: f32,
         stream: Qwen35Stream,
     ) -> i32;
+    fn qwen38_nvfp4_swiglu_quant(
+        gate_up: *const u16,
+        activation: *mut u8,
+        scales: *mut u8,
+        m: i32,
+        k: i32,
+        input_scale_inverse: f32,
+        stream: Qwen35Stream,
+    ) -> i32;
     fn qwen38_nvfp4_gemm(
         weight: *const u8,
         activation: *const u8,
@@ -167,8 +176,8 @@ impl Qwen38Checkpoint {
             k,
             weight: self.store.tensor_bytes(&weight_name)?,
             scales: self.store.tensor_bytes(&scale_name)?,
-            input_scale_inverse,
-            alpha,
+            input_scale,
+            weight_scale,
         })
     }
 
@@ -209,8 +218,8 @@ pub struct Nvfp4Projection<'a> {
     k: usize,
     weight: &'a [u8],
     scales: &'a [u8],
-    input_scale_inverse: f32,
-    alpha: f32,
+    input_scale: f32,
+    weight_scale: f32,
 }
 
 impl Nvfp4Projection<'_> {
@@ -246,36 +255,72 @@ impl Nvfp4Linear {
     /// # Errors
     /// Returns an error for a CUDA allocation, copy, or tiling failure.
     pub fn upload(weights: &Nvfp4Projection<'_>, stream: &Q35Stream) -> Result<Self> {
-        let mut raw = Q35Buf::alloc(weights.weight.len())?;
-        let mut scales = Q35Buf::alloc(weights.scales.len())?;
-        let packed_bytes = raw
-            .len()
-            .checked_add(scales.len())
+        Self::upload_parts(&[weights], stream)
+    }
+
+    fn upload_parts(parts: &[&Nvfp4Projection<'_>], stream: &Q35Stream) -> Result<Self> {
+        let largest = parts
+            .iter()
+            .max_by_key(|part| part.n)
+            .context("empty NVFP4 projection")?;
+        let k = largest.k;
+        ensure!(
+            parts.iter().all(|part| part.k == k),
+            "different NVFP4 input widths"
+        );
+        let n = parts
+            .iter()
+            .try_fold(0_usize, |n, part| n.checked_add(part.n))
+            .context("NVFP4 output width overflow")?;
+        let packed_bytes = n
+            .checked_mul(k / 2 + k / SCALE_GROUP)
             .context("NVFP4 packed size overflow")?;
-        let mut packed = Q35Buf::alloc(packed_bytes)?;
-        let n = i32::try_from(weights.n)?;
-        let k = i32::try_from(weights.k)?;
-        raw.copy_from_bytes_staged(weights.weight, stream)?;
-        scales.copy_from_bytes_staged(weights.scales, stream)?;
-        // SAFETY: Projection metadata guarantees CUDA tile alignment and buffer sizes.
-        let code = unsafe {
-            qwen38_nvfp4_pack(
-                raw.as_ptr(),
-                scales.as_ptr(),
-                packed.as_mut_ptr(),
-                n,
-                k,
-                stream.raw(),
-            )
-        };
-        check_cuda(code, "pack NVIDIA NVFP4 weights")?;
+        let columns = i32::try_from(k)?;
+        // ModelOpt folds the gate and up shards with a shared global scale
+        // while leaving each row's stored block-scale bytes intact.
+        let input_scale = parts
+            .iter()
+            .map(|part| part.input_scale)
+            .fold(0.0_f32, f32::max);
+        let weight_scale = parts
+            .iter()
+            .map(|part| part.weight_scale)
+            .fold(0.0_f32, f32::max);
+        let alpha = input_scale * weight_scale;
+        ensure!(
+            alpha.is_finite() && alpha > 0.0,
+            "invalid merged NVFP4 scales"
+        );
+        let mut raw = Q35Buf::alloc(largest.weight.len())?;
+        let mut scales = Q35Buf::alloc(largest.scales.len())?;
+        let mut packed = Q35Buf::<u8>::alloc(packed_bytes)?;
+        let mut offset = 0;
+        for part in parts {
+            let rows = i32::try_from(part.n)?;
+            raw.copy_from_bytes_staged(part.weight, stream)?;
+            scales.copy_from_bytes_staged(part.scales, stream)?;
+            // SAFETY: Each validated partition fits an aligned region of the
+            // packed allocation. Upload and packing run in order on this stream.
+            let code = unsafe {
+                qwen38_nvfp4_pack(
+                    raw.as_ptr(),
+                    scales.as_ptr(),
+                    packed.as_mut_ptr().wrapping_add(offset),
+                    rows,
+                    columns,
+                    stream.raw(),
+                )
+            };
+            check_cuda(code, "pack NVIDIA NVFP4 weights")?;
+            offset += part.weight.len() + part.scales.len();
+        }
         stream.sync()?;
         Ok(Self {
             packed,
-            n: weights.n,
-            k: weights.k,
-            input_scale_inverse: weights.input_scale_inverse,
-            alpha: weights.alpha,
+            n,
+            k,
+            input_scale_inverse: input_scale.recip(),
+            alpha,
         })
     }
 
@@ -291,21 +336,8 @@ impl Nvfp4Linear {
         scratch: &mut Nvfp4DecodeScratch,
         stream: &Q35Stream,
     ) -> Result<()> {
-        ensure!(
-            (1..=MAX_DECODE_ROWS).contains(&rows),
-            "NVFP4 decode requires 1..={MAX_DECODE_ROWS} rows"
-        );
-        ensure!(
-            input.len() >= rows * self.k
-                && output.len() >= rows * self.n
-                && scratch.activation.len() >= rows * self.k / 2
-                && scratch.scales.len() >= rows * self.k / SCALE_GROUP,
-            "NVFP4 decode buffer too small for {rows} rows of {} by {}",
-            self.n,
-            self.k
-        );
+        self.check_decode(input.len(), output.len(), rows, scratch)?;
         let m = i32::try_from(rows)?;
-        let n = i32::try_from(self.n)?;
         let k = i32::try_from(self.k)?;
         // SAFETY: All checked buffers belong to the initialized device; the
         // projection dimensions are aligned to the CUDA fragment geometry.
@@ -321,6 +353,41 @@ impl Nvfp4Linear {
             )
         };
         check_cuda(code, "quantize NVIDIA NVFP4 activations")?;
+        self.project(output, m, k, scratch, stream)
+    }
+
+    fn check_decode(
+        &self,
+        input_len: usize,
+        output_len: usize,
+        rows: usize,
+        scratch: &Nvfp4DecodeScratch,
+    ) -> Result<()> {
+        ensure!(
+            (1..=MAX_DECODE_ROWS).contains(&rows),
+            "NVFP4 decode requires 1..={MAX_DECODE_ROWS} rows"
+        );
+        ensure!(
+            input_len >= rows * self.k
+                && output_len >= rows * self.n
+                && scratch.activation.len() >= rows * self.k / 2
+                && scratch.scales.len() >= rows * self.k / SCALE_GROUP,
+            "NVFP4 decode buffer too small for {rows} rows of {} by {}",
+            self.n,
+            self.k
+        );
+        Ok(())
+    }
+
+    fn project(
+        &self,
+        output: &mut Q35Buf<u16>,
+        m: i32,
+        k: i32,
+        scratch: &Nvfp4DecodeScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let n = i32::try_from(self.n)?;
         // SAFETY: The preceding launch produces the exact packed activation range on this stream.
         let code = unsafe {
             qwen38_nvfp4_gemm(
@@ -364,6 +431,103 @@ impl Nvfp4DecodeScratch {
         Ok(Self {
             activation: Q35Buf::alloc(elements / 2)?,
             scales: Q35Buf::alloc(elements / SCALE_GROUP)?,
+        })
+    }
+}
+
+/// Resident NVIDIA Qwen feed-forward block with a merged gate and up projection.
+#[derive(Debug)]
+pub struct Nvfp4Mlp {
+    gate_up: Nvfp4Linear,
+    down: Nvfp4Linear,
+}
+
+impl Nvfp4Mlp {
+    /// Upload the three projections from a validated text layer to the initialized GB10.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid layer or a device allocation, copy, or tiling failure.
+    pub fn upload(checkpoint: &Qwen38Checkpoint, layer: usize, stream: &Q35Stream) -> Result<Self> {
+        ensure!(
+            layer < qwen35::NUM_TRUNK_LAYERS,
+            "invalid Qwen layer {layer}"
+        );
+        let prefix = format!("model.language_model.layers.{layer}.mlp");
+        let gate = checkpoint.projection(&format!("{prefix}.gate_proj"))?;
+        let up = checkpoint.projection(&format!("{prefix}.up_proj"))?;
+        let down = checkpoint.projection(&format!("{prefix}.down_proj"))?;
+        Ok(Self {
+            gate_up: Nvfp4Linear::upload_parts(&[&gate, &up], stream)?,
+            down: Nvfp4Linear::upload(&down, stream)?,
+        })
+    }
+
+    /// Apply the full feed-forward block to one through sixteen BF16 rows.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible row or buffer sizes or a failed CUDA launch.
+    pub fn decode(
+        &self,
+        input: &Q35Buf<u16>,
+        output: &mut Q35Buf<u16>,
+        rows: usize,
+        scratch: &mut Nvfp4MlpScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        self.down.check_decode(
+            scratch.gate_up.len() / 2,
+            output.len(),
+            rows,
+            &scratch.projection,
+        )?;
+        self.gate_up.decode(
+            input,
+            &mut scratch.gate_up,
+            rows,
+            &mut scratch.projection,
+            stream,
+        )?;
+        let m = i32::try_from(rows)?;
+        let k = i32::try_from(self.down.k)?;
+        // SAFETY: The checked buffers span the two BF16 inputs per output.
+        // The merged gate/up projection precedes this quantizer on the same stream.
+        let code = unsafe {
+            qwen38_nvfp4_swiglu_quant(
+                scratch.gate_up.as_ptr(),
+                scratch.projection.activation.as_mut_ptr(),
+                scratch.projection.scales.as_mut_ptr(),
+                m,
+                k,
+                self.down.input_scale_inverse,
+                stream.raw(),
+            )
+        };
+        check_cuda(
+            code,
+            "activate and quantize NVIDIA NVFP4 feed-forward inputs",
+        )?;
+        self.down.project(output, m, k, &scratch.projection, stream)
+    }
+}
+
+/// Reusable merged BF16 projections and packed activation buffers for the feed-forward block.
+#[derive(Debug)]
+pub struct Nvfp4MlpScratch {
+    gate_up: Q35Buf<u16>,
+    projection: Nvfp4DecodeScratch,
+}
+
+impl Nvfp4MlpScratch {
+    /// Allocate scratch for up to the specified number of decode rows.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid row count or a device allocation failure.
+    pub fn alloc(rows: usize) -> Result<Self> {
+        let width = qwen35::FFN_INTERMEDIATE_SIZE;
+        let projection = Nvfp4DecodeScratch::alloc(rows, width)?;
+        Ok(Self {
+            gate_up: Q35Buf::alloc(rows * 2 * width)?,
+            projection,
         })
     }
 }

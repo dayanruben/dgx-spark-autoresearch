@@ -1,5 +1,41 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 NVIDIA NVFP4 feed-forward cycle
+
+The native feed-forward block merges gate and up weights at upload. Decode
+uses one input quantizer and one gate/up projection. The fused CUDA kernel
+rounds SiLU and the product to BF16 as in the configured vLLM reference,
+packs the result into E2M1 and UE4M3 scale bytes, and feeds the down projection.
+The block reuses its activation scratch across both quantizers. The experimental
+vLLM activation-quantization fusion changed 557,819 BF16 output words on the same
+fixture matrix and was timed as a separate control.
+
+Both implementations used snapshot `dbb8f445` on GB10 with CUDA 13.0.88 and
+about 118 GiB available before the cycle. The configured reference used the
+NVIDIA Sync image `0.30.1rc1.dev565+g8e58ac22a.d20261002`, BF16 SiLU and multiply,
+and its FlashInfer CUTLASS FP4 projections. The table reports GPU-event medians
+for the whole feed-forward block in µs. The samples interleaved six orderings
+of warm 24-operation CUDA graphs. Input batches were 1, 4, 9, and 16 rows.
+
+| Layer | Native µs at 1 / 4 / 9 / 16 rows | Configured vLLM µs | Fused vLLM control µs |
+| --- | --- | --- | --- |
+| 0 | 654.6 / 652.9 / 666.2 / 665.0 | 675.5 / 681.8 / 688.3 / 702.6 | 679.8 / 674.5 / 687.8 / 686.9 |
+| 3 | 624.3 / 612.6 / 644.5 / 654.2 | 683.3 / 676.9 / 689.3 / 692.2 | 685.9 / 669.4 / 683.9 / 683.0 |
+
+Latency was 3.1–9.5% lower than the configured reference. BF16 gate/up outputs,
+down-projection E2M1 activation and scale bytes, and all 11,141,120 final BF16
+values matched in 256 cases across every text layer. The stress cycle used
+one- and sixteen-row inputs with both deterministic and wider-range fixtures.
+The Rust real-weight tests matched reference digests in eager and graph execution.
+
+The fused quantizer used 33 registers with zero spills. Strict Clippy and 21
+library tests passed. The SM121a static audit covered 260 kernels across 10
+translation units. Hardware counters were unavailable to the benchmark user.
+Raw files are `nvfp4-mlp-integrated.json` and `nvfp4-mlp-stress.json` under
+`results/autoresearch-nvfp4-20261202/`. The timing and stress receipts are
+`cycle-20261202-193418.json` and `cycle-20261202-193436.json`. The Rust
+real-weight receipt is `cycle-20261202-193753.json`.
+
 ## 2026-12-02 NVIDIA FP8 attention projection cycle
 
 The Rust checkpoint loader validates the 208 FP8 weight tensors for the input

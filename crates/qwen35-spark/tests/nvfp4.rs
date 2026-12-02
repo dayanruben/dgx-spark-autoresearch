@@ -3,9 +3,10 @@
 use std::path::Path;
 
 use anyhow::{Result, ensure};
+use ds_config::qwen35::HIDDEN_SIZE;
 use qwen35_spark::{
     cuda::{Q35Buf, Q35Device, Q35Graph, Q35Stream},
-    nvfp4::{Nvfp4DecodeScratch, Nvfp4Linear, Qwen38Checkpoint},
+    nvfp4::{Nvfp4DecodeScratch, Nvfp4Linear, Nvfp4Mlp, Nvfp4MlpScratch, Qwen38Checkpoint},
 };
 
 fn activation_bits(i: usize) -> u16 {
@@ -21,6 +22,46 @@ fn word_digest(words: &[u16]) -> u64 {
     words.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &word| {
         (hash ^ u64::from(word)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+fn check_feed_forward(checkpoint: &Qwen38Checkpoint, stream: &Q35Stream) -> Result<()> {
+    let mut scratch = Nvfp4MlpScratch::alloc(16)?;
+    // Pinned vLLM digests from scripts/bench_qwen_nvfp4_mlp.py at dbb8f445.
+    for (layer, expected) in [
+        (0, [0xf62c_0675_628b_d625, 0xfc4c_a7f9_401c_07a4]),
+        (3, [0xbba7_b224_adb0_f1fe, 0x7dbb_a83b_8232_e95a]),
+    ] {
+        let mlp = Nvfp4Mlp::upload(checkpoint, layer, stream)?;
+        for (rows, expected) in [1, 16].into_iter().zip(expected) {
+            let elements = rows * HIDDEN_SIZE;
+            let host_input: Vec<_> = (0..elements).map(activation_bits).collect();
+            let mut input = Q35Buf::alloc(elements)?;
+            let mut output = Q35Buf::alloc(elements)?;
+            let mut host_output = vec![0; elements];
+            input.copy_from_host(&host_input, stream)?;
+            mlp.decode(&input, &mut output, rows, &mut scratch, stream)?;
+            output.copy_to_host(&mut host_output, stream)?;
+            stream.sync()?;
+            ensure!(
+                word_digest(&host_output) == expected,
+                "feed-forward layer {layer} eager digest differed at {rows} rows"
+            );
+
+            output.zero(stream)?;
+            stream.sync()?;
+            Q35Graph::begin_capture(stream)?;
+            mlp.decode(&input, &mut output, rows, &mut scratch, stream)?;
+            let graph = Q35Graph::end_capture(stream)?;
+            graph.launch(stream)?;
+            output.copy_to_host(&mut host_output, stream)?;
+            stream.sync()?;
+            ensure!(
+                word_digest(&host_output) == expected,
+                "feed-forward layer {layer} graph digest differed at {rows} rows"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -71,5 +112,5 @@ fn pinned_nvfp4_projection_matches_vllm() -> Result<()> {
             "graph rows={rows} returned {replay:016x}, expected {expected:016x}"
         );
     }
-    Ok(())
+    check_feed_forward(&checkpoint, &stream)
 }
