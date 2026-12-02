@@ -26,7 +26,7 @@ export const DetailAction = actionRef<string, ReceiptDetail>('results', 'detail'
 export const KIND_LABEL: Record<ReceiptKind, string> = {
   full_model: 'Full model',
   baseline: 'Historical baseline',
-  probe: 'SM103 Probe',
+  probe: 'Kernel probe',
   agent_eval: 'Agent eval',
   verification: 'Verification',
   failed: 'Failed',
@@ -46,7 +46,7 @@ export const pointAt = (sweep: ConcurrencyPoint[], c: number) => sweep.find((p) 
 
 const KIND_NOTICE: Partial<Record<ReceiptKind, string>> = {
   baseline: 'Historical reported baseline — not newly validated for correctness, quality, or full context.',
-  probe: 'SM103 kernel / layer-0 probe — not real full-model end-to-end throughput.',
+  probe: 'Kernel / layer-0 probe — not real full-model end-to-end throughput.',
   verification: 'Setup / path verification only — inference throughput was not measured.',
 }
 
@@ -70,8 +70,8 @@ export function ReceiptInspector(props: { file: string; receipt: ReceiptSummary 
             {props.file}
             <Show when={r()?.timestampMs}>{(ms) => ` · ${formatAgo(ms(), undefined, { ago: true })}`}</Show>
             {r()?.elapsedSeconds != null ? ` · ${formatDuration(r()!.elapsedSeconds! * 1000)}` : ''}
-            {r()?.gb300FreeGib != null
-              ? ` · HBM ${r()!.gb300FreeGib!.toFixed(1)}${r()!.gb300TotalGib != null ? `/${r()!.gb300TotalGib!.toFixed(1)}` : ''} GiB free`
+            {r()?.memoryAvailableGib != null
+              ? ` · ${r()!.memoryKind === 'hbm' ? 'HBM' : r()!.memoryKind === 'unified' ? 'Unified memory' : 'Memory'} ${r()!.memoryAvailableGib!.toFixed(1)}${r()!.memoryTotalGib != null ? `/${r()!.memoryTotalGib!.toFixed(1)}` : ''} GiB available`
               : ''}
           </p>
         </div>

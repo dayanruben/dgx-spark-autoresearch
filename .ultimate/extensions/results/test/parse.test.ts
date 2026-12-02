@@ -49,6 +49,7 @@ test('classifies Probe separately from real full-model Gb300 cycles', () => {
   assert.equal(probe.realModelSweep.length, 0)
   assert.equal(probe.hasProbeApi, true)
   assert.equal(probe.probeLayer0.length, 1)
+  assert.equal(probe.memoryKind, 'hbm')
 
   const full = parseReceipt(
     'cycle-20261128-160000.json',
@@ -70,6 +71,27 @@ test('classifies Probe separately from real full-model Gb300 cycles', () => {
   assert.equal(full.coherence, 'passed')
   assert.equal(full.realModelSweep.length, 2)
   assert.equal(full.realModelSweep[1].aggregateE2eTps, 410.0)
+})
+
+test('reads the measured Spark comparison and identifies unified memory in both cycle schemas', async () => {
+  const summary = await readResultsSummary(new URL('../../../../', import.meta.url).pathname)
+  assert.equal(summary.sparkComparison?.file, 'spark-20261202.json')
+  assert.equal(summary.sparkComparison?.rows.length, 6)
+  const native = summary.sparkComparison?.rows.find((r) => r.engine.startsWith('Rust') && r.concurrency === 4)
+  assert.equal(native?.aggregateE2eTps.toFixed(2), '13.26')
+
+  const compute_gpu_uuid = 'GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225'
+  const v2 = parseReceipt('cycle-v2.json', JSON.stringify({
+    hardware: { compute_gpu_uuid }, gb300_free_gib: 115, gb300_total_gib: 121.69,
+  }), 1000).receipt
+  const v3 = parseReceipt('cycle-v3.json', JSON.stringify({
+    hardware: { compute_gpu_uuid, memory_kind: 'unified', memory_available_gib: 115, memory_total_gib: 121.69 },
+  }), 1000).receipt
+  for (const receipt of [v2, v3]) {
+    assert.equal(receipt.memoryKind, 'unified')
+    assert.equal(receipt.memoryAvailableGib, 115)
+    assert.equal(receipt.memoryTotalGib, 121.69)
+  }
 })
 
 test('classifies agent_eval, verification, failed, and malformed receipts', () => {
@@ -201,7 +223,7 @@ test('rejects modeless sweeps as full_model, parses fixed-UUID gpu_state, and fl
     }),
     9000,
   ).receipt
-  assert.ok(modelPath.gb300FreeGib !== null && Math.abs(modelPath.gb300FreeGib - 2597 / 1024) < 0.01)
+  assert.ok(modelPath.memoryAvailableGib !== null && Math.abs(modelPath.memoryAvailableGib - 2597 / 1024) < 0.01)
 
   const partial = parseReceipt(
     'cycle-partial.json',

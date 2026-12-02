@@ -52,8 +52,9 @@ export type ReceiptSummary = {
   timestampMs: number | null
   timestampText: string | null
   elapsedSeconds: number | null
-  gb300FreeGib: number | null
-  gb300TotalGib: number | null
+  memoryAvailableGib: number | null
+  memoryTotalGib: number | null
+  memoryKind: 'unified' | 'hbm' | null
   /** Populated only for real full-model runs (`full_model` / `baseline`), never Probe/Mock. */
   realModelSweep: ConcurrencyPoint[]
   probeLayer0: ProbeLayer0Point[]
@@ -74,10 +75,17 @@ export type LatestMd = {
   kindHint: string
 }
 
+export type SparkComparison = {
+  file: string
+  model: string
+  rows: { engine: string; concurrency: number; aggregateE2eTps: number }[]
+}
+
 export type ResultsSummary = {
   resultsDir: string
   scannedAtMs: number
   baselines: BaselineEntry[]
+  sparkComparison: SparkComparison | null
   latestRealModel: ReceiptSummary | null
   latestAgentEval: ReceiptSummary | null
   latestProbe: ReceiptSummary | null

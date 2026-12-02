@@ -3,7 +3,6 @@ import {
   FileTextIcon,
   GaugeIcon,
   RefreshCwIcon,
-  TriangleAlertIcon,
 } from '@lucide/solid'
 import { createMemo, For, Show } from 'solid-js'
 import { Button } from '@/components/ui/button.solid.tsx'
@@ -44,7 +43,7 @@ const FILTERS = [
   { value: 'all', label: 'All', aria: 'Show all receipts' },
   { value: 'full_model', label: 'Full', aria: 'Show full-model receipts' },
   { value: 'baseline', label: 'Base', aria: 'Show historical baselines' },
-  { value: 'probe', label: 'Probe', aria: 'Show SM103 probes' },
+  { value: 'probe', label: 'Probe', aria: 'Show kernel probes' },
   { value: 'agent_eval', label: 'Eval', aria: 'Show agent evaluations' },
   { value: 'issues', label: 'Issues', aria: 'Show failed, timeout, or malformed receipts' },
 ] as const
@@ -117,11 +116,11 @@ function QueueStatusBanner(props: { queue: QueueBannerSummary }) {
 
   return (
     <div
-      aria-label="GB300 benchmark queue status"
+      aria-label="Legacy upstream GB300 benchmark queue status"
       class="flex min-w-0 max-w-full flex-col gap-1 rounded-md border border-border/70 bg-card px-3 py-1.5 text-[11px] sm:flex-row sm:items-center sm:justify-between sm:gap-x-3"
     >
       <div class="flex min-w-0 items-center gap-2">
-        <span class="shrink-0 font-medium text-foreground">GB300 queue</span>
+        <span class="shrink-0 font-medium text-foreground">Legacy GB300 queue</span>
         <span class={cn('shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px]', badge().cls)}>
           {badge().label}
         </span>
@@ -164,7 +163,7 @@ function ResultsSurface() {
     const file = selectedFile()
     return file ? receipts().find((r) => r.file === file) : undefined
   })
-  const latestHbm = createMemo(() => receipts().find((r) => r.gb300FreeGib !== null) ?? null)
+  const latestUnifiedMemory = createMemo(() => receipts().find((r) => r.memoryKind === 'unified' && r.memoryAvailableGib !== null) ?? null)
   const activeBlockers = createMemo(() => {
     const d = summary.data()
     if (!d) return [] as string[]
@@ -282,22 +281,37 @@ function ResultsSurface() {
           <div class="mx-auto min-w-0 max-w-4xl space-y-5">
             <section class="space-y-3">
               <div class="flex flex-wrap items-baseline justify-between gap-2">
-                <h1 class="text-[15px] font-medium text-foreground">DeepSeek-V4.1-Flash-1017 · GB300 Results</h1>
-                <span class="font-mono text-[11px] text-muted-foreground">Read-only · C=1, 4, 6, 8 full-model TPS</span>
+                <h1 class="text-[15px] font-medium text-foreground">DGX Spark benchmark results</h1>
+                <span class="font-mono text-[11px] text-muted-foreground">Measured throughput and validation receipts</span>
               </div>
 
               <Show when={!queueStatus.error() && queueStatus.data()}>
                 {(q) => <QueueStatusBanner queue={q()} />}
               </Show>
 
-              <Show when={summary.data() && !summary.data()!.latestRealModel}>
-                <div class="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[12px] text-warning">
-                  <TriangleAlertIcon class="mt-0.5 size-3.5 shrink-0" />
-                  <span>
-                    No new real full-model cycle yet. SM103 Probe, Mock, worktree-setup, and terminal-bench
-                    smoke receipts are never counted as real full-model TPS.
-                  </span>
-                </div>
+              <Show when={summary.data()?.sparkComparison}>
+                {(comparison) => (
+                  <div class="overflow-x-auto rounded-md border border-border/70 bg-card p-3">
+                    <h2 class="text-[13px] font-medium text-foreground">Matched Qwen coding workload</h2>
+                    <p class="mb-2 text-[11px] text-muted-foreground">{comparison().model} · {comparison().file}</p>
+                    <table class="w-full text-left text-[12px]">
+                      <thead class="text-muted-foreground">
+                        <tr><th>Engine</th><th>Clients</th><th>End-to-end tok/s</th></tr>
+                      </thead>
+                      <tbody>
+                        <For each={comparison().rows} keyed={(row) => `${row.engine}:${row.concurrency}`}>
+                          {(row) => (
+                            <tr class="border-t border-border/60">
+                              <td class="py-1.5">{row().engine}</td>
+                              <td>{row().concurrency}</td>
+                              <td>{row().aggregateE2eTps.toFixed(2)}</td>
+                            </tr>
+                          )}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </Show>
 
               <Show
@@ -380,14 +394,14 @@ function ResultsSurface() {
                   </div>
                 </div>
                 <div class="rounded-md border border-border/70 bg-card px-3 py-2">
-                  <div class="text-[11px] text-muted-foreground">GB300 HBM (last recorded)</div>
+                  <div class="text-[11px] text-muted-foreground">GB10 unified memory (last recorded)</div>
                   <div class="mt-0.5 font-mono text-[12px] text-foreground">
-                    <Show when={latestHbm()} fallback="not recorded">
+                    <Show when={latestUnifiedMemory()} fallback="not recorded">
                       {(h) => (
                         <>
                           <div>
-                            {h().gb300FreeGib!.toFixed(1)}
-                            {h().gb300TotalGib != null ? ` / ${h().gb300TotalGib!.toFixed(1)}` : ''} GiB free
+                            {h().memoryAvailableGib!.toFixed(1)}
+                            {h().memoryTotalGib != null ? ` / ${h().memoryTotalGib!.toFixed(1)}` : ''} GiB available
                           </div>
                           <div class="truncate text-[10px] text-muted-foreground">
                             {h().file}
@@ -476,7 +490,7 @@ export default defineWebExtension({
       title: 'Results',
       order: 20,
       icon: GaugeIcon,
-      description: 'DeepSeek-V4.1-Flash GB300 autoresearch throughput, baselines, and receipts',
+      description: 'DGX Spark inference throughput, comparisons, and validation receipts',
       component: ResultsSurface,
     },
   ],

@@ -12,13 +12,21 @@ import type {
   ReceiptStatus,
   ReceiptSummary,
   ResultsSummary,
+  SparkComparison,
 } from './types.shared.ts'
 
 const SAFE_JSON_FILE = /^[A-Za-z0-9._-]+\.json$/
 const MAX_DETAIL_BYTES = 256 * 1024
+const GB10_UUID = 'GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225'
 const GB300_UUID = 'GPU-266a22fe-380a-3200-afa4-40faf996ff4a'
 const HISTORICAL_BASELINE_NOTE =
   'Historical reported baseline — not newly validated for correctness, quality, or full context.'
+const SPARK_ENGINES = new Map([
+  ['qwen', 'Rust SM121 · four slots'],
+  ['none', 'llama.cpp without MTP · one slot'],
+  ['none-parallel4', 'llama.cpp without MTP · four slots'],
+  ['mtp', 'llama.cpp with MTP · one slot'],
+])
 
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
@@ -57,25 +65,29 @@ function parseTimestamp(d: Record<string, unknown>, file: string, mtimeMs: numbe
   return { ms: mtimeMs, text: new Date(mtimeMs).toISOString() }
 }
 
-function extractGb300Hbm(d: Record<string, unknown>): { freeGib: number | null; totalGib: number | null } {
-  const free = num(d.gb300_free_gib)
-  const total = num(d.gb300_total_gib)
-  if (free !== null || total !== null) return { freeGib: free, totalGib: total }
-  const gpuState = str(d.gpu_state)
-  if (gpuState) {
-    for (const line of gpuState.split('\n')) {
-      if (!line.includes(GB300_UUID)) continue
-      const m = /(\d+(?:\.\d+)?)\s*MiB,\s*(\d+(?:\.\d+)?)\s*MiB/.exec(line)
-      if (m) {
-        const freeMib = Number(m[1])
-        const usedMib = Number(m[2])
-        if (Number.isFinite(freeMib) && Number.isFinite(usedMib)) {
-          return { freeGib: freeMib / 1024, totalGib: (freeMib + usedMib) / 1024 }
-        }
-      }
+function extractMemory(d: Record<string, unknown>): Pick<
+  ReceiptSummary, 'memoryAvailableGib' | 'memoryTotalGib' | 'memoryKind'
+> {
+  const hardware = rec(d.hardware)
+  const hasLegacyFields = num(d.gb300_free_gib) !== null || num(d.gb300_total_gib) !== null
+  const memoryKind = hardware?.memory_kind === 'unified' || hardware?.compute_gpu_uuid === GB10_UUID
+    ? 'unified'
+    : hardware?.compute_gpu_uuid === GB300_UUID || hasLegacyFields ? 'hbm' : null
+  const memoryAvailableGib = num(d.memory_available_gib) ?? num(hardware?.memory_available_gib) ?? num(d.gb300_free_gib)
+  const memoryTotalGib = num(d.memory_total_gib) ?? num(hardware?.memory_total_gib) ?? num(d.gb300_total_gib)
+  if (memoryAvailableGib !== null || memoryTotalGib !== null) {
+    return { memoryAvailableGib, memoryTotalGib, memoryKind }
+  }
+  for (const line of (str(d.gpu_state) ?? '').split('\n')) {
+    if (!line.includes(GB300_UUID)) continue
+    const m = /(\d+(?:\.\d+)?)\s*MiB,\s*(\d+(?:\.\d+)?)\s*MiB/.exec(line)
+    if (m) {
+      const freeMib = Number(m[1])
+      const usedMib = Number(m[2])
+      return { memoryAvailableGib: freeMib / 1024, memoryTotalGib: (freeMib + usedMib) / 1024, memoryKind: 'hbm' }
     }
   }
-  return { freeGib: null, totalGib: null }
+  return { memoryAvailableGib: null, memoryTotalGib: null, memoryKind }
 }
 
 function extractSweep(rows: unknown): ConcurrencyPoint[] {
@@ -96,6 +108,25 @@ function extractSweep(rows: unknown): ConcurrencyPoint[] {
     })
   }
   return out.sort((a, b) => a.concurrency - b.concurrency)
+}
+
+function readSparkComparison(file: string, raw: string): SparkComparison | null {
+  const report = rec(JSON.parse(raw))
+  const model = str(rec(report?.checkpoint)?.name)
+  if (!model || rec(report?.hardware)?.gpu_uuid !== GB10_UUID || !Array.isArray(report?.matched_benchmarks)) {
+    return null
+  }
+  const rows: SparkComparison['rows'] = []
+  for (const entry of report.matched_benchmarks) {
+    const run = rec(entry)
+    const engine = SPARK_ENGINES.get(str(run?.label) ?? '')
+    const concurrency = num(run?.concurrency)
+    const aggregateE2eTps = num(run?.aggregate_end_to_end_tps)
+    if (engine && concurrency !== null && aggregateE2eTps !== null) {
+      rows.push({ engine, concurrency, aggregateE2eTps })
+    }
+  }
+  return rows.length ? { file, model, rows } : null
 }
 
 function extractKernels(rows: unknown): KernelPoint[] {
@@ -157,8 +188,9 @@ export function parseReceipt(
         timestampMs: mtimeMs,
         timestampText: new Date(mtimeMs).toISOString(),
         elapsedSeconds: null,
-        gb300FreeGib: null,
-        gb300TotalGib: null,
+        memoryAvailableGib: null,
+        memoryTotalGib: null,
+        memoryKind: null,
         realModelSweep: [],
         probeLayer0: [],
         kernels: [],
@@ -183,8 +215,9 @@ export function parseReceipt(
         timestampMs: mtimeMs,
         timestampText: new Date(mtimeMs).toISOString(),
         elapsedSeconds: null,
-        gb300FreeGib: null,
-        gb300TotalGib: null,
+        memoryAvailableGib: null,
+        memoryTotalGib: null,
+        memoryKind: null,
         realModelSweep: [],
         probeLayer0: [],
         kernels: [],
@@ -200,7 +233,7 @@ export function parseReceipt(
 
   const ts = parseTimestamp(d, file, mtimeMs)
   const elapsedSeconds = num(d.elapsed_seconds)
-  const { freeGib: gb300FreeGib, totalGib: gb300TotalGib } = extractGb300Hbm(d)
+  const memory = extractMemory(d)
   const contextKvValidation = extractContextKv(d)
 
   // 1. Historical baseline sweep (`baseline-*.json`)
@@ -228,8 +261,7 @@ export function parseReceipt(
         timestampMs: ts.ms,
         timestampText: ts.text,
         elapsedSeconds,
-        gb300FreeGib,
-        gb300TotalGib,
+        ...memory,
         realModelSweep: sweep,
         probeLayer0: [],
         kernels: [],
@@ -276,8 +308,7 @@ export function parseReceipt(
         timestampMs: ts.ms,
         timestampText: ts.text,
         elapsedSeconds,
-        gb300FreeGib,
-        gb300TotalGib,
+        ...memory,
         realModelSweep: [],
         probeLayer0: [],
         kernels: [],
@@ -313,8 +344,7 @@ export function parseReceipt(
         timestampMs: ts.ms,
         timestampText: ts.text,
         elapsedSeconds,
-        gb300FreeGib,
-        gb300TotalGib,
+        ...memory,
         realModelSweep: [],
         probeLayer0: [],
         kernels: [],
@@ -340,8 +370,7 @@ export function parseReceipt(
         timestampMs: ts.ms,
         timestampText: ts.text,
         elapsedSeconds,
-        gb300FreeGib,
-        gb300TotalGib,
+        ...memory,
         realModelSweep: [],
         probeLayer0: [],
         kernels: [],
@@ -419,12 +448,11 @@ export function parseReceipt(
             ? `${mode} kernel-only (no inference)`
             : isMock
               ? 'Mock cycle (not real-model)'
-              : `SM103 Probe${hasProbeApi ? ' + mock API' : ''}`,
+              : `Kernel probe${hasProbeApi ? ' + mock API' : ''}`,
         timestampMs: ts.ms,
         timestampText: ts.text,
         elapsedSeconds,
-        gb300FreeGib,
-        gb300TotalGib,
+        ...memory,
         realModelSweep,
         probeLayer0,
         kernels,
@@ -448,8 +476,7 @@ export function parseReceipt(
       timestampMs: ts.ms,
       timestampText: ts.text,
       elapsedSeconds,
-      gb300FreeGib,
-      gb300TotalGib,
+      ...memory,
       realModelSweep: [],
       probeLayer0: [],
       kernels: [],
@@ -485,7 +512,7 @@ function classifyLatestMd(text: string, mtimeMs: number): LatestMd {
     if (m === 'mock') {
       return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Mock mode (not real-model)' }
     }
-    return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'SM103 Probe (not full-model)' }
+    return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Kernel probe (not full-model)' }
   }
   const lower = head.toLowerCase()
   if (lower.includes('worktree setup')) {
@@ -563,6 +590,7 @@ export async function readResultsSummary(projectRoot: string): Promise<ResultsSu
   }
   const baselines: BaselineEntry[] = []
   const receipts: ReceiptSummary[] = []
+  const sparkComparisons: SparkComparison[] = []
   let latestMd: LatestMd | null = null
 
   await withPinnedResultsDir(projectRoot, async (pinnedDir) => {
@@ -617,7 +645,15 @@ export async function readResultsSummary(projectRoot: string): Promise<ResultsSu
       jsonFiles.map(async (file) => {
         try {
           const { buf, mtimeMs } = await readRegularNoFollow(pinnedDir, file)
-          const { receipt, baseline } = parseReceipt(file, buf.toString('utf8'), mtimeMs)
+          const raw = buf.toString('utf8')
+          if (/^spark-\d{8}\.json$/.test(file)) {
+            const comparison = readSparkComparison(file, raw)
+            if (comparison) {
+              sparkComparisons.push(comparison)
+              return
+            }
+          }
+          const { receipt, baseline } = parseReceipt(file, raw, mtimeMs)
           const sidecarFailure = failedSidecarByReceipt.get(file)
           if (sidecarFailure) {
             receipt.status = 'fail'
@@ -641,8 +677,9 @@ export async function readResultsSummary(projectRoot: string): Promise<ResultsSu
             timestampMs: null,
             timestampText: null,
             elapsedSeconds: null,
-            gb300FreeGib: null,
-            gb300TotalGib: null,
+            memoryAvailableGib: null,
+            memoryTotalGib: null,
+            memoryKind: null,
             realModelSweep: [],
             probeLayer0: [],
             kernels: [],
@@ -676,6 +713,7 @@ export async function readResultsSummary(projectRoot: string): Promise<ResultsSu
     resultsDir,
     scannedAtMs: Date.now(),
     baselines,
+    sparkComparison: sparkComparisons.sort((a, b) => b.file.localeCompare(a.file))[0] ?? null,
     latestRealModel: receipts.find((r) => r.kind === 'full_model' && r.realModelSweep.length > 0) ?? null,
     latestAgentEval: receipts.find((r) => r.kind === 'agent_eval') ?? null,
     latestProbe: receipts.find((r) => r.kind === 'probe') ?? null,
