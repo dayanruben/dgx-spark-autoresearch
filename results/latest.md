@@ -1,6 +1,7 @@
 # DGX Spark validation and comparison
 
-Measured on `spark-slx` at inference source revision `80f3577` with Rust
+Measured on NVIDIA DGX Spark GB10 (`spark-slx`) at inference source revision
+`80f3577` with Rust
 1.100.0, CUDA 13.0.88, and the installed Qwen3.8-3.6-27B-blend Q5_K_M GGUF.
 Reference binary from llama.cpp revision `f3586e66bc916d672773d4a6505513ba91a3595c`.
 Each test and benchmark ran in a separate cycle capped at 300 seconds.
@@ -59,3 +60,5 @@ inference services were inactive before and after the measured work.
 
 The generic `--command` wrapper records exits and wall-clock caps. The raw
 evidence links its receipts to the model-level and static-audit measurements.
+The embedded cycle receipts use Spark unified-memory fields and the observed
+`qwen-blend.service` status. The original wrapper schema version is recorded.
