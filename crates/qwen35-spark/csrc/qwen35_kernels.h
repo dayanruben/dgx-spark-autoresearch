@@ -24,6 +24,8 @@ int qwen35_cuda_malloc(void** out_ptr, size_t bytes);
 int qwen35_cuda_free(void* ptr);
 int qwen35_cuda_memset(void* ptr, int value, size_t bytes, qwen35_stream_t stream);
 int qwen35_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes, qwen35_stream_t stream);
+int qwen35_cuda_memcpy_h2d_staged(void* dst, const void* src, size_t bytes, qwen35_stream_t stream);
+int qwen35_cuda_release_upload_staging(void);
 int qwen35_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes, qwen35_stream_t stream);
 int qwen35_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, qwen35_stream_t stream);
 int qwen35_cuda_stream_create(qwen35_stream_t* out_stream);
@@ -168,6 +170,29 @@ int qwen35_rmsnorm_f32(
     float eps,
     qwen35_stream_t stream);
 
+// Fused RMSNorm + Q8_1_F32 quantization (eliminates intermediate FP32 global write/read).
+// Requires d % 32 == 0.
+int qwen35_rmsnorm_q8_1_f32(
+    const float* x,
+    const float* weight,
+    void* out_q8_1,
+    int m,
+    int d,
+    float eps,
+    qwen35_stream_t stream);
+
+// Fused residual add (x_inout += residual) + RMSNorm + Q8_1_F32 quantization.
+// Requires d % 32 == 0.
+int qwen35_residual_add_rmsnorm_q8_1_f32(
+    float* x_inout,
+    const float* residual,
+    const float* weight,
+    void* out_q8_1,
+    int m,
+    int d,
+    float eps,
+    qwen35_stream_t stream);
+
 // 4-tap depthwise causal Conv1D + SiLU over c channels (c=10240).
 //   x:          [m, c] FP32 row-major
 //   weight:     [c, 4] FP32 (GGUF dims (4, c): tap 0=oldest t-3, 1=t-2, 2=t-1, 3=current t)
@@ -233,6 +258,18 @@ int qwen35_gated_rmsnorm_silu_f32(
     const float* weight,
     const float* z,
     float* out,
+    int m,
+    int n_heads,
+    int head_dim,
+    float eps,
+    qwen35_stream_t stream);
+
+// Fused per-head gated RMSNorm * silu(z) + direct Q8_1_F32 quantization (head_dim == 128).
+int qwen35_gated_rmsnorm_silu_q8_1_f32(
+    const float* x,
+    const float* weight,
+    const float* z,
+    void* out_q8_1,
     int m,
     int n_heads,
     int head_dim,

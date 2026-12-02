@@ -20,12 +20,13 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::cuda::{
     FullAttnRopeParams, Q35Buf, Q35Device, Q35Graph, Q35Stream, argmax_row_f32,
-    causal_conv1d_silu_f32, causal_conv1d_silu_row_f32, gated_delta_net_packed_f32,
-    gated_delta_net_packed_row_f32, gated_rmsnorm_silu_f32, gdn_prep_packed_f32, gemm_q5k_f32,
-    gemm_q6k_f32, gemv_q5k_gate_up_swiglu, gemv_q5k_q8_1, gemv_q6k_q8_1, gqa_attn_decode_f32,
-    gqa_attn_decode_row_f32, gqa_attn_prefill_f32, q8_1_bytes, quantize_q8_1,
-    residual_add_inplace_f32, rmsnorm_f32, sample_top_k_p_row_f32, split_q_gate_norm_rope_f32,
-    split_q_gate_norm_rope_row_f32, swiglu_f32, embed_q5k_f32,
+    causal_conv1d_silu_f32, causal_conv1d_silu_row_f32, embed_q5k_f32, gated_delta_net_packed_f32,
+    gated_delta_net_packed_row_f32, gated_rmsnorm_silu_f32, gated_rmsnorm_silu_q8_1_f32,
+    gdn_prep_packed_f32, gemm_q5k_f32, gemm_q6k_f32, gemv_q5k_gate_up_swiglu, gemv_q5k_q8_1,
+    gemv_q6k_q8_1, gqa_attn_decode_f32, gqa_attn_decode_row_f32, gqa_attn_prefill_f32, q8_1_bytes,
+    quantize_q8_1, release_upload_staging, residual_add_inplace_f32, residual_add_rmsnorm_q8_1_f32,
+    rmsnorm_f32, rmsnorm_q8_1_f32, sample_top_k_p_row_f32, split_q_gate_norm_rope_f32,
+    split_q_gate_norm_rope_row_f32, swiglu_f32,
 };
 use crate::gguf::{GgmlType, GgufFile, Qwen35Config};
 use crate::tokenizer::Qwen35Tokenizer;
@@ -192,7 +193,7 @@ impl QuantWeight {
         );
         let mut buf = Q35Buf::<u8>::alloc(view.data.len())
             .with_context(|| format!("alloc GPU buffer for {name}"))?;
-        buf.copy_from_bytes(view.data, stream)
+        buf.copy_from_bytes_staged(view.data, stream)
             .with_context(|| format!("upload {name} to GB10"))?;
         Ok(Self { buf, qtype })
     }
@@ -245,7 +246,7 @@ fn upload_f32(gguf: &GgufFile, name: &str, stream: &Q35Stream) -> Result<Q35Buf<
     let n_elems = view.data.len() / 4;
     let mut buf =
         Q35Buf::<f32>::alloc(n_elems).with_context(|| format!("alloc F32 GPU buffer {name}"))?;
-    buf.copy_from_bytes(view.data, stream)
+    buf.copy_from_bytes_staged(view.data, stream)
         .with_context(|| format!("upload F32 tensor {name}"))?;
     Ok(buf)
 }
@@ -412,6 +413,7 @@ impl ModelWeights {
         let output = QuantWeight::upload(gguf, "output.weight", stream)?;
         total_bytes += output_norm.byte_len() + output.buf.byte_len();
         stream.sync()?;
+        release_upload_staging()?;
 
         Ok(Self {
             token_embd,
@@ -1274,20 +1276,13 @@ impl Qwen35Engine {
                 d,
                 &self.stream,
             )?;
-            rmsnorm_f32(
+            rmsnorm_q8_1_f32(
                 &self.scratch.last_hidden,
                 &self.weights.output_norm,
-                &mut self.scratch.norm_buf,
-                1,
-                d,
-                eps,
-                &self.stream,
-            )?;
-            quantize_q8_1(
-                &self.scratch.norm_buf,
                 &mut self.scratch.q8_buf,
                 1,
                 d,
+                eps,
                 &self.stream,
             )?;
             self.weights.output.gemv_q8(
@@ -1338,24 +1333,19 @@ impl Qwen35Engine {
                 &self.stream,
             )?;
 
-            for layer in &self.weights.layers {
-                rmsnorm_f32(
+            if let Some(first_layer) = self.weights.layers.first() {
+                rmsnorm_q8_1_f32(
                     &self.scratch.hidden,
-                    &layer.attn_norm,
-                    &mut self.scratch.norm_buf,
+                    &first_layer.attn_norm,
+                    &mut self.scratch.q8_buf,
                     1,
                     d,
                     eps,
                     &self.stream,
                 )?;
-                quantize_q8_1(
-                    &self.scratch.norm_buf,
-                    &mut self.scratch.q8_buf,
-                    1,
-                    d,
-                    &self.stream,
-                )?;
+            }
 
+            for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
                 match &layer.attn {
                     LayerAttn::Gdn(gdn) => {
                         gdn.attn_qkv.gemv_q8(
@@ -1426,22 +1416,15 @@ impl Qwen35Engine {
                             s_v,
                             &self.stream,
                         )?;
-                        gated_rmsnorm_silu_f32(
+                        gated_rmsnorm_silu_q8_1_f32(
                             &self.scratch.gdn_out,
                             &gdn.ssm_norm,
                             &self.scratch.z_buf,
-                            &mut self.scratch.gdn_norm_out,
+                            &mut self.scratch.q8_buf,
                             1,
                             nv,
                             s_v,
                             eps,
-                            &self.stream,
-                        )?;
-                        quantize_q8_1(
-                            &self.scratch.gdn_norm_out,
-                            &mut self.scratch.q8_buf,
-                            1,
-                            d_inner,
                             &self.stream,
                         )?;
                         gdn.ssm_out.gemv_q8(
@@ -1535,27 +1518,14 @@ impl Qwen35Engine {
                     }
                 }
 
-                residual_add_inplace_f32(
+                residual_add_rmsnorm_q8_1_f32(
                     &mut self.scratch.hidden,
                     &self.scratch.proj_out,
-                    d,
-                    &self.stream,
-                )?;
-
-                rmsnorm_f32(
-                    &self.scratch.hidden,
                     &layer.post_attn_norm,
-                    &mut self.scratch.norm_buf,
-                    1,
-                    d,
-                    eps,
-                    &self.stream,
-                )?;
-                quantize_q8_1(
-                    &self.scratch.norm_buf,
                     &mut self.scratch.q8_buf,
                     1,
                     d,
+                    eps,
                     &self.stream,
                 )?;
                 gemv_q5k_gate_up_swiglu(
@@ -1583,30 +1553,23 @@ impl Qwen35Engine {
                     ffn,
                     &self.stream,
                 )?;
-                residual_add_inplace_f32(
+                let next_norm = self
+                    .weights
+                    .layers
+                    .get(layer_idx + 1)
+                    .map_or(&self.weights.output_norm, |next| &next.attn_norm);
+                residual_add_rmsnorm_q8_1_f32(
                     &mut self.scratch.hidden,
                     &self.scratch.proj_out,
+                    next_norm,
+                    &mut self.scratch.q8_buf,
+                    1,
                     d,
+                    eps,
                     &self.stream,
                 )?;
             }
 
-            rmsnorm_f32(
-                &self.scratch.hidden,
-                &self.weights.output_norm,
-                &mut self.scratch.norm_buf,
-                1,
-                d,
-                eps,
-                &self.stream,
-            )?;
-            quantize_q8_1(
-                &self.scratch.norm_buf,
-                &mut self.scratch.q8_buf,
-                1,
-                d,
-                &self.stream,
-            )?;
             self.weights.output.gemv_q8(
                 &self.scratch.q8_buf,
                 &mut self.scratch.logits,
@@ -1722,24 +1685,19 @@ impl Qwen35Engine {
             &self.stream,
         )?;
 
-        for layer in &self.weights.layers {
-            rmsnorm_f32(
+        if let Some(first_layer) = self.weights.layers.first() {
+            rmsnorm_q8_1_f32(
                 &self.scratch.hidden,
-                &layer.attn_norm,
-                &mut self.scratch.norm_buf,
+                &first_layer.attn_norm,
+                &mut self.scratch.q8_buf,
                 b,
                 d,
                 eps,
                 &self.stream,
             )?;
-            quantize_q8_1(
-                &self.scratch.norm_buf,
-                &mut self.scratch.q8_buf,
-                b,
-                d,
-                &self.stream,
-            )?;
+        }
 
+        for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
             match &layer.attn {
                 LayerAttn::Gdn(gdn) => {
                     gdn.attn_qkv.gemv_q8(
@@ -1815,22 +1773,15 @@ impl Qwen35Engine {
                             &self.stream,
                         )?;
                     }
-                    gated_rmsnorm_silu_f32(
+                    gated_rmsnorm_silu_q8_1_f32(
                         &self.scratch.gdn_out,
                         &gdn.ssm_norm,
                         &self.scratch.z_buf,
-                        &mut self.scratch.gdn_norm_out,
+                        &mut self.scratch.q8_buf,
                         b,
                         nv,
                         s_v,
                         eps,
-                        &self.stream,
-                    )?;
-                    quantize_q8_1(
-                        &self.scratch.gdn_norm_out,
-                        &mut self.scratch.q8_buf,
-                        b,
-                        d_inner,
                         &self.stream,
                     )?;
                     gdn.ssm_out.gemv_q8(
@@ -1927,27 +1878,14 @@ impl Qwen35Engine {
                 }
             }
 
-            residual_add_inplace_f32(
+            residual_add_rmsnorm_q8_1_f32(
                 &mut self.scratch.hidden,
                 &self.scratch.proj_out,
-                b * d,
-                &self.stream,
-            )?;
-
-            rmsnorm_f32(
-                &self.scratch.hidden,
                 &layer.post_attn_norm,
-                &mut self.scratch.norm_buf,
-                b,
-                d,
-                eps,
-                &self.stream,
-            )?;
-            quantize_q8_1(
-                &self.scratch.norm_buf,
                 &mut self.scratch.q8_buf,
                 b,
                 d,
+                eps,
                 &self.stream,
             )?;
             gemv_q5k_gate_up_swiglu(
@@ -1975,30 +1913,23 @@ impl Qwen35Engine {
                 ffn,
                 &self.stream,
             )?;
-            residual_add_inplace_f32(
+            let next_norm = self
+                .weights
+                .layers
+                .get(layer_idx + 1)
+                .map_or(&self.weights.output_norm, |next| &next.attn_norm);
+            residual_add_rmsnorm_q8_1_f32(
                 &mut self.scratch.hidden,
                 &self.scratch.proj_out,
-                b * d,
+                next_norm,
+                &mut self.scratch.q8_buf,
+                b,
+                d,
+                eps,
                 &self.stream,
             )?;
         }
 
-        rmsnorm_f32(
-            &self.scratch.hidden,
-            &self.weights.output_norm,
-            &mut self.scratch.norm_buf,
-            b,
-            d,
-            eps,
-            &self.stream,
-        )?;
-        quantize_q8_1(
-            &self.scratch.norm_buf,
-            &mut self.scratch.q8_buf,
-            b,
-            d,
-            &self.stream,
-        )?;
         self.weights.output.gemv_q8(
             &self.scratch.q8_buf,
             &mut self.scratch.logits,

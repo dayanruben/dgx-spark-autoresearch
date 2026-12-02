@@ -55,6 +55,15 @@ pub mod ffi {
             bytes: usize,
             stream: Qwen35Stream,
         ) -> i32;
+        /// Double-buffered pinned-staging host-to-device upload (fast mmap -> GB10 weight loading).
+        pub fn qwen35_cuda_memcpy_h2d_staged(
+            dst: *mut c_void,
+            src: *const c_void,
+            bytes: usize,
+            stream: Qwen35Stream,
+        ) -> i32;
+        /// Release temporary pinned host staging buffers after weight loading.
+        pub fn qwen35_cuda_release_upload_staging() -> i32;
         /// Asynchronous device-to-host copy on a stream.
         pub fn qwen35_cuda_memcpy_d2h(
             dst: *mut c_void,
@@ -208,6 +217,27 @@ pub mod ffi {
             eps: f32,
             stream: Qwen35Stream,
         ) -> i32;
+        /// Fused FP32 `RMSNorm` + `Q8_1_F32` quantization (eliminates FP32 global write/read).
+        pub fn qwen35_rmsnorm_q8_1_f32(
+            x: *const f32,
+            weight: *const f32,
+            out_q8_1: *mut c_void,
+            m: i32,
+            d: i32,
+            eps: f32,
+            stream: Qwen35Stream,
+        ) -> i32;
+        /// Fused residual add (`x_inout += residual`) + `RMSNorm` + `Q8_1_F32` quantization.
+        pub fn qwen35_residual_add_rmsnorm_q8_1_f32(
+            x_inout: *mut f32,
+            residual: *const f32,
+            weight: *const f32,
+            out_q8_1: *mut c_void,
+            m: i32,
+            d: i32,
+            eps: f32,
+            stream: Qwen35Stream,
+        ) -> i32;
         /// 4-tap depthwise causal `Conv1D` + `SiLU` with `[3, c]` rolling state update.
         pub fn qwen35_causal_conv1d_silu_f32(
             x: *const f32,
@@ -260,6 +290,18 @@ pub mod ffi {
             weight: *const f32,
             z: *const f32,
             out: *mut f32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            eps: f32,
+            stream: Qwen35Stream,
+        ) -> i32;
+        /// Fused per-head `RMSNorm` multiplied by `silu(z)` + `Q8_1_F32` quantization (`head_dim == 128`).
+        pub fn qwen35_gated_rmsnorm_silu_q8_1_f32(
+            x: *const f32,
+            weight: *const f32,
+            z: *const f32,
+            out_q8_1: *mut c_void,
             m: i32,
             n_heads: i32,
             head_dim: i32,
@@ -686,6 +728,31 @@ impl<T: Copy> Q35Buf<T> {
         check_cuda(code, "qwen35_cuda_memcpy_h2d_bytes")
     }
 
+    /// High-bandwidth staged copy of pageable/mmap host bytes into device memory using
+    /// double-buffered pinned host staging.
+    ///
+    /// # Errors
+    /// Returns an error if `src.len() > self.byte_len()` or the CUDA copy fails.
+    pub fn copy_from_bytes_staged(&mut self, src: &[u8], stream: &Q35Stream) -> Result<()> {
+        let cap = self.byte_len();
+        if src.len() > cap {
+            bail!("H2D staged byte copy overflow: src={} > dst={cap}", src.len());
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: Destination has capacity >= `src.len()`; source slice is valid for `src.len()`.
+        let code = unsafe {
+            ffi::qwen35_cuda_memcpy_h2d_staged(
+                self.ptr.cast::<c_void>(),
+                src.as_ptr().cast::<c_void>(),
+                src.len(),
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "qwen35_cuda_memcpy_h2d_staged")
+    }
+
     /// Asynchronously copy from this buffer into host slice `dst`.
     ///
     /// # Errors
@@ -1089,6 +1156,90 @@ pub fn gemm_q6k_f32(
     check_cuda(code, "qwen35_gemm_q6k_f32")
 }
 
+/// Release temporary double-buffered pinned staging memory after model weight loading.
+///
+/// # Errors
+/// Returns an error if CUDA cleanup fails.
+pub fn release_upload_staging() -> Result<()> {
+    // SAFETY: Caller has synchronized the upload stream before releasing staging memory.
+    let code = unsafe { ffi::qwen35_cuda_release_upload_staging() };
+    check_cuda(code, "qwen35_cuda_release_upload_staging")
+}
+
+/// Fused FP32 `RMSNorm` + `Q8_1_F32` quantization (`d % 32 == 0`).
+///
+/// # Errors
+/// Returns an error if buffers are undersized, `d % 32 != 0`, or the CUDA launch fails.
+pub fn rmsnorm_q8_1_f32(
+    x: &Q35Buf<f32>,
+    weight: &Q35Buf<f32>,
+    out_q8: &mut Q35Buf<u8>,
+    m: usize,
+    d: usize,
+    eps: f32,
+    stream: &Q35Stream,
+) -> Result<()> {
+    let need = q8_1_bytes(m, d)?;
+    if x.len() < m * d || weight.len() < d || out_q8.len() < need {
+        bail!("rmsnorm_q8_1_f32 buffer too small");
+    }
+    let m_i = to_i32(m, "m")?;
+    let d_i = to_i32(d, "d")?;
+    // SAFETY: All device buffer capacities verified above.
+    let code = unsafe {
+        ffi::qwen35_rmsnorm_q8_1_f32(
+            x.as_ptr(),
+            weight.as_ptr(),
+            out_q8.as_mut_ptr().cast::<c_void>(),
+            m_i,
+            d_i,
+            eps,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "qwen35_rmsnorm_q8_1_f32")
+}
+
+/// Fused residual add (`x_inout += residual`) + `RMSNorm` + `Q8_1_F32` quantization (`d % 32 == 0`).
+///
+/// # Errors
+/// Returns an error if buffers are undersized, `d % 32 != 0`, or the CUDA launch fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fused residual-add + RMSNorm + Q8_1 quant requires x_inout, residual, weight, output, shape, eps, and stream"
+)]
+pub fn residual_add_rmsnorm_q8_1_f32(
+    x_inout: &mut Q35Buf<f32>,
+    residual: &Q35Buf<f32>,
+    weight: &Q35Buf<f32>,
+    out_q8: &mut Q35Buf<u8>,
+    m: usize,
+    d: usize,
+    eps: f32,
+    stream: &Q35Stream,
+) -> Result<()> {
+    let need = q8_1_bytes(m, d)?;
+    if x_inout.len() < m * d || residual.len() < m * d || weight.len() < d || out_q8.len() < need {
+        bail!("residual_add_rmsnorm_q8_1_f32 buffer too small");
+    }
+    let m_i = to_i32(m, "m")?;
+    let d_i = to_i32(d, "d")?;
+    // SAFETY: All device buffer capacities verified above.
+    let code = unsafe {
+        ffi::qwen35_residual_add_rmsnorm_q8_1_f32(
+            x_inout.as_mut_ptr(),
+            residual.as_ptr(),
+            weight.as_ptr(),
+            out_q8.as_mut_ptr().cast::<c_void>(),
+            m_i,
+            d_i,
+            eps,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "qwen35_residual_add_rmsnorm_q8_1_f32")
+}
+
 /// FP32 `RMSNorm` using raw GGUF weight directly (`eps = 1e-6`).
 ///
 /// # Errors
@@ -1329,6 +1480,50 @@ pub fn gated_rmsnorm_silu_f32(
         )
     };
     check_cuda(code, "qwen35_gated_rmsnorm_silu_f32")
+}
+
+/// Fused per-head `RMSNorm` multiplied by `silu(z)` + direct `Q8_1_F32` quantization (`head_dim == 128`).
+///
+/// # Errors
+/// Returns an error if buffers are undersized, `head_dim != 128`, or the CUDA launch fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fused gated RMSNorm + Q8_1 quant requires x, weight, gate z, output, shape, eps, and stream"
+)]
+pub fn gated_rmsnorm_silu_q8_1_f32(
+    x: &Q35Buf<f32>,
+    weight: &Q35Buf<f32>,
+    z: &Q35Buf<f32>,
+    out_q8: &mut Q35Buf<u8>,
+    m: usize,
+    n_heads: usize,
+    head_dim: usize,
+    eps: f32,
+    stream: &Q35Stream,
+) -> Result<()> {
+    let total = m * n_heads * head_dim;
+    let need = q8_1_bytes(m, n_heads * head_dim)?;
+    if x.len() < total || weight.len() < head_dim || z.len() < total || out_q8.len() < need {
+        bail!("gated_rmsnorm_silu_q8_1_f32 buffer too small");
+    }
+    let m_i = to_i32(m, "m")?;
+    let nh_i = to_i32(n_heads, "n_heads")?;
+    let hd_i = to_i32(head_dim, "head_dim")?;
+    // SAFETY: All device buffer capacities verified above.
+    let code = unsafe {
+        ffi::qwen35_gated_rmsnorm_silu_q8_1_f32(
+            x.as_ptr(),
+            weight.as_ptr(),
+            z.as_ptr(),
+            out_q8.as_mut_ptr().cast::<c_void>(),
+            m_i,
+            nh_i,
+            hd_i,
+            eps,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "qwen35_gated_rmsnorm_silu_q8_1_f32")
 }
 
 /// Configuration for Full Attention Q/gate split, Q/K `RMSNorm`, partial `NeoX` `RoPE`, and KV cache store.
