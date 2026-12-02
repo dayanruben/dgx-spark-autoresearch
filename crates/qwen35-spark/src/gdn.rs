@@ -160,6 +160,10 @@ pub struct GdnState {
 }
 
 impl GdnState {
+    pub(crate) fn capacity(&self) -> usize {
+        self.rows
+    }
+
     /// Allocate and zero state for one through sixteen streams.
     /// `active_layers` counts the recurrent layers visited between uses of this
     /// state. Streaming stores reduce cache pressure when that state fills L2.

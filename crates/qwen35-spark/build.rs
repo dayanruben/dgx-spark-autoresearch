@@ -16,11 +16,12 @@ fn main() {
     let nvfp4 = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_nvfp4");
     let fp8 = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_fp8");
     let gdn = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_gdn");
+    let block = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_block");
     let lib_path = out_dir.join("libqwen35_kernels.a");
     let ar_status = Command::new("ar")
         .arg("crs")
         .arg(&lib_path)
-        .args([kernels, nvfp4, fp8, gdn])
+        .args([kernels, nvfp4, fp8, gdn, block])
         .status()
         .expect("failed to invoke ar");
     assert!(
@@ -33,6 +34,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=qwen35_kernels");
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=cublasLt");
+    println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=stdc++");
 }
 

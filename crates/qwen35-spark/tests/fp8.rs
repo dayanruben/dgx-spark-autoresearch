@@ -43,11 +43,10 @@ fn check_projection(weights: &Fp8Projection<'_>, fixture: &Path, stream: &Q35Str
         output.copy_to_host(&mut eager, stream)?;
         stream.sync()?;
         for (i, (&actual, expected)) in eager.iter().zip(reference.as_chunks::<2>().0).enumerate() {
-            let actual = f32::from_bits(u32::from(actual) << 16);
-            let expected = f32::from_bits(u32::from(u16::from_le_bytes(*expected)) << 16);
+            let expected = u16::from_le_bytes(*expected);
             ensure!(
-                (actual - expected).abs() <= 0.0079 * expected.abs() + 2e-4,
-                "{} element {i} native {actual}, vLLM {expected}",
+                actual == expected,
+                "{} element {i} native BF16 0x{actual:04x}, vLLM 0x{expected:04x}",
                 path.display()
             );
         }

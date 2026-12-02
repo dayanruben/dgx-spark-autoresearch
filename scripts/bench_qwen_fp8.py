@@ -107,7 +107,7 @@ def measure(weight_map, layer, side, lib, repeats, reference_dir):
             different = (activations != reference_input.view(torch.uint8)).count_nonzero().item()
             if different:
                 raise RuntimeError(f"{prefix}.{side} activation quantization differed on {different} bytes")
-            torch.testing.assert_close(actual.float(), reference.float(), rtol=0.0079, atol=2e-4)
+            torch.testing.assert_close(actual.view(torch.int16), reference.view(torch.int16), rtol=0, atol=0)
             bits_differ = (actual.view(torch.int16) != reference.view(torch.int16)).count_nonzero().item()
             error = (actual.float() - reference.float()).abs()
             yield dict(

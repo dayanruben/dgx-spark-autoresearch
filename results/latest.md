@@ -1,5 +1,54 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 NVIDIA Qwen recurrent decoder block cycle
+
+The Rust block composes BF16 embedding or residual normalization, FP8 QKVZ,
+BF16 B/A, the stateful Gated DeltaNet update, FP8 output projection, and the
+NVFP4 feed-forward path. The residual sum stays in FP32 for normalization
+while its separate BF16 value carries forward to the next block. The B/A
+projection uses the pinned reference's cuBLAS BF16 reduction behavior.
+
+The first composition exposed a precision dependency between projections.
+Scaling the FP8 dot product after the final sum changed a few QKVZ values
+and pushed later activations across quantization thresholds. The retained
+kernel applies the combined scale when it adds each 128-product partial sum,
+matching the reference SM121 CUTLASS blockwise path.
+
+Layer zero used the retained snapshot `dbb8f445`, the fixed GB10 and CUDA
+13.0.88. The reference composed the NVIDIA Sync image's vLLM
+`0.30.1rc1.dev565+g8e58ac22a.d20261002` operators with the same inputs,
+weights, precision, and state progression. Twelve interleaved GPU-event
+samples timed warm 16-step CUDA graphs. The benchmark used a single recurrent
+state group and streaming stores, as selected for the full decoder's working set.
+
+| Rows | Native median (µs) | vLLM operator median (µs) | Latency reduction |
+| --- | ---: | ---: | ---: |
+| 1 | 1,207.94 | 1,310.27 | 7.8% |
+| 4 | 1,357.42 | 1,445.07 | 6.1% |
+| 9 | 1,463.66 | 1,580.29 | 7.4% |
+| 16 | 1,679.34 | 1,787.61 | 6.1% |
+
+Every BF16 hidden value, residual, and layer sum matched bit for bit across
+eight sequential steps and four batch sizes, for 3,686,400 checked output
+values. The revised FP8 projections separately matched all 2,457,600 BF16
+outputs in 32 real-weight cases with deterministic and wider-range inputs.
+The four-warp FP8 layout kept all 16 measured projection medians at or below
+the reference, with one effectively tied case. Its two kernel variants used
+40 registers with zero spills. The alternatives covered one or two warps
+and a layout that packs all four weight fragments for each lane.
+Strict Clippy, 21 Rust library tests, and the four real-weight Rust suites
+passed, including complete block and FP8 eager and graph execution.
+The SM121a audit covered 265 kernels across 12 translation units. The two
+normalization kernels used 40 registers with zero spills. The Rust and
+compiler receipt is `cycle-20261202-202553.json`.
+Benchmark fixtures and comparisons come from
+`scripts/bench_qwen38_gdn_block.py`. Raw results are in
+`results/autoresearch-qwen38-layer0-20261202/qwen38-gdn-block-final.json` and
+`cycle-20261202-202507.json`. The FP8 comparison is `fp8-blockwise-final.json` in
+`results/autoresearch-fp8-20261202/`. The comparison covers one decoder block.
+Full-attention decode, native prefill, DFlash2 and same-checkpoint serving
+benchmarks remain open.
+
 ## 2026-12-02 NVIDIA Gated DeltaNet decode cycle
 
 The native layer validates the convolution and recurrent parameters across

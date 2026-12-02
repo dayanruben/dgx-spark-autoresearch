@@ -9,7 +9,7 @@ namespace {
 constexpr int K_TILE = 32;
 constexpr int OUTPUT_TILE = 16;
 constexpr int TOKEN_TILE = 8;
-constexpr int WARPS = 1;
+constexpr int WARPS = 4;
 
 // Packed E4M3 weights, sixteen output rows by thirty-two input elements.
 struct alignas(16) WeightTile {
@@ -121,14 +121,14 @@ project_fp8_decode(
             fp8_mma(partial[j], a0, a1, a2, a3, b0, b1);
         }
 
-        // Limit each tensor-core accumulation chain to 128 products before
-        // adding its result with the scalar FP32 rounding rule.
+        // The reference scales each 128-product tile before promoting it to
+        // the FP32 sum. This order also preserves later quantization decisions.
         if ((k_tile + 1) % 4 == 0 || k_tile + 1 == k_tiles) {
 #pragma unroll
             for (int j = 0; j < TOKEN_TILES; ++j) {
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
-                    accum[j][c] = __fadd_rn(accum[j][c], partial[j][c]);
+                    accum[j][c] = fmaf(partial[j][c], alpha, accum[j][c]);
                     partial[j][c] = 0.0f;
                 }
             }
@@ -141,13 +141,13 @@ project_fp8_decode(
         const int token = first_token + j * TOKEN_TILE + quad_lane * 2;
         if (token < m) {
             const size_t offset = static_cast<size_t>(token) * n + col;
-            output[offset] = __float2bfloat16_rn(accum[j][0] * alpha);
-            output[offset + 8] = __float2bfloat16_rn(accum[j][2] * alpha);
+            output[offset] = __float2bfloat16_rn(accum[j][0]);
+            output[offset + 8] = __float2bfloat16_rn(accum[j][2]);
         }
         if (token + 1 < m) {
             const size_t offset = static_cast<size_t>(token + 1) * n + col;
-            output[offset] = __float2bfloat16_rn(accum[j][1] * alpha);
-            output[offset + 8] = __float2bfloat16_rn(accum[j][3] * alpha);
+            output[offset] = __float2bfloat16_rn(accum[j][1]);
+            output[offset + 8] = __float2bfloat16_rn(accum[j][3]);
         }
     }
 }
