@@ -2518,6 +2518,8 @@ mod tests {
 
         for &(m, start_pos) in &[
             (1_usize, 0_usize),
+            (2, 13),
+            (4, 13),
             (7, 0),
             (8, 13),
             (17, 13),

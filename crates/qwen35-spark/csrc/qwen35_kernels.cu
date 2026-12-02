@@ -402,15 +402,15 @@ gemv_q5k_q8_1_4w_kernel(
         for (int m = 0; m < M_BATCH; ++m) {
             const block_q8_1_f32* q8_0 = x_q8 + static_cast<size_t>(m) * nb_q8 + q8_base;
             const block_q8_1_f32* q8_1 = q8_0 + 1;
-            const int u0 = reinterpret_cast<const int*>(q8_0->qs)[g];
-            const int u1 = reinterpret_cast<const int*>(q8_1->qs)[g];
+            const int u0 = __ldg(reinterpret_cast<const int*>(q8_0->qs) + g);
+            const int u1 = __ldg(reinterpret_cast<const int*>(q8_1->qs) + g);
             const int dot0 = __dp4a(v0, u0, 0);
             const int dot1 = __dp4a(v1, u1, 0);
 
-            float partial = d_sc0 * q8_0->d * static_cast<float>(dot0)
-                          + d_sc1 * q8_1->d * static_cast<float>(dot1);
+            float partial = d_sc0 * __ldg(&q8_0->d) * static_cast<float>(dot0)
+                          + d_sc1 * __ldg(&q8_1->d) * static_cast<float>(dot1);
             if (g == 0) {
-                partial -= dm_m0 * q8_0->s + dm_m1 * q8_1->s;
+                partial -= dm_m0 * __ldg(&q8_0->s) + dm_m1 * __ldg(&q8_1->s);
             }
             acc[m] += partial;
         }
@@ -493,14 +493,14 @@ gemv_q6k_q8_1_4w_kernel(
             const block_q8_1_f32* q8_row = x_q8 + static_cast<size_t>(m) * nb_q8 + q8_base;
             const block_q8_1_f32* q8_lo = q8_row + q8_lo_off;
             const block_q8_1_f32* q8_hi = q8_row + q8_hi_off;
-            const int u_lo = reinterpret_cast<const int*>(q8_lo->qs)[g];
-            const int u_hi = reinterpret_cast<const int*>(q8_hi->qs)[g];
+            const int u_lo = __ldg(reinterpret_cast<const int*>(q8_lo->qs) + g);
+            const int u_hi = __ldg(reinterpret_cast<const int*>(q8_hi->qs) + g);
 
             const int dot_lo = __dp4a(v_lo, u_lo, __dp4a(static_cast<int>(0xE0E0E0E0u), u_lo, 0));
             const int dot_hi = __dp4a(v_hi, u_hi, __dp4a(static_cast<int>(0xE0E0E0E0u), u_hi, 0));
 
-            acc[m] += d_sc_lo * q8_lo->d * static_cast<float>(dot_lo)
-                    + d_sc_hi * q8_hi->d * static_cast<float>(dot_hi);
+            acc[m] += d_sc_lo * __ldg(&q8_lo->d) * static_cast<float>(dot_lo)
+                    + d_sc_hi * __ldg(&q8_hi->d) * static_cast<float>(dot_hi);
         }
     }
 
@@ -585,18 +585,18 @@ gemv_q5k_gate_up_swiglu_kernel(
         for (int m = 0; m < M_BATCH; ++m) {
             const block_q8_1_f32* q8_0 = x_q8 + static_cast<size_t>(m) * nb_q8 + q8_base;
             const block_q8_1_f32* q8_1 = q8_0 + 1;
-            const int u0 = reinterpret_cast<const int*>(q8_0->qs)[g];
-            const int u1 = reinterpret_cast<const int*>(q8_1->qs)[g];
-            const float d8_0 = q8_0->d;
-            const float d8_1 = q8_1->d;
+            const int u0 = __ldg(reinterpret_cast<const int*>(q8_0->qs) + g);
+            const int u1 = __ldg(reinterpret_cast<const int*>(q8_1->qs) + g);
+            const float d8_0 = __ldg(&q8_0->d);
+            const float d8_1 = __ldg(&q8_1->d);
 
             float pg = dmg.x * (static_cast<float>(scg0) * d8_0 * static_cast<float>(__dp4a(vg0, u0, 0))
                               + static_cast<float>(scg1) * d8_1 * static_cast<float>(__dp4a(vg1, u1, 0)));
             float pu = dmu.x * (static_cast<float>(scu0) * d8_0 * static_cast<float>(__dp4a(vu0, u0, 0))
                               + static_cast<float>(scu1) * d8_1 * static_cast<float>(__dp4a(vu1, u1, 0)));
             if (g == 0) {
-                const float s8_0 = q8_0->s;
-                const float s8_1 = q8_1->s;
+                const float s8_0 = __ldg(&q8_0->s);
+                const float s8_1 = __ldg(&q8_1->s);
                 pg -= dmg.y * (static_cast<float>(mg0) * s8_0 + static_cast<float>(mg1) * s8_1);
                 pu -= dmu.y * (static_cast<float>(mu0) * s8_0 + static_cast<float>(mu1) * s8_1);
             }
@@ -1540,6 +1540,38 @@ gqa_attn_decode_f32_kernel(
         k_cache + kv_off,
         v_cache + kv_off,
         out + static_cast<size_t>(qh) * 256,
+        seq_len,
+        scale);
+}
+
+__global__ void __launch_bounds__(256, 2)
+gqa_attn_decode_multi_f32_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    float* __restrict__ out,
+    int m,
+    int start_pos,
+    int n_q_heads,
+    int n_kv_heads,
+    int max_ctx,
+    float scale) {
+    const int qh = blockIdx.x;
+    const int row = blockIdx.y;
+    if (qh >= n_q_heads || row >= m) return;
+    const int group = n_q_heads / n_kv_heads;
+    const int kvh = qh / group;
+    const int seq_len = start_pos + row + 1;
+
+    const size_t row_off = (static_cast<size_t>(row) * n_q_heads + qh) * 256;
+    const size_t kv_off = static_cast<size_t>(kvh) * max_ctx * 256;
+    gqa_attn_head_impl<8>(
+        q + row_off,
+        gate + row_off,
+        k_cache + kv_off,
+        v_cache + kv_off,
+        out + row_off,
         seq_len,
         scale);
 }
@@ -2983,6 +3015,15 @@ int qwen35_gqa_attn_prefill_f32(
     qwen35_stream_t stream) {
     if (m <= 0 || n_q_heads <= 0) return 0;
     if (head_dim != 256 || n_kv_heads <= 0 || (n_q_heads % n_kv_heads) != 0) return -3;
+    if (m <= 4) {
+        const dim3 grid(static_cast<unsigned int>(n_q_heads), static_cast<unsigned int>(m), 1U);
+        gqa_attn_decode_multi_f32_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            q, gate,
+            reinterpret_cast<const __half*>(k_cache_f16),
+            reinterpret_cast<const __half*>(v_cache_f16),
+            out, m, start_pos, n_q_heads, n_kv_heads, max_ctx, scale);
+        return static_cast<int>(cudaGetLastError());
+    }
     const int group = n_q_heads / n_kv_heads;
     const int n_q_tiles = (m + 63) / 64;
     const dim3 grid(group, n_kv_heads, n_q_tiles);

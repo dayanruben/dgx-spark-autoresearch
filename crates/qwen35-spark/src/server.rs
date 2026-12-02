@@ -231,7 +231,16 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     };
 
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") => write_json(&mut stream, "200 OK", &json!({"status": "ok"})),
+        ("GET", "/health") => write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "status": "ok",
+                "engine_mode": "qwen35_spark",
+                "model": state.model_id,
+                "context_length": state.engine.config().context_length
+            }),
+        ),
         ("GET", "/v1/models") => {
             let now = unix_timestamp();
             write_json(
@@ -248,57 +257,52 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
         }
         ("GET", "/metrics") => {
             let m = state.engine.metrics();
-            let mut body = String::with_capacity(512);
+            let mut body = String::with_capacity(1024);
             let tps = f64::from(
                 u32::try_from(m.last_decode_tps_x100.load(Ordering::Relaxed)).unwrap_or(0),
             ) / 100.0;
+            let prompt_total = m.prompt_tokens_total.load(Ordering::Relaxed);
+            let cached_total = m.cached_tokens_total.load(Ordering::Relaxed);
+            let queries_total = m.prefix_cache_queries_total.load(Ordering::Relaxed);
+            let gen_total = m.generated_tokens_total.load(Ordering::Relaxed);
+            let rounds_total = m.mtp_rounds_total.load(Ordering::Relaxed);
+            let drafts_total = m.mtp_drafts_total.load(Ordering::Relaxed);
+            let accepted_total = m.mtp_accepted_total.load(Ordering::Relaxed);
+            let active_slots = m.active_slots.load(Ordering::Relaxed);
             let _ = writeln!(
                 body,
                 "qwen35_requests_total {}",
                 m.requests_total.load(Ordering::Relaxed)
             );
-            let _ = writeln!(
-                body,
-                "qwen35_prompt_tokens_total {}",
-                m.prompt_tokens_total.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                body,
-                "qwen35_cached_tokens_total {}",
-                m.cached_tokens_total.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                body,
-                "qwen35_generated_tokens_total {}",
-                m.generated_tokens_total.load(Ordering::Relaxed)
-            );
+            let _ = writeln!(body, "qwen35_prompt_tokens_total {prompt_total}");
+            let _ = writeln!(body, "qwen35_cached_tokens_total {cached_total}");
+            let _ = writeln!(body, "qwen35_generated_tokens_total {gen_total}");
             let _ = writeln!(
                 body,
                 "qwen35_prefix_cache_hits_total {}",
                 m.prefix_cache_hits_total.load(Ordering::Relaxed)
             );
-            let _ = writeln!(
-                body,
-                "qwen35_active_slots {}",
-                m.active_slots.load(Ordering::Relaxed)
-            );
+            let _ = writeln!(body, "qwen35_active_slots {active_slots}");
             let _ = writeln!(body, "qwen35_decode_tps {tps:.2}");
-            let _ = writeln!(
-                body,
-                "qwen35_mtp_rounds_total {}",
-                m.mtp_rounds_total.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                body,
-                "qwen35_mtp_drafts_total {}",
-                m.mtp_drafts_total.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                body,
-                "qwen35_mtp_accepted_total {}",
-                m.mtp_accepted_total.load(Ordering::Relaxed)
-            );
+            let _ = writeln!(body, "qwen35_mtp_rounds_total {rounds_total}");
+            let _ = writeln!(body, "qwen35_mtp_drafts_total {drafts_total}");
+            let _ = writeln!(body, "qwen35_mtp_accepted_total {accepted_total}");
             let _ = writeln!(body, "qwen35_boot_ms {:.2}", state.engine.boot_ms());
+            let _ = writeln!(
+                body,
+                "vllm:prompt_tokens_total {}",
+                prompt_total + cached_total
+            );
+            let _ = writeln!(body, "vllm:generation_tokens_total {gen_total}");
+            let _ = writeln!(body, "vllm:prefix_cache_queries_total {queries_total}");
+            let _ = writeln!(body, "vllm:prefix_cache_hits_total {cached_total}");
+            let _ = writeln!(body, "vllm:spec_decode_num_drafts_total {rounds_total}");
+            let _ = writeln!(body, "vllm:spec_decode_num_draft_tokens_total {drafts_total}");
+            let _ = writeln!(
+                body,
+                "vllm:spec_decode_num_accepted_tokens_total {accepted_total}"
+            );
+            let _ = writeln!(body, "vllm:num_requests_running {active_slots}");
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -414,6 +418,14 @@ fn parse_thinking_options(body: &Value) -> ChatFormatOptions {
     }
 }
 
+fn parse_requested_max_tokens(body: &Value) -> Option<usize> {
+    body.get("max_completion_tokens")
+        .or_else(|| body.get("max_tokens"))
+        .or_else(|| body.get("max_output_tokens"))
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+}
+
 fn parse_sampling(body: &Value, default_temp: f32, default_top_k: i32, default_top_p: f32) -> SamplingParams {
     let temperature = body
         .get("temperature")
@@ -436,13 +448,7 @@ fn parse_sampling(body: &Value, default_temp: f32, default_top_k: i32, default_t
         .and_then(Value::as_i64)
         .and_then(|v| i32::try_from(v).ok())
         .unwrap_or(default_top_k);
-    let max_tokens = body
-        .get("max_completion_tokens")
-        .or_else(|| body.get("max_tokens"))
-        .or_else(|| body.get("max_output_tokens"))
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(1024);
+    let max_tokens = parse_requested_max_tokens(body).unwrap_or(1024);
     let seed = body
         .get("seed")
         .and_then(Value::as_u64)
@@ -454,6 +460,18 @@ fn parse_sampling(body: &Value, default_temp: f32, default_top_k: i32, default_t
         seed,
         max_tokens,
     }
+}
+
+fn clamp_max_tokens_to_window(
+    requested_max: Option<usize>,
+    prompt_len: usize,
+    context_length: usize,
+) -> Option<usize> {
+    let remaining = context_length.saturating_sub(prompt_len);
+    if remaining == 0 {
+        return None;
+    }
+    Some(requested_max.map_or(remaining, |req| req.clamp(1, remaining)))
 }
 
 fn format_openai_tool_call(index: usize, call: &ParsedToolCall, call_id: &str) -> Value {
@@ -533,7 +551,8 @@ fn handle_chat_completions(
         .unwrap_or_default();
     let opts = parse_thinking_options(&body);
     let cfg = state.engine.config();
-    let sampling = parse_sampling(&body, cfg.default_temp, cfg.default_top_k, cfg.default_top_p);
+    let requested_max = parse_requested_max_tokens(&body);
+    let mut sampling = parse_sampling(&body, cfg.default_temp, cfg.default_top_k, cfg.default_top_p);
     let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let tok = state.engine.tokenizer();
@@ -548,17 +567,20 @@ fn handle_chat_completions(
         }
     };
     let total_prompt_tokens = prompt_tokens.len();
-    if total_prompt_tokens.saturating_add(sampling.max_tokens.max(1)) > cfg.context_length {
+    let Some(clamped_max) =
+        clamp_max_tokens_to_window(requested_max, total_prompt_tokens, cfg.context_length)
+    else {
         return write_json(
             stream,
             "400 Bad Request",
             &json!({"error": {
-                "message": format!("Prompt and output allowance exceed {} tokens", cfg.context_length),
+                "message": format!("Prompt length {total_prompt_tokens} meets or exceeds context limit {}", cfg.context_length),
                 "type": "invalid_request_error",
                 "code": "context_length_exceeded"
             }}),
         );
-    }
+    };
+    sampling.max_tokens = clamped_max;
 
     let rx = match state.engine.submit(prompt_tokens, sampling) {
         Ok(r) => r,
@@ -776,6 +798,35 @@ fn collect_stream_event(
     }
 }
 
+fn extract_reasoning_item_text(item: &Value) -> String {
+    for key in ["summary", "content"] {
+        if let Some(val) = item.get(key) {
+            let txt = extract_text_content(val);
+            if !txt.is_empty() {
+                return txt;
+            }
+        }
+    }
+    item.get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn append_reasoning_text(target: &mut Option<String>, addition: &str) {
+    if addition.is_empty() {
+        return;
+    }
+    if let Some(existing) = target {
+        if !existing.is_empty() {
+            existing.push('\n');
+        }
+        existing.push_str(addition);
+    } else {
+        *target = Some(addition.to_string());
+    }
+}
+
 fn parse_responses_input(body: &Value) -> Result<Vec<ChatMessage>> {
     let mut messages = Vec::new();
     if let Some(instr) = body.get("instructions").and_then(Value::as_str)
@@ -787,10 +838,16 @@ fn parse_responses_input(body: &Value) -> Result<Vec<ChatMessage>> {
     match body.get("input") {
         Some(Value::String(s)) => messages.push(ChatMessage::user(s.clone())),
         Some(Value::Array(items)) => {
+            let mut pending_reasoning: Option<String> = None;
             for item in items {
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("message");
                 match item_type {
+                    "reasoning" => {
+                        let r_text = extract_reasoning_item_text(item);
+                        append_reasoning_text(&mut pending_reasoning, &r_text);
+                    }
                     "function_call_output" => {
+                        pending_reasoning = None;
                         let out = item.get("output").and_then(Value::as_str).unwrap_or("");
                         messages.push(ChatMessage::tool(out));
                     }
@@ -808,19 +865,39 @@ fn parse_responses_input(body: &Value) -> Result<Vec<ChatMessage>> {
                         if let Some(last) = messages.last_mut()
                             && last.role == ChatRole::Assistant
                         {
+                            if let Some(r_text) = pending_reasoning.take() {
+                                append_reasoning_text(&mut last.reasoning_content, &r_text);
+                            }
                             last.tool_calls.push(tc);
                         } else {
-                            messages.push(ChatMessage::assistant("", None, vec![tc]));
+                            messages.push(ChatMessage::assistant(
+                                "",
+                                pending_reasoning.take(),
+                                vec![tc],
+                            ));
                         }
                     }
                     _ => {
                         let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
                         let text = item.get("content").map_or_else(String::new, extract_text_content);
                         match role {
-                            "system" | "developer" => messages.push(ChatMessage::system(text)),
-                            "assistant" => messages.push(ChatMessage::assistant(text, None, Vec::new())),
-                            "tool" => messages.push(ChatMessage::tool(text)),
-                            _ => messages.push(ChatMessage::user(text)),
+                            "system" | "developer" => {
+                                pending_reasoning = None;
+                                messages.push(ChatMessage::system(text));
+                            }
+                            "assistant" => messages.push(ChatMessage::assistant(
+                                text,
+                                pending_reasoning.take(),
+                                Vec::new(),
+                            )),
+                            "tool" => {
+                                pending_reasoning = None;
+                                messages.push(ChatMessage::tool(text));
+                            }
+                            _ => {
+                                pending_reasoning = None;
+                                messages.push(ChatMessage::user(text));
+                            }
                         }
                     }
                 }
@@ -872,7 +949,8 @@ fn handle_responses(
         .unwrap_or_default();
     let opts = parse_thinking_options(&body);
     let cfg = state.engine.config();
-    let sampling = parse_sampling(&body, cfg.default_temp, cfg.default_top_k, cfg.default_top_p);
+    let requested_max = parse_requested_max_tokens(&body);
+    let mut sampling = parse_sampling(&body, cfg.default_temp, cfg.default_top_k, cfg.default_top_p);
     let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let tok = state.engine.tokenizer();
@@ -887,17 +965,20 @@ fn handle_responses(
         }
     };
     let total_prompt_tokens = prompt_tokens.len();
-    if total_prompt_tokens.saturating_add(sampling.max_tokens.max(1)) > cfg.context_length {
+    let Some(clamped_max) =
+        clamp_max_tokens_to_window(requested_max, total_prompt_tokens, cfg.context_length)
+    else {
         return write_json(
             stream,
             "400 Bad Request",
             &json!({"error": {
-                "message": format!("Prompt and output allowance exceed {} tokens", cfg.context_length),
+                "message": format!("Prompt length {total_prompt_tokens} meets or exceeds context limit {}", cfg.context_length),
                 "type": "invalid_request_error",
                 "code": "context_length_exceeded"
             }}),
         );
-    }
+    };
+    sampling.max_tokens = clamped_max;
 
     let rx = match state.engine.submit(prompt_tokens, sampling) {
         Ok(r) => r,
@@ -922,6 +1003,7 @@ fn handle_responses(
     let mut reasoning = String::new();
     let mut content = String::new();
     let mut tool_calls = Vec::new();
+    let mut reasoning_tokens = 0usize;
     let mut final_timings = RequestTimings::default();
 
     if is_stream {
@@ -936,7 +1018,13 @@ fn handle_responses(
         for ev in rx {
             let events = match ev {
                 EngineEvent::PrefillDone { .. } => continue,
-                EngineEvent::Token(tid) => parser.push_text(&decoder.push_token(tid)),
+                EngineEvent::Token(tid) => {
+                    let parsed = parser.push_text(&decoder.push_token(tid));
+                    if token_is_reasoning(&parsed) {
+                        reasoning_tokens += 1;
+                    }
+                    parsed
+                }
                 EngineEvent::Done {
                     finish_reason,
                     timings,
@@ -986,7 +1074,7 @@ fn handle_responses(
                 },
                 output_tokens: final_timings.predicted_n,
                 output_tokens_details: OutputTokensDetails {
-                    reasoning_tokens: 0,
+                    reasoning_tokens: reasoning_tokens.min(final_timings.predicted_n),
                 },
                 total_tokens: total_prompt_tokens + final_timings.predicted_n,
             }),
@@ -1001,7 +1089,11 @@ fn handle_responses(
                 EngineEvent::PrefillDone { .. } => {}
                 EngineEvent::Token(tid) => {
                     let piece = decoder.push_token(tid);
-                    for sev in parser.push_text(&piece) {
+                    let parsed = parser.push_text(&piece);
+                    if token_is_reasoning(&parsed) {
+                        reasoning_tokens += 1;
+                    }
+                    for sev in parsed {
                         collect_stream_event(sev, &mut reasoning, &mut content, &mut tool_calls);
                     }
                 }
@@ -1034,11 +1126,22 @@ fn handle_responses(
             &content,
             &tool_calls,
             total_prompt_tokens,
+            reasoning_tokens.min(final_timings.predicted_n),
             final_timings,
             state,
         );
         write_json(stream, "200 OK", &resp_obj)
     }
+}
+
+fn token_is_reasoning(events: &[StreamEvent]) -> bool {
+    let has_reasoning = events
+        .iter()
+        .any(|ev| matches!(ev, StreamEvent::ReasoningDelta(_)));
+    let has_non_reasoning = events
+        .iter()
+        .any(|ev| matches!(ev, StreamEvent::ContentDelta(_) | StreamEvent::ToolCall(_)));
+    has_reasoning && !has_non_reasoning
 }
 
 fn write_response_effects(stream: &mut TcpStream, effects: Vec<SseEffect>) -> Result<()> {
@@ -1107,6 +1210,7 @@ fn build_responses_object(
     content: &str,
     tool_calls: &[ParsedToolCall],
     total_prompt_tokens: usize,
+    reasoning_tokens: usize,
     timings: RequestTimings,
     state: &ServerState,
 ) -> Value {
@@ -1149,6 +1253,7 @@ fn build_responses_object(
         "usage": {
             "input_tokens": total_prompt_tokens,
             "output_tokens": timings.predicted_n,
+            "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
             "total_tokens": total_prompt_tokens + timings.predicted_n,
             "input_tokens_details": {"cached_tokens": timings.cache_n}
         },
@@ -1158,7 +1263,10 @@ fn build_responses_object(
 
 #[cfg(test)]
 mod tests {
-    use super::{ThinkingMode, parse_thinking_options};
+    use super::{
+        ChatRole, ThinkingMode, clamp_max_tokens_to_window, parse_responses_input,
+        parse_thinking_options,
+    };
     use serde_json::json;
 
     #[test]
@@ -1171,5 +1279,32 @@ mod tests {
             parse_thinking_options(&json!({"reasoning": {"effort": "medium"}})).thinking,
             ThinkingMode::Enabled,
         );
+    }
+
+    #[test]
+    fn qwen_responses_input_attaches_reasoning_and_tool_calls() {
+        let msgs = parse_responses_input(&json!({
+            "instructions": "sys",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "check"}]},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thinking"}]},
+                {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{\"cmd\":\"ls\"}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+            ]
+        }))
+        .expect("responses input with reasoning and tool call should parse");
+        assert_eq!(msgs.len(), 4, "reasoning must attach to assistant message rather than creating user turn");
+        assert_eq!(msgs[2].role, ChatRole::Assistant);
+        assert_eq!(msgs[2].reasoning_content.as_deref(), Some("thinking"));
+        assert_eq!(msgs[2].tool_calls.len(), 1);
+        assert_eq!(msgs[3].role, ChatRole::Tool);
+    }
+
+    #[test]
+    fn qwen_context_window_clamps_default_and_excess_output_budgets() {
+        assert_eq!(clamp_max_tokens_to_window(None, 1000, 262_144), Some(261_144));
+        assert_eq!(clamp_max_tokens_to_window(Some(300_000), 1000, 262_144), Some(261_144));
+        assert_eq!(clamp_max_tokens_to_window(Some(96), 1000, 262_144), Some(96));
+        assert_eq!(clamp_max_tokens_to_window(Some(10), 262_144, 262_144), None);
     }
 }

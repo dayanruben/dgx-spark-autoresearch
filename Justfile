@@ -22,6 +22,7 @@ test-conform:
     cargo test --release -p ds-engine everystate_conform_ -- --nocapture
     cargo test --release -p ds-server everystate_conform_ -- --nocapture
     cargo test --release -p d1-decision everystate_conform_ -- --nocapture
+    cargo test --release -p qwen35-spark everystate_conform_ -- --nocapture
     cargo test --release -p ds-cli --bin ds printer_fsm_tests -- --nocapture
 
 # Strict BeautifulRust clippy (-D warnings) across the entire workspace (0 warnings).

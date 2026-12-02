@@ -188,6 +188,8 @@ pub struct EngineMetrics {
     pub prompt_tokens_total: AtomicU64,
     /// Total cached prefix tokens reused.
     pub cached_tokens_total: AtomicU64,
+    /// Total prefix cache lookup tokens queried (`prompt_n + cache_n`).
+    pub prefix_cache_queries_total: AtomicU64,
     /// Total decode tokens generated.
     pub generated_tokens_total: AtomicU64,
     /// Total prefix cache snapshot hits.
@@ -957,12 +959,6 @@ impl ScratchWorkspace {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum TrunkForwardMode {
-    Prefill { compute_last_logits: bool },
-    MtpVerify,
-}
-
-#[derive(Debug, Clone, Copy)]
 enum MtpHiddenSrc {
     NormBuf,
     ScratchCur,
@@ -1348,6 +1344,12 @@ impl Qwen35Engine {
         Ok(())
     }
 
+    /// Run a forward pass for `tokens` into `slot_idx` (prefill path, supports any `m >= 1`).
+    /// The final prompt chunk produces logits for its last token.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Unrolled 64-layer GDN + Full GQA + FFN prefill forward pass"
+    )]
     fn forward_prefill_chunk(
         &mut self,
         slot_idx: usize,
@@ -1355,28 +1357,8 @@ impl Qwen35Engine {
         prompt_len: usize,
     ) -> Result<()> {
         let compute_last_logits = self.slots[slot_idx].pos + tokens.len() == prompt_len;
-        self.forward_trunk_batch(
-            slot_idx,
-            tokens,
-            TrunkForwardMode::Prefill {
-                compute_last_logits,
-            },
-        )
-    }
-
-    /// Run a batched 64-layer trunk forward pass (`Prefill` or `MtpVerify`).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Unrolled 64-layer GDN + Full GQA + FFN batched trunk pass"
-    )]
-    fn forward_trunk_batch(
-        &mut self,
-        slot_idx: usize,
-        tokens: &[u32],
-        mode: TrunkForwardMode,
-    ) -> Result<()> {
         let m = tokens.len();
-        ensure!(m > 0, "trunk batch cannot be empty");
+        ensure!(m > 0, "prefill chunk cannot be empty");
         let start_pos = self.slots[slot_idx].pos;
         ensure!(
             start_pos + m <= self.engine_cfg.max_ctx,
@@ -1507,24 +1489,6 @@ impl Qwen35Engine {
                             m,
                             nv,
                             d,
-                            &self.stream,
-                        )?;
-                    }
-
-                    if matches!(mode, TrunkForwardMode::MtpVerify) {
-                        self.scratch.mtp_replay_qkv[gdn.gdn_idx].copy_from_device(
-                            &self.scratch.qkv_buf,
-                            m * conv_dim,
-                            &self.stream,
-                        )?;
-                        self.scratch.mtp_replay_alpha[gdn.gdn_idx].copy_from_device(
-                            &self.scratch.alpha_raw,
-                            m * nv,
-                            &self.stream,
-                        )?;
-                        self.scratch.mtp_replay_beta[gdn.gdn_idx].copy_from_device(
-                            &self.scratch.beta_raw,
-                            m * nv,
                             &self.stream,
                         )?;
                     }
@@ -1805,72 +1769,447 @@ impl Qwen35Engine {
         slot.pos += m;
         slot.tokens.extend_from_slice(tokens);
 
-        match mode {
-            TrunkForwardMode::Prefill { compute_last_logits } => {
-                if compute_last_logits {
-                    self.scratch.last_hidden.copy_range_from_device(
-                        0,
-                        &self.scratch.hidden,
-                        (m - 1) * d,
-                        d,
-                        &self.stream,
-                    )?;
-                    rmsnorm_q8_1_f32(
-                        &self.scratch.last_hidden,
-                        &self.weights.output_norm,
-                        &mut self.scratch.q8_buf,
-                        1,
-                        d,
-                        eps,
-                        &self.stream,
-                    )?;
-                    self.weights.output.gemv_q8(
-                        &self.scratch.q8_buf,
-                        &mut self.scratch.logits,
-                        1,
-                        self.config.vocab_size,
-                        d,
-                        &self.stream,
-                    )?;
-                }
-                if self.weights.mtp.is_some()
-                    && self.engine_cfg.enable_mtp
-                    && self.slots[slot_idx].mtp_synced
-                {
-                    self.forward_mtp_prefill_catchup(slot_idx, m, start_pos)?;
-                } else {
-                    self.slots[slot_idx].mtp_synced = false;
-                }
-            }
-            TrunkForwardMode::MtpVerify => {
-                rmsnorm_f32(
-                    &self.scratch.hidden,
-                    &self.weights.output_norm,
-                    &mut self.scratch.mtp_h_trunk,
-                    m,
-                    d,
-                    eps,
-                    &self.stream,
-                )?;
-                quantize_q8_1(
-                    &self.scratch.mtp_h_trunk,
-                    &mut self.scratch.q8_buf,
-                    m,
-                    d,
-                    &self.stream,
-                )?;
-                self.weights.output.gemv_q8(
-                    &self.scratch.q8_buf,
-                    &mut self.scratch.logits,
-                    m,
-                    self.config.vocab_size,
-                    d,
-                    &self.stream,
-                )?;
-            }
+        if compute_last_logits {
+            self.scratch.last_hidden.copy_range_from_device(
+                0,
+                &self.scratch.hidden,
+                (m - 1) * d,
+                d,
+                &self.stream,
+            )?;
+            rmsnorm_q8_1_f32(
+                &self.scratch.last_hidden,
+                &self.weights.output_norm,
+                &mut self.scratch.q8_buf,
+                1,
+                d,
+                eps,
+                &self.stream,
+            )?;
+            self.weights.output.gemv_q8(
+                &self.scratch.q8_buf,
+                &mut self.scratch.logits,
+                1,
+                self.config.vocab_size,
+                d,
+                &self.stream,
+            )?;
+        }
+        if self.weights.mtp.is_some()
+            && self.engine_cfg.enable_mtp
+            && self.slots[slot_idx].mtp_synced
+        {
+            self.forward_mtp_prefill_catchup(slot_idx, m, start_pos)?;
+        } else {
+            self.slots[slot_idx].mtp_synced = false;
         }
 
         Ok(())
+    }
+
+    fn save_mtp_gdn_replay_inputs(
+        &mut self,
+        gdn_idx: usize,
+        batch_len: usize,
+        conv_dim: usize,
+        n_v: usize,
+    ) -> Result<()> {
+        self.scratch.mtp_replay_qkv[gdn_idx].copy_from_device(
+            &self.scratch.qkv_buf,
+            batch_len * conv_dim,
+            &self.stream,
+        )?;
+        self.scratch.mtp_replay_alpha[gdn_idx].copy_from_device(
+            &self.scratch.alpha_raw,
+            batch_len * n_v,
+            &self.stream,
+        )?;
+        self.scratch.mtp_replay_beta[gdn_idx].copy_from_device(
+            &self.scratch.beta_raw,
+            batch_len * n_v,
+            &self.stream,
+        )
+    }
+
+    fn project_and_save_mtp_gdn_inputs(
+        &mut self,
+        layer_idx: usize,
+        batch_len: usize,
+        hidden_dim: usize,
+        conv_dim: usize,
+        inner_dim: usize,
+        n_v: usize,
+    ) -> Result<()> {
+        let LayerAttn::Gdn(gdn) = &self.weights.layers[layer_idx].attn else {
+            bail!("expected GDN layer at index {layer_idx}");
+        };
+        let gdn_idx = gdn.gdn_idx;
+        gdn.attn_qkv.gemv_q8(
+            &self.scratch.q8_buf,
+            &mut self.scratch.qkv_buf,
+            batch_len,
+            conv_dim,
+            hidden_dim,
+            &self.stream,
+        )?;
+        gdn.attn_gate.gemv_q8(
+            &self.scratch.q8_buf,
+            &mut self.scratch.z_buf,
+            batch_len,
+            inner_dim,
+            hidden_dim,
+            &self.stream,
+        )?;
+        gdn.ssm_alpha.gemv_q8(
+            &self.scratch.q8_buf,
+            &mut self.scratch.alpha_raw,
+            batch_len,
+            n_v,
+            hidden_dim,
+            &self.stream,
+        )?;
+        gdn.ssm_beta.gemv_q8(
+            &self.scratch.q8_buf,
+            &mut self.scratch.beta_raw,
+            batch_len,
+            n_v,
+            hidden_dim,
+            &self.stream,
+        )?;
+        self.save_mtp_gdn_replay_inputs(gdn_idx, batch_len, conv_dim, n_v)
+    }
+
+    fn verify_mtp_gdn_layer(
+        &mut self,
+        slot_idx: usize,
+        layer_idx: usize,
+        batch_len: usize,
+    ) -> Result<()> {
+        let hidden_dim = self.config.embedding_length;
+        let eps = self.config.rms_norm_eps;
+        let n_k = self.config.ssm_group_count;
+        let n_v = self.config.ssm_time_step_rank;
+        let state_v = self.config.ssm_state_size;
+        let inner_dim = self.config.ssm_inner_size;
+        let conv_dim = 2 * n_k * state_v + inner_dim;
+
+        self.project_and_save_mtp_gdn_inputs(
+            layer_idx,
+            batch_len,
+            hidden_dim,
+            conv_dim,
+            inner_dim,
+            n_v,
+        )?;
+        let LayerAttn::Gdn(gdn) = &self.weights.layers[layer_idx].attn else {
+            bail!("expected GDN layer at index {layer_idx}");
+        };
+
+        let slot = &mut self.slots[slot_idx];
+        causal_conv1d_silu_f32(
+            &self.scratch.qkv_buf,
+            &gdn.ssm_conv1d,
+            &mut slot.conv_states[gdn.gdn_idx],
+            &mut self.scratch.conv_out,
+            batch_len,
+            conv_dim,
+            &self.stream,
+        )?;
+        gdn_prep_packed_f32(
+            &mut self.scratch.conv_out,
+            &self.scratch.alpha_raw,
+            &self.scratch.beta_raw,
+            &gdn.ssm_dt_bias,
+            &gdn.ssm_a,
+            &mut self.scratch.gdn_gate,
+            &mut self.scratch.gdn_beta,
+            batch_len,
+            n_k,
+            n_v,
+            state_v,
+            eps,
+            &self.stream,
+        )?;
+        gated_delta_net_packed_f32(
+            &self.scratch.conv_out,
+            &self.scratch.gdn_gate,
+            &self.scratch.gdn_beta,
+            &mut slot.ssm_states[gdn.gdn_idx],
+            &mut self.scratch.gdn_out,
+            batch_len,
+            n_k,
+            n_v,
+            state_v,
+            &self.stream,
+        )?;
+        gated_rmsnorm_silu_q8_1_f32(
+            &self.scratch.gdn_out,
+            &gdn.ssm_norm,
+            &self.scratch.z_buf,
+            &mut self.scratch.q8_buf,
+            batch_len,
+            n_v,
+            state_v,
+            eps,
+            &self.stream,
+        )?;
+        gdn.ssm_out.gemv_q8(
+            &self.scratch.q8_buf,
+            &mut self.scratch.proj_out,
+            batch_len,
+            hidden_dim,
+            inner_dim,
+            &self.stream,
+        )
+    }
+
+    fn verify_mtp_full_attn_layer(
+        &mut self,
+        slot_idx: usize,
+        layer_idx: usize,
+        batch_len: usize,
+        start_pos: usize,
+    ) -> Result<()> {
+        let LayerAttn::Full(fa) = &self.weights.layers[layer_idx].attn else {
+            bail!("expected FullAttn layer at index {layer_idx}");
+        };
+        let hidden_dim = self.config.embedding_length;
+        let eps = self.config.rms_norm_eps;
+        let n_q = self.config.head_count;
+        let n_kv = self.config.head_count_kv;
+        let head_dim = self.config.key_length;
+        let q_dim = n_q * head_dim;
+        let kv_dim = n_kv * head_dim;
+        let attn_scale = 1.0_f32 / 16.0_f32;
+        let start_pos_i32 = i32::try_from(start_pos).context("start_pos overflow")?;
+
+        fa.q_proj.gemv_q8(
+            &self.scratch.q8_buf,
+            &mut self.scratch.q_gate_full,
+            batch_len,
+            q_dim * 2,
+            hidden_dim,
+            &self.stream,
+        )?;
+        fa.k_proj.gemv_q8(
+            &self.scratch.q8_buf,
+            &mut self.scratch.k_proj,
+            batch_len,
+            kv_dim,
+            hidden_dim,
+            &self.stream,
+        )?;
+        fa.v_proj.gemv_q8(
+            &self.scratch.q8_buf,
+            &mut self.scratch.v_proj,
+            batch_len,
+            kv_dim,
+            hidden_dim,
+            &self.stream,
+        )?;
+
+        let slot = &mut self.slots[slot_idx];
+        split_q_gate_norm_rope_f32(
+            &self.scratch.q_gate_full,
+            &self.scratch.k_proj,
+            &self.scratch.v_proj,
+            &fa.q_norm,
+            &fa.k_norm,
+            &mut self.scratch.q_split,
+            &mut self.scratch.attn_gate,
+            &mut slot.k_caches[fa.slot_idx],
+            &mut slot.v_caches[fa.slot_idx],
+            None,
+            FullAttnRopeParams {
+                m: batch_len,
+                start_pos_host: start_pos_i32,
+                n_q_heads: n_q,
+                n_kv_heads: n_kv,
+                head_dim,
+                n_rot: self.config.rope_dimension_count,
+                max_ctx: self.engine_cfg.max_ctx,
+                eps,
+                freq_base: self.config.rope_freq_base,
+            },
+            &self.stream,
+        )?;
+        gqa_attn_prefill_f32(
+            &self.scratch.q_split,
+            &self.scratch.attn_gate,
+            &slot.k_caches[fa.slot_idx],
+            &slot.v_caches[fa.slot_idx],
+            &mut self.scratch.attn_out,
+            batch_len,
+            start_pos,
+            n_q,
+            n_kv,
+            head_dim,
+            self.engine_cfg.max_ctx,
+            attn_scale,
+            &self.stream,
+        )?;
+        quantize_q8_1(
+            &self.scratch.attn_out,
+            &mut self.scratch.q8_buf,
+            batch_len,
+            q_dim,
+            &self.stream,
+        )?;
+        fa.o_proj.gemv_q8(
+            &self.scratch.q8_buf,
+            &mut self.scratch.proj_out,
+            batch_len,
+            hidden_dim,
+            q_dim,
+            &self.stream,
+        )
+    }
+
+    fn verify_mtp_ffn_layer(&mut self, layer_idx: usize, batch_len: usize) -> Result<()> {
+        let layer = &self.weights.layers[layer_idx];
+        let hidden_dim = self.config.embedding_length;
+        let ffn_dim = self.config.feed_forward_length;
+        let eps = self.config.rms_norm_eps;
+
+        residual_add_rmsnorm_q8_1_f32(
+            &mut self.scratch.hidden,
+            &self.scratch.proj_out,
+            &layer.post_attn_norm,
+            &mut self.scratch.q8_buf,
+            batch_len,
+            hidden_dim,
+            eps,
+            &self.stream,
+        )?;
+        gemv_q5k_gate_up_swiglu(
+            &layer.ffn_gate.buf,
+            &layer.ffn_up.buf,
+            &self.scratch.q8_buf,
+            &mut self.scratch.ffn_gate,
+            batch_len,
+            ffn_dim,
+            hidden_dim,
+            &self.stream,
+        )?;
+        quantize_q8_1(
+            &self.scratch.ffn_gate,
+            &mut self.scratch.q8_buf,
+            batch_len,
+            ffn_dim,
+            &self.stream,
+        )?;
+        layer.ffn_down.gemv_q8(
+            &self.scratch.q8_buf,
+            &mut self.scratch.proj_out,
+            batch_len,
+            hidden_dim,
+            ffn_dim,
+            &self.stream,
+        )?;
+
+        if let Some(next_layer) = self.weights.layers.get(layer_idx + 1) {
+            residual_add_rmsnorm_q8_1_f32(
+                &mut self.scratch.hidden,
+                &self.scratch.proj_out,
+                &next_layer.attn_norm,
+                &mut self.scratch.q8_buf,
+                batch_len,
+                hidden_dim,
+                eps,
+                &self.stream,
+            )
+        } else {
+            residual_add_inplace_f32(
+                &mut self.scratch.hidden,
+                &self.scratch.proj_out,
+                batch_len * hidden_dim,
+                &self.stream,
+            )
+        }
+    }
+
+    fn forward_trunk_mtp_verify(&mut self, slot_idx: usize, tokens: &[u32]) -> Result<()> {
+        let batch_len = tokens.len();
+        ensure!(
+            (1..=MAX_DECODE_BATCH).contains(&batch_len),
+            "MTP verify batch must be 1..={MAX_DECODE_BATCH}, got {batch_len}"
+        );
+        let start_pos = self.slots[slot_idx].pos;
+        ensure!(
+            start_pos + batch_len <= self.engine_cfg.max_ctx,
+            "context length {} exceeds max_ctx {}",
+            start_pos + batch_len,
+            self.engine_cfg.max_ctx
+        );
+
+        let hidden_dim = self.config.embedding_length;
+        let eps = self.config.rms_norm_eps;
+        let tok_i32: Vec<i32> = tokens
+            .iter()
+            .map(|&tok| i32::try_from(tok).context("token id overflow"))
+            .collect::<Result<Vec<_>>>()?;
+        self.scratch
+            .token_ids
+            .copy_from_host(&tok_i32, &self.stream)?;
+        embed_q5k_f32(
+            &self.weights.token_embd.buf,
+            &self.scratch.token_ids,
+            &mut self.scratch.hidden,
+            batch_len,
+            hidden_dim,
+            &self.stream,
+        )?;
+        rmsnorm_q8_1_f32(
+            &self.scratch.hidden,
+            &self.weights.layers[0].attn_norm,
+            &mut self.scratch.q8_buf,
+            batch_len,
+            hidden_dim,
+            eps,
+            &self.stream,
+        )?;
+
+        let num_layers = self.weights.layers.len();
+        for layer_idx in 0..num_layers {
+            match &self.weights.layers[layer_idx].attn {
+                LayerAttn::Gdn(_) => {
+                    self.verify_mtp_gdn_layer(slot_idx, layer_idx, batch_len)?;
+                }
+                LayerAttn::Full(_) => {
+                    self.verify_mtp_full_attn_layer(slot_idx, layer_idx, batch_len, start_pos)?;
+                }
+            }
+            self.verify_mtp_ffn_layer(layer_idx, batch_len)?;
+        }
+
+        let slot = &mut self.slots[slot_idx];
+        slot.pos += batch_len;
+        slot.tokens.extend_from_slice(tokens);
+
+        rmsnorm_f32(
+            &self.scratch.hidden,
+            &self.weights.output_norm,
+            &mut self.scratch.mtp_h_trunk,
+            batch_len,
+            hidden_dim,
+            eps,
+            &self.stream,
+        )?;
+        quantize_q8_1(
+            &self.scratch.mtp_h_trunk,
+            &mut self.scratch.q8_buf,
+            batch_len,
+            hidden_dim,
+            &self.stream,
+        )?;
+        self.weights.output.gemv_q8(
+            &self.scratch.q8_buf,
+            &mut self.scratch.logits,
+            batch_len,
+            self.config.vocab_size,
+            hidden_dim,
+            &self.stream,
+        )
     }
 
     fn forward_mtp_prefill_catchup(
@@ -2690,13 +3029,12 @@ impl Qwen35Engine {
         u32::try_from(out[0]).context("negative sampled token id")
     }
 
-    fn can_run_mtp(&self, slot_idx: usize, max_new_tokens: usize) -> bool {
+    fn can_run_mtp(&self, slot_idx: usize) -> bool {
         let slot = &self.slots[slot_idx];
         self.weights.mtp.is_some()
             && self.engine_cfg.enable_mtp
             && slot.mtp_synced
             && slot.mtp_pos == slot.pos
-            && max_new_tokens >= 2
             && slot.pos + 1 + MTP_DRAFT_LEN < self.engine_cfg.max_ctx
     }
 
@@ -3026,6 +3364,53 @@ impl Qwen35Engine {
         )
     }
 
+    fn advance_mtp_one_synced(
+        &mut self,
+        slot_idx: usize,
+        token: u32,
+        sampling: &SamplingParams,
+        step_seed: u64,
+    ) -> Result<Vec<u32>> {
+        let d = self.config.embedding_length;
+        let pos0 = self.slots[slot_idx].pos;
+        if let Some(pending) = &self.slots[slot_idx].mtp_pending_h {
+            self.scratch
+                .mtp_h_cur
+                .copy_from_device(pending, d, &self.stream)?;
+        }
+        let tok_i32 = i32::try_from(token).context("MTP token overflow")?;
+        self.scratch
+            .token_ids
+            .copy_from_host(&[tok_i32], &self.stream)?;
+        embed_q5k_f32(
+            &self.weights.token_embd.buf,
+            &self.scratch.token_ids,
+            &mut self.scratch.hidden,
+            1,
+            d,
+            &self.stream,
+        )?;
+        self.forward_mtp_block(
+            slot_idx,
+            1,
+            pos0,
+            MtpHiddenSrc::ScratchCur,
+            MtpOutputMode::KvOnly,
+        )?;
+        self.forward_trunk_mtp_verify(slot_idx, &[token])?;
+        let empty_batch = MtpDraftBatch {
+            drafts: Vec::new(),
+            dists: Vec::new(),
+        };
+        let (_, emitted) = self.accept_mtp_tokens(&empty_batch, sampling, step_seed)?;
+        if let Some(pending) = &mut self.slots[slot_idx].mtp_pending_h {
+            pending.copy_range_from_device(0, &self.scratch.mtp_h_trunk, 0, d, &self.stream)?;
+        }
+        self.slots[slot_idx].mtp_pos = pos0 + 1;
+        self.slots[slot_idx].mtp_synced = true;
+        Ok(emitted)
+    }
+
     fn decode_step_mtp_single(
         &mut self,
         slot_idx: usize,
@@ -3035,28 +3420,30 @@ impl Qwen35Engine {
         max_new_tokens: usize,
         metrics: Option<&EngineMetrics>,
     ) -> Result<Vec<u32>> {
-        if !self.can_run_mtp(slot_idx, max_new_tokens) {
+        if max_new_tokens <= 1 || !self.can_run_mtp(slot_idx) {
+            if self.can_run_mtp(slot_idx) && max_new_tokens == 1 {
+                return self.advance_mtp_one_synced(slot_idx, token, sampling, step_seed);
+            }
             return self
                 .decode_step_single(slot_idx, token, sampling, step_seed)
                 .map(|tok| vec![tok]);
         }
+
+        let d = self.config.embedding_length;
 
         let pos0 = self.slots[slot_idx].pos;
         let k_limit = (max_new_tokens - 1).min(MTP_DRAFT_LEN);
         let draft_batch =
             self.draft_mtp_tokens(slot_idx, token, pos0, k_limit, sampling, step_seed)?;
-        if draft_batch.drafts.is_empty() {
-            return self
-                .decode_step_single(slot_idx, token, sampling, step_seed)
-                .map(|tok| vec![tok]);
-        }
 
         let mut verify_tokens = Vec::with_capacity(1 + draft_batch.drafts.len());
         verify_tokens.push(token);
         verify_tokens.extend_from_slice(&draft_batch.drafts);
 
-        self.backup_gdn_states(slot_idx)?;
-        self.forward_trunk_batch(slot_idx, &verify_tokens, TrunkForwardMode::MtpVerify)?;
+        if verify_tokens.len() > 1 {
+            self.backup_gdn_states(slot_idx)?;
+        }
+        self.forward_trunk_mtp_verify(slot_idx, &verify_tokens)?;
 
         let (n_accepted, emitted) =
             self.accept_mtp_tokens(&draft_batch, sampling, step_seed)?;
@@ -3065,7 +3452,7 @@ impl Qwen35Engine {
             self.restore_and_replay_gdn(slot_idx, n_valid)?;
         }
 
-        let hidden_dim = self.config.embedding_length;
+        let hidden_dim = d;
         {
             let slot = &mut self.slots[slot_idx];
             slot.pos = pos0 + n_valid;
@@ -3086,7 +3473,9 @@ impl Qwen35Engine {
         self.slots[slot_idx].mtp_pos = pos0 + n_valid;
         self.slots[slot_idx].mtp_synced = true;
 
-        if let Some(metrics_ref) = metrics {
+        if !draft_batch.drafts.is_empty()
+            && let Some(metrics_ref) = metrics
+        {
             metrics_ref.mtp_rounds_total.fetch_add(1, Ordering::Relaxed);
             metrics_ref.mtp_drafts_total.fetch_add(
                 u64::try_from(draft_batch.drafts.len()).unwrap_or(0),
@@ -3695,6 +4084,10 @@ fn run_scheduler_loop(
                     metrics
                         .prompt_tokens_total
                         .fetch_add(u64::try_from(prompt_n).unwrap_or(0), Ordering::Relaxed);
+                    metrics.prefix_cache_queries_total.fetch_add(
+                        u64::try_from(prompt_n + cache_n).unwrap_or(0),
+                        Ordering::Relaxed,
+                    );
                     if cache_n > 0 {
                         metrics
                             .cached_tokens_total
@@ -4030,5 +4423,63 @@ impl Drop for EngineHandle {
         }
         // Brief pause not needed; thread join guarantees GPU teardown completes.
         let _ = Duration::ZERO;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    #[test]
+    fn everystate_conform_qwen35_mtp_scheduler_trace() {
+        let trace = [
+            r#"{"state":{"s1Active":false,"s1Pos":0,"s1MtpPos":0,"s1Synced":false,"s2Active":false,"s2Pos":0,"s2MtpPos":0,"s2Synced":false,"snapValid":false,"snapPos":0,"snapSynced":false}}"#,
+            r#"{"action":"AdmitClean1","state":{"s1Active":true,"s1Pos":1,"s1MtpPos":1,"s1Synced":true,"s2Active":false,"s2Pos":0,"s2MtpPos":0,"s2Synced":false,"snapValid":false,"snapPos":0,"snapSynced":false}}"#,
+            r#"{"action":"MtpSpecStep1","state":{"s1Active":true,"s1Pos":3,"s1MtpPos":3,"s1Synced":true,"s2Active":false,"s2Pos":0,"s2MtpPos":0,"s2Synced":false,"snapValid":false,"snapPos":0,"snapSynced":false}}"#,
+            r#"{"action":"SaveSnap1","state":{"s1Active":true,"s1Pos":3,"s1MtpPos":3,"s1Synced":true,"s2Active":false,"s2Pos":0,"s2MtpPos":0,"s2Synced":false,"snapValid":true,"snapPos":3,"snapSynced":true}}"#,
+            r#"{"action":"AdmitClean2","state":{"s1Active":true,"s1Pos":3,"s1MtpPos":3,"s1Synced":true,"s2Active":true,"s2Pos":1,"s2MtpPos":1,"s2Synced":true,"snapValid":true,"snapPos":3,"snapSynced":true}}"#,
+            r#"{"action":"BatchedDecodeStep","state":{"s1Active":true,"s1Pos":4,"s1MtpPos":3,"s1Synced":false,"s2Active":true,"s2Pos":2,"s2MtpPos":1,"s2Synced":false,"snapValid":true,"snapPos":3,"snapSynced":true}}"#,
+            r#"{"action":"Finish1","state":{"s1Active":false,"s1Pos":0,"s1MtpPos":0,"s1Synced":false,"s2Active":true,"s2Pos":2,"s2MtpPos":1,"s2Synced":false,"snapValid":true,"snapPos":3,"snapSynced":true}}"#,
+            r#"{"action":"FallbackSingleStep2","state":{"s1Active":false,"s1Pos":0,"s1MtpPos":0,"s1Synced":false,"s2Active":true,"s2Pos":3,"s2MtpPos":1,"s2Synced":false,"snapValid":true,"snapPos":3,"snapSynced":true}}"#,
+            r#"{"action":"Finish2","state":{"s1Active":false,"s1Pos":0,"s1MtpPos":0,"s1Synced":false,"s2Active":false,"s2Pos":0,"s2MtpPos":0,"s2Synced":false,"snapValid":true,"snapPos":3,"snapSynced":true}}"#,
+            r#"{"action":"AdmitSnap1","state":{"s1Active":true,"s1Pos":4,"s1MtpPos":4,"s1Synced":true,"s2Active":false,"s2Pos":0,"s2MtpPos":0,"s2Synced":false,"snapValid":true,"snapPos":3,"snapSynced":true}}"#,
+            r#"{"action":"MtpSpecStep1","state":{"s1Active":true,"s1Pos":5,"s1MtpPos":5,"s1Synced":true,"s2Active":false,"s2Pos":0,"s2MtpPos":0,"s2Synced":false,"snapValid":true,"snapPos":3,"snapSynced":true}}"#,
+        ];
+
+        let tmp = std::env::temp_dir().join("qwen35_mtp_scheduler_conform.jsonl");
+        let mut file = std::fs::File::create(&tmp).expect("create qwen35 conform trace");
+        for line in &trace {
+            writeln!(file, "{line}").expect("write qwen35 conform line");
+        }
+        drop(file);
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if std::process::Command::new("everystate")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+
+        let out = std::process::Command::new("everystate")
+            .args([
+                "conform",
+                "-config",
+                "specs/Qwen35MtpScheduler.cfg",
+                "specs/Qwen35MtpScheduler.tla",
+                tmp.to_str().expect("utf8 trace path"),
+            ])
+            .current_dir(&root)
+            .output()
+            .expect("invoke everystate conform for Qwen35MtpScheduler");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "everystate conform failed for Qwen35MtpScheduler: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
     }
 }
