@@ -1,8 +1,8 @@
-//! 5-minute-capped benchmark & verification harness for `deepseek-scratch` on DGX Station GB300.
+//! Five-minute benchmark and verification harness for DGX Spark GB10.
 //!
 //! Measures:
-//! 1. SM103 GB300 kernel microbenchmarks (non-mock modes only: `HBM3e` vs Grace NVLink-C2C UVA
-//!    MXFP4 GEMV, FP8 GEMV, Sparse MLA Attention, and real DeepSeek-V4.1 Layer-0 forward pass).
+//! 1. SM121 kernel microbenchmarks for device and pinned-host allocations in unified memory,
+//!    including MXFP4 GEMV, FP8 GEMV, sparse MLA, and a DeepSeek-V4.1 Layer-0 probe.
 //! 2. `OpenAI` Responses API (`/v1/responses`) single-stream & concurrent agentic coding throughput
 //!    (default C=1, 4, 6, 8 with shared long system+repo prefix + DSML tool calls + `<think>`),
 //!    separating TTFT, ITL, decode TPS, and end-to-end TPS without fabricating absent values.
@@ -57,7 +57,7 @@ struct Args {
     /// Comma-separated Responses API concurrency levels (default: 1,4,6,8).
     #[arg(long, default_value = "1,4,6,8")]
     concurrencies: String,
-    /// Only run SM103 GPU kernel + real Layer-0 probe benchmarks (skip HTTP Responses API sweep).
+    /// Only run SM121 GPU kernel + real Layer-0 probe benchmarks (skip HTTP Responses API sweep).
     #[arg(long, default_value_t = false)]
     gpu_only: bool,
     /// Only run the `OpenAI` Responses API Python script coherence check (AST + execution).
@@ -127,9 +127,10 @@ struct WorkloadInfo {
 #[derive(Debug, Clone, Serialize)]
 struct HardwareState {
     compute_gpu_uuid: &'static str,
-    gb300_free_gib: Option<f64>,
-    gb300_used_gib: Option<f64>,
-    gb300_total_gib: Option<f64>,
+    memory_kind: &'static str,
+    memory_available_gib: Option<f64>,
+    memory_used_gib: Option<f64>,
+    memory_total_gib: Option<f64>,
     gpu_state_source: String,
     nvidia_smi_raw: Option<String>,
 }
@@ -408,8 +409,8 @@ struct CycleReport {
     timed_out: bool,
     exit_code: i32,
     failure: Option<String>,
-    gb300_free_gib: Option<f64>,
-    gb300_total_gib: Option<f64>,
+    memory_available_gib: Option<f64>,
+    memory_total_gib: Option<f64>,
     context_length: String,
     kv_capacity: String,
     kv_precision: String,
@@ -712,7 +713,7 @@ fn collect_revision_info() -> RevisionInfo {
 /// Passive read-only GPU/unified-memory query (zero CUDA context, zero GPU allocation).
 /// Queries `nvidia-smi` first and falls back to `/proc/meminfo` on unified-memory DGX Spark
 /// GB10 where `nvidia-smi` reports `memory.free/used/total = [N/A]`.
-fn query_gb300_hbm_passive() -> HardwareState {
+fn query_gb10_memory_passive() -> HardwareState {
     let out = Command::new("timeout")
         .args([
             "2",
@@ -737,9 +738,10 @@ fn query_gb300_hbm_passive() -> HardwareState {
         if nums.len() >= 3 {
             return HardwareState {
                 compute_gpu_uuid: ds_config::GB10_UUID,
-                gb300_free_gib: Some(nums[0] / 1024.0),
-                gb300_used_gib: Some(nums[1] / 1024.0),
-                gb300_total_gib: Some(nums[2] / 1024.0),
+                memory_kind: "unified",
+                memory_available_gib: Some(nums[0] / 1024.0),
+                memory_used_gib: Some(nums[1] / 1024.0),
+                memory_total_gib: Some(nums[2] / 1024.0),
                 gpu_state_source: "nvidia-smi (passive, no CUDA init)".into(),
                 nvidia_smi_raw: Some(raw),
             };
@@ -756,9 +758,10 @@ fn query_gb300_hbm_passive() -> HardwareState {
         let used_gib = (total_gib - free_gib).max(0.0);
         return HardwareState {
             compute_gpu_uuid: ds_config::GB10_UUID,
-            gb300_free_gib: Some(free_gib),
-            gb300_used_gib: Some(used_gib),
-            gb300_total_gib: Some(total_gib),
+            memory_kind: "unified",
+            memory_available_gib: Some(free_gib),
+            memory_used_gib: Some(used_gib),
+            memory_total_gib: Some(total_gib),
             gpu_state_source: "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])"
                 .into(),
             nvidia_smi_raw: raw_opt,
@@ -767,9 +770,10 @@ fn query_gb300_hbm_passive() -> HardwareState {
 
     HardwareState {
         compute_gpu_uuid: ds_config::GB10_UUID,
-        gb300_free_gib: None,
-        gb300_used_gib: None,
-        gb300_total_gib: None,
+        memory_kind: "unified",
+        memory_available_gib: None,
+        memory_used_gib: None,
+        memory_total_gib: None,
         gpu_state_source: if raw_opt.is_some() {
             "nvidia-smi (unparseable output) and /proc/meminfo unavailable".into()
         } else {
@@ -790,7 +794,7 @@ fn query_service_state() -> ServiceState {
     ServiceState {
         vllm_current_active,
         live_services_modified: false,
-        note: "Read-only observation; no live services stopped, restarted, or queried.".into(),
+        note: "Read-only observation; service status observed without changing the service.".into(),
     }
 }
 
@@ -1126,7 +1130,7 @@ fn run_ruby_gol_longform_check(
     }
 }
 
-fn bench_sm103_kernels(deadline: Instant) -> Result<(f64, f64, Vec<KernelBenchResult>)> {
+fn bench_sm121_kernels(deadline: Instant) -> Result<(f64, f64, Vec<KernelBenchResult>)> {
     let dev = Gb300Device::init()?;
     let (free_b, total_b) = dev.mem_info()?;
     let free_gib = free_b as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -1134,7 +1138,7 @@ fn bench_sm103_kernels(deadline: Instant) -> Result<(f64, f64, Vec<KernelBenchRe
     let stream = dev.create_stream()?;
     let mut results = Vec::new();
 
-    // 1. MXFP4 Expert w1 [2304, 5120] GEMV in HBM3e
+    // 1. MXFP4 Expert w1 [2304, 5120] GEMV from device allocations
     if Instant::now() < deadline {
         let (m, n, k) = (1usize, ds41::MOE_INTERMEDIATE_SIZE, ds41::HIDDEN_SIZE);
         let a = DeviceBuf::from_slice(&vec![bf16::from_f32(0.5).to_bits(); m * k], &stream)?;
@@ -1185,13 +1189,13 @@ fn bench_sm103_kernels(deadline: Instant) -> Result<(f64, f64, Vec<KernelBenchRe
         let bytes = (n * (k / 2) + n * (k / 32) + m * k * 2 + m * n * 2) as f64;
         results.push(KernelBenchResult {
             name: "mxfp4_expert_w1 (1x2304x5120)".into(),
-            tier: "HBM3e",
+            tier: "device_allocation",
             iters,
             avg_us,
             effective_gb_s: Some(bytes / (avg_us * 1e-6) / 1e9),
         });
 
-        // 2. Same MXFP4 Expert w1 [2304, 5120] GEMV from Grace LPDDR5x NVLink-C2C UVA
+        // 2. Same MXFP4 Expert w1 [2304, 5120] GEMV from CUDA-mapped pinned host allocations
         let b_uva = UvaPinnedBuf::from_slice(&vec![0x22u8; n * (k / 2)])?;
         let s_uva = UvaPinnedBuf::from_slice(&vec![127u8; n * (k / 32)])?;
         for _ in 0..10 {
@@ -1234,14 +1238,14 @@ fn bench_sm103_kernels(deadline: Instant) -> Result<(f64, f64, Vec<KernelBenchRe
         let avg_uva_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
         results.push(KernelBenchResult {
             name: "mxfp4_expert_w1 (1x2304x5120)".into(),
-            tier: "Grace-C2C-UVA",
+            tier: "pinned_host_allocation",
             iters,
             avg_us: avg_uva_us,
             effective_gb_s: Some(bytes / (avg_uva_us * 1e-6) / 1e9),
         });
     }
 
-    // 3. FP8 block-32 UE8M0 wq_b [32768, 1280] via SM103 cuBLASLt tcgen05 MXFP8 in HBM3e
+    // 3. FP8 block-32 UE8M0 wq_b [32768, 1280] via cuBLASLt on device allocations
     if Instant::now() < deadline {
         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
         let (m, n, k) = (8usize, 32_768usize, ds41::Q_LORA_RANK);
@@ -1305,7 +1309,7 @@ fn bench_sm103_kernels(deadline: Instant) -> Result<(f64, f64, Vec<KernelBenchRe
         let bytes = (n * k + (n / 32) * (k / 32) + m * k * 2 + m * n * 2) as f64;
         results.push(KernelBenchResult {
             name: "fp8_block32_wq_b (1x32768x1280)".into(),
-            tier: "HBM3e",
+            tier: "device_allocation",
             iters,
             avg_us,
             effective_gb_s: Some(bytes / (avg_us * 1e-6) / 1e9),
@@ -1368,7 +1372,7 @@ fn bench_sm103_kernels(deadline: Instant) -> Result<(f64, f64, Vec<KernelBenchRe
         let avg_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
         results.push(KernelBenchResult {
             name: "sparse_mla_attn (B=1, H=64, D=512, topk=640)".into(),
-            tier: "HBM3e",
+            tier: "device_allocation",
             iters,
             avg_us,
             effective_gb_s: None,
@@ -1396,13 +1400,13 @@ fn bench_real_layer0_probe(deadline: Instant) -> Result<Vec<LayerProbeResult>> {
         let used_gib = (t2.saturating_sub(f2)) as f64 / (1024.0 * 1024.0 * 1024.0);
         let free2_gib = f2 as f64 / (1024.0 * 1024.0 * 1024.0);
         println!(
-            "\n### Full 40-Layer DeepSeek-V4.1-Flash-1017 Loaded on GB300 in {:.1}s ({} HBM experts / {} UVA experts)",
+            "\n### Full 40-Layer DeepSeek-V4.1-Flash-1017 Loaded in {:.1}s ({} device-resident experts / {} host-mapped experts)",
             t_load.elapsed().as_secs_f32(),
             r.loaded_hbm_experts,
             r.loaded_uva_experts
         );
         println!(
-            "- **Live GB300 HBM3e Used**: {used_gib:.2} GiB / {:.2} GiB ({free2_gib:.2} GiB free for MLA KV cache)",
+            "- **Live CUDA Memory Used**: {used_gib:.2} GiB / {:.2} GiB ({free2_gib:.2} GiB free for MLA KV cache)",
             total_b as f64 / (1024.0 * 1024.0 * 1024.0)
         );
         if let Ok(smi) = std::process::Command::new("timeout")
@@ -1410,7 +1414,7 @@ fn bench_real_layer0_probe(deadline: Instant) -> Result<Vec<LayerProbeResult>> {
                 "2",
                 "nvidia-smi",
                 "--id",
-                ds_config::GB300_UUID,
+                ds_config::GB10_UUID,
                 "--query-gpu=name,memory.used,memory.free,memory.total,utilization.gpu",
                 "--format=csv",
             ])
@@ -1480,11 +1484,11 @@ fn run_responses_concurrency(
     deadline: Instant,
 ) -> Result<(ConcurrencyResult, Vec<String>)> {
     use std::io::{BufRead, BufReader};
-    let shared_repo_ctx = "You are an expert Rust + CUDA systems coding agent working on `deepseek-scratch` on DGX Station GB300.\n\
+    let shared_repo_ctx = "You are an expert Rust + CUDA systems coding agent working on `dgx-spark-autoresearch` for DGX Spark GB10.\n\
 Repository summary:\n\
 - crates/ds-arena: BumpArena implementing Rust 1.100 std::alloc::Allocator\n\
-- crates/ds-cuda: SM103 CUDA kernels for MXFP4, FP8 UE8M0, Sparse MLA, HC Sinkhorn-20\n\
-- crates/ds-engram: Grace Neoverse-V2 parallel Engram lookup tables\n\
+- crates/ds-cuda: SM121 CUDA kernels for MXFP4, FP8 UE8M0, Sparse MLA, HC Sinkhorn-20\n\
+- crates/ds-engram: CPU-side parallel Engram lookup tables\n\
 - crates/ds-engine: Continuous-batching scheduler + prefix-cached paged MLA KV\n\
 - crates/ds-server: OpenAI Responses API SSE server\n"
         .repeat(12);
@@ -1506,7 +1510,7 @@ Repository summary:\n\
             let mut body = json!({
                 "model": "current",
                 "instructions": instructions,
-                "input": format!("Agent task #{idx}: Optimize the MXFP4 SM103 kernel for higher HBM3e and Grace C2C UVA throughput and verify arena lifetimes."),
+                "input": format!("Agent task #{idx}: Optimize the MXFP4 SM121 kernel for higher unified-memory throughput and verify arena lifetimes."),
                 "stream": true,
                 "max_output_tokens": max_output_tokens,
                 "temperature": 0.0,
@@ -1582,7 +1586,7 @@ fn fmt_opt_usize(v: Option<usize>) -> String {
 
 fn render_markdown(report: &CycleReport) -> String {
     let mut md = String::new();
-    md.push_str("# deepseek-scratch Test & Benchmark Cycle Results\n\n");
+    md.push_str("# DGX Spark Test & Benchmark Cycle Results\n\n");
     md.push_str(&format!(
         "- **Mode**: `{}` (`engine_mode={}`, `is_real_model={}`) | **Elapsed**: `{:.2}s` (bench `{:.2}s`) / `{}s` cap (timed_out=`{}`, exit=`{}`)\n",
         report.mode,
@@ -1594,16 +1598,16 @@ fn render_markdown(report: &CycleReport) -> String {
         report.timed_out,
         report.exit_code
     ));
-    let hbm_str = match (report.gb300_free_gib, report.gb300_total_gib) {
+    let memory_line = match (report.memory_available_gib, report.memory_total_gib) {
         (Some(free), Some(total)) => {
             format!(
-                "`{free:.2} GiB` free / `{total:.2} GiB` total ({})",
+                "`{free:.2} GiB` available / `{total:.2} GiB` total ({})",
                 report.hardware.gpu_state_source
             )
         }
         _ => format!("`not measured` ({})", report.hardware.gpu_state_source),
     };
-    md.push_str(&format!("- **GB300 HBM3e**: {hbm_str}\n"));
+    md.push_str(&format!("- **GB10 Unified Memory**: {memory_line}\n"));
     let dirty_str = match report.revision.git_dirty {
         Some(true) => "true",
         Some(false) => "false",
@@ -1693,7 +1697,7 @@ fn render_markdown(report: &CycleReport) -> String {
     ));
 
     if !report.kernels.is_empty() {
-        md.push_str("## SM103 Kernel Microbenchmarks\n\n");
+        md.push_str("## SM121 Kernel Microbenchmarks\n\n");
         md.push_str("| Kernel | Tier | Avg Latency (us) | Effective BW (GB/s) |\n");
         md.push_str("|--------|------|-----------------:|--------------------:|\n");
         for k in &report.kernels {
@@ -1833,16 +1837,17 @@ fn run_main() -> Result<u8> {
     let service_state = query_service_state();
     let native_context_length = read_native_context_length();
 
-    // 1. SM103 kernel microbenchmarks (NEVER run CUDA in mock or coherence-only modes!)
+    // 1. SM121 kernel microbenchmarks (NEVER run CUDA in mock or coherence-only modes!)
     let (hardware, kernels) = if is_mock || args.coherence_only {
-        (query_gb300_hbm_passive(), Vec::new())
+        (query_gb10_memory_passive(), Vec::new())
     } else {
-        let (free_gib, total_gib, ks) = bench_sm103_kernels(deadline)?;
+        let (free_gib, total_gib, ks) = bench_sm121_kernels(deadline)?;
         let hw = HardwareState {
             compute_gpu_uuid: ds_config::GB10_UUID,
-            gb300_free_gib: Some(free_gib),
-            gb300_used_gib: Some((total_gib - free_gib).max(0.0)),
-            gb300_total_gib: Some(total_gib),
+            memory_kind: "unified",
+            memory_available_gib: Some(free_gib),
+            memory_used_gib: Some((total_gib - free_gib).max(0.0)),
+            memory_total_gib: Some(total_gib),
             gpu_state_source: "cudaMemGetInfo (GB10 SM121 unified)".into(),
             nvidia_smi_raw: None,
         };
@@ -2050,15 +2055,15 @@ fn run_main() -> Result<u8> {
             let ctx = ds_engine::GB300_ACTUAL_MAX_CONTEXT_TOKENS;
             let bytes_per_slot = (ctx / 2 * 3 + ctx) * (512 + 128) * 2; // 4-source BF16 compress_kv + index_k
             KvCapacityStatus {
-                status: "BUDGETED (demand-paged ATS Grace-C2C UVA; full-1M runtime NOT YET VALIDATED)",
+                status: "LEGACY DEEPSEEK KV ESTIMATE (full-model execution unvalidated on DGX Spark)",
                 reserved_kv_bytes: Some((max_slots * bytes_per_slot) as u64),
                 usable_kv_tokens: Some((max_slots * ctx) as u64),
-                prefix_cache_allowance: Some("16 GiB Grace UVA LRU cap (max 16 snapshots)".into()),
+                prefix_cache_allowance: Some("16 GiB host-memory LRU cap (max 16 snapshots)".into()),
                 runtime_safety_headroom_bytes: hardware
-                    .gb300_free_gib
+                    .memory_available_gib
                     .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64),
                 note: format!(
-                    "Supported context={ctx} tokens/req across {max_slots} slots ({} total tokens) in native BF16 ATS Grace UVA ({:.2} GiB/1M-req, 0 HBM); full-1M execution not yet validated in this cycle.",
+                    "Supported context={ctx} tokens/req across {max_slots} slots ({} total tokens) under the original DeepSeek KV plan ({:.2} GiB/1M-req); full-1M execution not yet validated in this cycle.",
                     max_slots * ctx,
                     bytes_per_slot as f64 / (1024.0 * 1024.0 * 1024.0)
                 ),
@@ -2080,7 +2085,7 @@ fn run_main() -> Result<u8> {
             spills_local_mem: None,
             shared_mem_bytes: None,
             dominant_stalls: None,
-            note: "SM103 compiler register/spill reports and hardware stall counters not collected in this cycle.".into(),
+            note: "SM121 compiler register/spill reports and hardware stall counters not collected in this cycle.".into(),
         },
     };
 
@@ -2107,7 +2112,7 @@ fn run_main() -> Result<u8> {
     };
 
     let report = CycleReport {
-        schema_version: 2,
+        schema_version: 3,
         timestamp: cycle_stamp,
         timestamp_unix: now_unix,
         mode: format!("{:?}", args.mode),
@@ -2119,8 +2124,8 @@ fn run_main() -> Result<u8> {
         timed_out,
         exit_code,
         failure: failure.clone(),
-        gb300_free_gib: hardware.gb300_free_gib,
-        gb300_total_gib: hardware.gb300_total_gib,
+        memory_available_gib: hardware.memory_available_gib,
+        memory_total_gib: hardware.memory_total_gib,
         context_length: if is_real_model {
             format!(
                 "{} supported (native={}, full-1M quality NOT YET VALIDATED)",
@@ -2134,7 +2139,7 @@ fn run_main() -> Result<u8> {
             )
         },
         kv_capacity: if is_real_model {
-            "16 x 1,048,576 = 16,777,216 tokens native BF16 ATS Grace-C2C UVA (3.125 GiB/1M-req, 0 HBM)".into()
+            "Original DeepSeek KV estimate: 16 x 1,048,576 tokens (3.125 GiB per slot), unvalidated on DGX Spark".into()
         } else {
             "NOT MEASURED".into()
         },
@@ -2214,12 +2219,12 @@ fn run_main() -> Result<u8> {
         println!("METRIC proj_c16_agg_tps={:.3}", p16.projected_aggregate_tps);
     }
     for k in &report.kernels {
-        if k.name.starts_with("mxfp4_expert_w1") && k.tier == "HBM3e" {
+        if k.name.starts_with("mxfp4_expert_w1") && k.tier == "device_allocation" {
             if let Some(bw) = k.effective_gb_s {
                 println!("METRIC mxfp4_hbm_gbs={bw:.2}");
             }
             println!("METRIC mxfp4_hbm_us={:.2}", k.avg_us);
-        } else if k.name.starts_with("mxfp4_expert_w1") && k.tier == "Grace-C2C-UVA" {
+        } else if k.name.starts_with("mxfp4_expert_w1") && k.tier == "pinned_host_allocation" {
             if let Some(bw) = k.effective_gb_s {
                 println!("METRIC mxfp4_uva_gbs={bw:.2}");
             }

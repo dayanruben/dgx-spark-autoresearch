@@ -85,7 +85,7 @@ emit_fallback_receipt() {
   fi
 
   local smi_raw="" free_gib="null" used_gib="null" total_gib="null" gpu_src="not measured (skipped near deadline)"
-  local vllm_active=""
+  local qwen_active=""
   local probe_rem=$(( MAX_CYCLE_SECONDS - ( $(date +%s) - START_TS ) ))
   if (( probe_rem >= 3 )); then
     if [[ -n "$(timeout --kill-after=1 2 git status --porcelain 2>/dev/null || true)" ]]; then
@@ -142,7 +142,7 @@ emit_fallback_receipt() {
         gpu_src="/proc/meminfo (GB10 unified memory; nvidia-smi unavailable)"
       fi
     fi
-    vllm_active="$(timeout --kill-after=1 2 systemctl --user is-active qwen-blend.service 2>/dev/null || true)"
+    qwen_active="$(timeout --kill-after=1 2 systemctl --user is-active qwen-blend.service 2>/dev/null || true)"
   fi
 
   # Capture elapsed immediately before receipt publication so probe time is included.
@@ -162,13 +162,13 @@ emit_fallback_receipt() {
     --argjson timed_out "$timed_out" \
     --argjson exit_code "$exit_code" \
     --arg failure "$failure_msg" \
-    --argjson gb300_free_gib "$free_gib" \
-    --argjson gb300_used_gib "$used_gib" \
-    --argjson gb300_total_gib "$total_gib" \
+    --argjson memory_available_gib "$free_gib" \
+    --argjson memory_used_gib "$used_gib" \
+    --argjson memory_total_gib "$total_gib" \
     --arg gpu_src "$gpu_src" \
     --arg smi_raw "$smi_raw" \
     --arg gpu_uuid "$GB10_UUID" \
-    --arg vllm_active "$vllm_active" \
+    --arg qwen_active "$qwen_active" \
     --arg git_sha "$git_sha" \
     --arg git_short "$git_short" \
     --argjson git_dirty "$git_dirty_bool" \
@@ -180,7 +180,7 @@ emit_fallback_receipt() {
     --arg bench_st "$bench_st" \
     --arg workload_name "$workload_name" \
     '{
-      schema_version: 2,
+      schema_version: 3,
       timestamp: $timestamp,
       timestamp_unix: $timestamp_unix,
       mode: $mode,
@@ -192,8 +192,8 @@ emit_fallback_receipt() {
       timed_out: $timed_out,
       exit_code: $exit_code,
       failure: (if ($failure | length) > 0 then $failure else null end),
-      gb300_free_gib: $gb300_free_gib,
-      gb300_total_gib: $gb300_total_gib,
+      memory_available_gib: $memory_available_gib,
+      memory_total_gib: $memory_total_gib,
       context_length: "NOT VALIDATED",
       kv_capacity: "NOT MEASURED",
       kv_precision: "NOT VALIDATED",
@@ -201,8 +201,8 @@ emit_fallback_receipt() {
         git_sha: (if ($git_sha | length) > 0 then $git_sha else null end),
         git_short_sha: (if ($git_short | length) > 0 then $git_short else null end),
         git_dirty: $git_dirty,
-        model_symlink: "models/deepseek-4.1-flash-1017",
-        model_snapshot: (if ($model_snap | length) > 0 then $model_snap else null end)
+        model_symlink: (if $engine_mode == "gb300_full" or $engine_mode == "gb300_probe" then "models/deepseek-4.1-flash-1017" else null end),
+        model_snapshot: (if ($engine_mode == "gb300_full" or $engine_mode == "gb300_probe") and ($model_snap | length) > 0 then $model_snap else null end)
       },
       stages: {
         build: { status: $build_st, detail: null },
@@ -225,16 +225,17 @@ emit_fallback_receipt() {
       },
       hardware: {
         compute_gpu_uuid: $gpu_uuid,
-        gb300_free_gib: $gb300_free_gib,
-        gb300_used_gib: $gb300_used_gib,
-        gb300_total_gib: $gb300_total_gib,
+        memory_kind: "unified",
+        memory_available_gib: $memory_available_gib,
+        memory_used_gib: $memory_used_gib,
+        memory_total_gib: $memory_total_gib,
         gpu_state_source: $gpu_src,
         nvidia_smi_raw: (if ($smi_raw | length) > 0 then $smi_raw else null end)
       },
       service_state: {
-        vllm_current_active: (if ($vllm_active | length) > 0 then $vllm_active else null end),
+        qwen_blend_active: (if ($qwen_active | length) > 0 then $qwen_active else null end),
         live_services_modified: false,
-        note: "Read-only observation; no live services stopped, restarted, or queried."
+        note: "Read-only observation; service status observed without changing the service."
       },
       validation: {
         native_precision: "NOT VALIDATED",
@@ -273,21 +274,21 @@ emit_fallback_receipt() {
     }' > "$tmp_json"
   mv -f "$tmp_json" "$CYCLE_JSON"
 
-  local hbm_line="not measured (${gpu_src})"
+  local memory_line="not measured (${gpu_src})"
   if [[ "$free_gib" != "null" && "$total_gib" != "null" ]]; then
-    hbm_line="\`${free_gib} GiB\` free / \`${total_gib} GiB\` total (${gpu_src})"
+    memory_line="\`${free_gib} GiB\` free / \`${total_gib} GiB\` total (${gpu_src})"
   fi
 
   {
-    printf '# deepseek-scratch Test & Benchmark Cycle Results\n\n'
+    printf '# DGX Spark Test & Benchmark Cycle Results\n\n'
     printf -- '- **Mode**: `%s` (`engine_mode=%s`, `is_real_model=false`) | **Elapsed**: `%ss` / `%ss` cap (timed_out=`%s`, exit=`%s`)\n' \
       "$mode_label" "$engine_mode" "$elapsed_s" "$MAX_CYCLE_SECONDS" "$timed_out" "$exit_code"
-    printf -- '- **GB10 Unified Memory**: %s\n' "$hbm_line"
+    printf -- '- **GB10 Unified Memory**: %s\n' "$memory_line"
     printf -- '- **Revision**: `%s` (dirty=`%s`, model_snapshot=`%s`)\n' \
       "${git_short:-unknown}" "$git_dirty_bool" "${model_snap:-not resolved}"
     printf -- '- **Stages**: build=`%s`, unit_tests=`%s`, cuda_kernels=`%s`, benchmark=`%s`\n' \
       "$build_st" "$unit_st" "$cuda_st" "$bench_st"
-    printf -- '- **Live Services**: `qwen-blend.service=%s` (modified=`false`)\n' "${vllm_active:-unknown}"
+    printf -- '- **Live Services**: `qwen-blend.service=%s` (modified=`false`)\n' "${qwen_active:-unknown}"
     if [[ -n "$failure_msg" ]]; then
       printf -- '- **Failure**: `%s`\n' "$failure_msg"
     fi
@@ -365,7 +366,7 @@ case "$MODE" in
     ;;
 esac
 
-echo "=== deepseek-scratch test cycle (cap=${MAX_CYCLE_SECONDS}s, inner_cap=${INNER_CAP}s, mode=${MODE}, stamp=${CYCLE_STAMP}) ==="
+echo "=== DGX Spark test cycle (cap=${MAX_CYCLE_SECONDS}s, inner_cap=${INNER_CAP}s, mode=${MODE}, stamp=${CYCLE_STAMP}) ==="
 
 BUILD_ST="not_run"
 UNIT_ST="not_run"
