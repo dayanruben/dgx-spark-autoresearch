@@ -1518,34 +1518,145 @@ gqa_attn_decode_f32_kernel(
         scale);
 }
 
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(256, 2)
 gqa_attn_prefill_f32_kernel(
     const float* __restrict__ q,
     const float* __restrict__ gate,
     const __half* __restrict__ k_cache,
     const __half* __restrict__ v_cache,
     float* __restrict__ out,
+    int m,
     int start_pos,
     int n_q_heads,
     int n_kv_heads,
     int max_ctx,
     float scale) {
-    const int qh = blockIdx.x;
-    const int tok = blockIdx.y;
-    const int group = n_q_heads / n_kv_heads;
-    const int kvh = qh / group;
-    const int seq_len = start_pos + tok + 1;
+    constexpr int BQ = 8;
+    constexpr int BKV = 32;
+    constexpr int DIMS_PER_LANE = 8; // 32 lanes * 8 = 256
 
-    const size_t q_off = (static_cast<size_t>(tok) * n_q_heads + qh) * 256;
+    const int group = n_q_heads / n_kv_heads;
+    const int local_qh = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int q_tile = blockIdx.z;
+    const int qh = kvh * group + local_qh;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d_base = lane * DIMS_PER_LANE;
+
+    const int tile_q_start = q_tile * BQ;
+    const int tile_q_end = min(tile_q_start + BQ, m);
+    if (tile_q_start >= m) return;
+
+    const int tok = tile_q_start + warp_id;
+    const bool active_tok = (tok < m);
+    const int cta_kv_end = start_pos + tile_q_end;
+    const int my_kv_end = active_tok ? (start_pos + tok + 1) : 0;
+
+    const size_t q_off = active_tok ? ((static_cast<size_t>(tok) * n_q_heads + qh) * 256) : 0;
+    float4 q0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 q1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (active_tok) {
+        q0 = *reinterpret_cast<const float4*>(q + q_off + d_base);
+        q1 = *reinterpret_cast<const float4*>(q + q_off + d_base + 4);
+    }
+
     const size_t kv_off = static_cast<size_t>(kvh) * max_ctx * 256;
-    gqa_attn_head_impl<4>(
-        q + q_off,
-        gate + q_off,
-        k_cache + kv_off,
-        v_cache + kv_off,
-        out + q_off,
-        seq_len,
-        scale);
+    const __half* k_kv = k_cache + kv_off;
+    const __half* v_kv = v_cache + kv_off;
+
+    __shared__ __half smem_k[BKV][256];
+    __shared__ __half smem_v[BKV][256];
+    __shared__ float smem_s[BQ][BKV];
+
+    float acc[DIMS_PER_LANE] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+
+    for (int kv_base = 0; kv_base < cta_kv_end; kv_base += BKV) {
+        const int tile_len = min(BKV, cta_kv_end - kv_base);
+
+        // Cooperatively stage K and V tiles [tile_len, 256] across all 8 warps.
+        for (int r = warp_id; r < tile_len; r += BQ) {
+            const size_t row_off = static_cast<size_t>(kv_base + r) * 256 + d_base;
+            *reinterpret_cast<uint4*>(&smem_k[r][d_base]) = *reinterpret_cast<const uint4*>(k_kv + row_off);
+            *reinterpret_cast<uint4*>(&smem_v[r][d_base]) = *reinterpret_cast<const uint4*>(v_kv + row_off);
+        }
+        __syncthreads();
+
+        const int my_tile_len = max(0, min(tile_len, my_kv_end - kv_base));
+        if (my_tile_len > 0) {
+            for (int r = 0; r < my_tile_len; ++r) {
+                const uint4 k_pack = *reinterpret_cast<const uint4*>(&smem_k[r][d_base]);
+                const half2* kh2 = reinterpret_cast<const half2*>(&k_pack);
+                const float2 k0 = __half22float2(kh2[0]);
+                const float2 k1 = __half22float2(kh2[1]);
+                const float2 k2 = __half22float2(kh2[2]);
+                const float2 k3 = __half22float2(kh2[3]);
+
+                const float dot = q0.x * k0.x + q0.y * k0.y + q0.z * k1.x + q0.w * k1.y
+                                + q1.x * k2.x + q1.y * k2.y + q1.z * k3.x + q1.w * k3.y;
+                const float score = warp_reduce_sum<32>(dot) * scale;
+                if (lane == 0) {
+                    smem_s[warp_id][r] = score;
+                }
+            }
+            __syncwarp();
+
+            const float s_lane = (lane < my_tile_len) ? smem_s[warp_id][lane] : -FLT_MAX;
+            const float tile_m = warp_reduce_max<32>(s_lane);
+            const float m_new = fmaxf(m_max, tile_m);
+            const float alpha = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - m_new);
+            const float p_lane = (lane < my_tile_len) ? expf(s_lane - m_new) : 0.0f;
+            smem_s[warp_id][lane] = p_lane;
+            const float tile_l = warp_reduce_sum<32>(p_lane);
+            __syncwarp();
+
+            l_sum = l_sum * alpha + tile_l;
+            m_max = m_new;
+#pragma unroll
+            for (int j = 0; j < DIMS_PER_LANE; ++j) {
+                acc[j] *= alpha;
+            }
+
+            for (int r = 0; r < my_tile_len; ++r) {
+                const float p = smem_s[warp_id][r];
+                const uint4 v_pack = *reinterpret_cast<const uint4*>(&smem_v[r][d_base]);
+                const half2* vh2 = reinterpret_cast<const half2*>(&v_pack);
+                const float2 v0 = __half22float2(vh2[0]);
+                const float2 v1 = __half22float2(vh2[1]);
+                const float2 v2 = __half22float2(vh2[2]);
+                const float2 v3 = __half22float2(vh2[3]);
+
+                acc[0] = fmaf(p, v0.x, acc[0]);
+                acc[1] = fmaf(p, v0.y, acc[1]);
+                acc[2] = fmaf(p, v1.x, acc[2]);
+                acc[3] = fmaf(p, v1.y, acc[3]);
+                acc[4] = fmaf(p, v2.x, acc[4]);
+                acc[5] = fmaf(p, v2.y, acc[5]);
+                acc[6] = fmaf(p, v3.x, acc[6]);
+                acc[7] = fmaf(p, v3.y, acc[7]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active_tok) {
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        const float4 g0 = *reinterpret_cast<const float4*>(gate + q_off + d_base);
+        const float4 g1 = *reinterpret_cast<const float4*>(gate + q_off + d_base + 4);
+        *reinterpret_cast<float4*>(out + q_off + d_base) = make_float4(
+            acc[0] * inv_l * sigmoid_f32(g0.x),
+            acc[1] * inv_l * sigmoid_f32(g0.y),
+            acc[2] * inv_l * sigmoid_f32(g0.z),
+            acc[3] * inv_l * sigmoid_f32(g0.w));
+        *reinterpret_cast<float4*>(out + q_off + d_base + 4) = make_float4(
+            acc[4] * inv_l * sigmoid_f32(g1.x),
+            acc[5] * inv_l * sigmoid_f32(g1.y),
+            acc[6] * inv_l * sigmoid_f32(g1.z),
+            acc[7] * inv_l * sigmoid_f32(g1.w));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1954,6 +2065,56 @@ int cublaslt_bf16_gemm_f32_strided(
         &plan.algo, rt_ctx().lt_workspace, rt_ctx().lt_ws_bytes, st));
 }
 
+// Cap dequantized BF16 weight tiles so they stay inside GB10's 24 MiB L2 cache
+// between the dequant kernel and cuBLASLt rather than round-tripping to DRAM.
+constexpr size_t L2_WEIGHT_TILE_BYTES = 8ULL * 1024 * 1024;
+
+template <typename BlockT, typename DequantFn>
+int gemm_quant_f32_tiled(
+    const void* w_quant,
+    const float* x_f32,
+    float* y_f32,
+    void* scratch,
+    size_t scratch_bytes,
+    int m,
+    int n,
+    int k,
+    qwen35_stream_t stream,
+    DequantFn dequant_fn) {
+    // Prefill (m > 16): scratch holds x_bf16[m, k] + w_bf16[n_chunk, k]
+    const size_t x_bytes =
+        ((static_cast<size_t>(m) * k * sizeof(uint16_t)) + 255) & ~static_cast<size_t>(255);
+    const size_t row_bf16_bytes = static_cast<size_t>(k) * sizeof(uint16_t);
+    if (scratch_bytes < x_bytes + row_bf16_bytes) return -4;
+
+    uint16_t* x_bf16 = static_cast<uint16_t*>(scratch);
+    uint16_t* w_bf16 = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(scratch) + x_bytes);
+    const size_t rem_bytes = scratch_bytes - x_bytes;
+    const size_t avail_w_bytes =
+        (rem_bytes < L2_WEIGHT_TILE_BYTES) ? rem_bytes : L2_WEIGHT_TILE_BYTES;
+    int max_rows = static_cast<int>(avail_w_bytes / row_bf16_bytes);
+    if (max_rows < 1) max_rows = 1;
+    if (max_rows > n) max_rows = n;
+    // Align chunk size to 64 rows for Tensor Core efficiency when tiling
+    if (max_rows < n && max_rows >= 64) {
+        max_rows &= ~63;
+    }
+
+    int rc = qwen35_f32_to_bf16(x_f32, x_bf16, m * k, stream);
+    if (rc != 0) return rc;
+
+    const auto* w_base = static_cast<const BlockT*>(w_quant);
+    const size_t nb = static_cast<size_t>(k >> 8);
+    for (int n0 = 0; n0 < n; n0 += max_rows) {
+        const int nc = (n0 + max_rows <= n) ? max_rows : (n - n0);
+        rc = dequant_fn(w_base + static_cast<size_t>(n0) * nb, w_bf16, nc, k, stream);
+        if (rc != 0) return rc;
+        rc = cublaslt_bf16_gemm_f32_strided(x_bf16, w_bf16, y_f32 + n0, m, nc, k, n, stream);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 } // namespace
 
 // ===========================================================================
@@ -2332,34 +2493,8 @@ int qwen35_gemm_q5k_f32(
         return 0;
     }
 
-    // Prefill (m > 4): scratch holds x_bf16[m, k] + w_bf16[n_chunk, k]
-    const size_t x_bytes = ((static_cast<size_t>(m) * k * sizeof(uint16_t)) + 255) & ~static_cast<size_t>(255);
-    const size_t row_bf16_bytes = static_cast<size_t>(k) * sizeof(uint16_t);
-    if (scratch_bytes < x_bytes + row_bf16_bytes) return -4;
-
-    uint16_t* x_bf16 = static_cast<uint16_t*>(scratch);
-    uint16_t* w_bf16 = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(scratch) + x_bytes);
-    const size_t avail_w_bytes = scratch_bytes - x_bytes;
-    int max_rows = static_cast<int>(avail_w_bytes / row_bf16_bytes);
-    if (max_rows > n) max_rows = n;
-    // Align chunk size to 64 rows for Tensor Core efficiency when tiling
-    if (max_rows < n && max_rows >= 64) {
-        max_rows &= ~63;
-    }
-
-    int rc = qwen35_f32_to_bf16(x_f32, x_bf16, m * k, stream);
-    if (rc != 0) return rc;
-
-    const auto* w_base = static_cast<const block_q5_K*>(w_q5k);
-    const size_t nb = static_cast<size_t>(k >> 8);
-    for (int n0 = 0; n0 < n; n0 += max_rows) {
-        const int nc = (n0 + max_rows <= n) ? max_rows : (n - n0);
-        rc = qwen35_dequant_q5k_to_bf16(w_base + static_cast<size_t>(n0) * nb, w_bf16, nc, k, stream);
-        if (rc != 0) return rc;
-        rc = cublaslt_bf16_gemm_f32_strided(x_bf16, w_bf16, y_f32 + n0, m, nc, k, n, stream);
-        if (rc != 0) return rc;
-    }
-    return 0;
+    return gemm_quant_f32_tiled<block_q5_K>(
+        w_q5k, x_f32, y_f32, scratch, scratch_bytes, m, n, k, stream, qwen35_dequant_q5k_to_bf16);
 }
 
 int qwen35_gemm_q6k_f32(
@@ -2392,32 +2527,8 @@ int qwen35_gemm_q6k_f32(
         return 0;
     }
 
-    const size_t x_bytes = ((static_cast<size_t>(m) * k * sizeof(uint16_t)) + 255) & ~static_cast<size_t>(255);
-    const size_t row_bf16_bytes = static_cast<size_t>(k) * sizeof(uint16_t);
-    if (scratch_bytes < x_bytes + row_bf16_bytes) return -4;
-
-    uint16_t* x_bf16 = static_cast<uint16_t*>(scratch);
-    uint16_t* w_bf16 = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(scratch) + x_bytes);
-    const size_t avail_w_bytes = scratch_bytes - x_bytes;
-    int max_rows = static_cast<int>(avail_w_bytes / row_bf16_bytes);
-    if (max_rows > n) max_rows = n;
-    if (max_rows < n && max_rows >= 64) {
-        max_rows &= ~63;
-    }
-
-    int rc = qwen35_f32_to_bf16(x_f32, x_bf16, m * k, stream);
-    if (rc != 0) return rc;
-
-    const auto* w_base = static_cast<const block_q6_K*>(w_q6k);
-    const size_t nb = static_cast<size_t>(k >> 8);
-    for (int n0 = 0; n0 < n; n0 += max_rows) {
-        const int nc = (n0 + max_rows <= n) ? max_rows : (n - n0);
-        rc = qwen35_dequant_q6k_to_bf16(w_base + static_cast<size_t>(n0) * nb, w_bf16, nc, k, stream);
-        if (rc != 0) return rc;
-        rc = cublaslt_bf16_gemm_f32_strided(x_bf16, w_bf16, y_f32 + n0, m, nc, k, n, stream);
-        if (rc != 0) return rc;
-    }
-    return 0;
+    return gemm_quant_f32_tiled<block_q6_K>(
+        w_q6k, x_f32, y_f32, scratch, scratch_bytes, m, n, k, stream, qwen35_dequant_q6k_to_bf16);
 }
 
 int qwen35_rmsnorm_f32(
@@ -2640,12 +2751,14 @@ int qwen35_gqa_attn_prefill_f32(
     qwen35_stream_t stream) {
     if (m <= 0 || n_q_heads <= 0) return 0;
     if (head_dim != 256 || n_kv_heads <= 0 || (n_q_heads % n_kv_heads) != 0) return -3;
-    const dim3 grid(n_q_heads, m);
-    gqa_attn_prefill_f32_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+    const int group = n_q_heads / n_kv_heads;
+    const int n_q_tiles = (m + 7) / 8;
+    const dim3 grid(group, n_kv_heads, n_q_tiles);
+    gqa_attn_prefill_f32_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         q, gate,
         reinterpret_cast<const __half*>(k_cache_f16),
         reinterpret_cast<const __half*>(v_cache_f16),
-        out, start_pos, n_q_heads, n_kv_heads, max_ctx, scale);
+        out, m, start_pos, n_q_heads, n_kv_heads, max_ctx, scale);
     return static_cast<int>(cudaGetLastError());
 }
 

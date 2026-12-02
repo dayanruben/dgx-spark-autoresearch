@@ -2197,3 +2197,369 @@ pub fn sample_top_k_p_row_f32(
     };
     check_cuda(code, "qwen35_sample_top_k_p_row_f32")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_FP16_TABLE: [u16; 8] = [
+        0x3400, //  0.25
+        0xB800, // -0.5
+        0x3A00, //  0.75
+        0xB000, // -0.125
+        0x3600, //  0.375
+        0xB400, // -0.25
+        0x3800, //  0.5
+        0xBA00, // -0.75
+    ];
+
+    fn seeded_f32(index: usize, modulus: usize, bias: i16, scale: f32) -> f32 {
+        let rem = i16::try_from(index % modulus).expect("modulus fits in i16");
+        f32::from(rem - bias) * scale
+    }
+
+    #[test]
+    fn cuda_gqa_attn_prefill_matches_decode() {
+        let _dev = Q35Device::init().expect("GB10 CUDA init should succeed");
+        let stream = Q35Stream::new().expect("CUDA stream creation should succeed");
+
+        let n_q_heads = 24_usize;
+        let n_kv_heads = 4_usize;
+        let head_dim = 256_usize;
+        let max_ctx = 256_usize;
+        let max_m = 64_usize;
+        let scale = 1.0_f32 / 16.0_f32;
+
+        let kv_elems = n_kv_heads * max_ctx * head_dim;
+        let k_host: Vec<u16> = (0..kv_elems)
+            .map(|i| TEST_FP16_TABLE[(i.wrapping_mul(17).wrapping_add(5)) & 7])
+            .collect();
+        let v_host: Vec<u16> = (0..kv_elems)
+            .map(|i| TEST_FP16_TABLE[(i.wrapping_mul(31).wrapping_add(3)) & 7])
+            .collect();
+
+        let mut k_cache = Q35Buf::<u16>::alloc(kv_elems).expect("k_cache alloc");
+        let mut v_cache = Q35Buf::<u16>::alloc(kv_elems).expect("v_cache alloc");
+        k_cache.copy_from_host(&k_host, &stream).expect("k H2D");
+        v_cache.copy_from_host(&v_host, &stream).expect("v H2D");
+
+        let q_elems = max_m * n_q_heads * head_dim;
+        let q_host: Vec<f32> = (0..q_elems).map(|i| seeded_f32(i, 29, 14, 0.05)).collect();
+        let gate_host: Vec<f32> = (0..q_elems).map(|i| seeded_f32(i, 23, 11, 0.1)).collect();
+
+        let mut q_buf = Q35Buf::<f32>::alloc(q_elems).expect("q alloc");
+        let mut gate_buf = Q35Buf::<f32>::alloc(q_elems).expect("gate alloc");
+        q_buf.copy_from_host(&q_host, &stream).expect("q H2D");
+        gate_buf.copy_from_host(&gate_host, &stream).expect("gate H2D");
+
+        let mut out_prefill = Q35Buf::<f32>::alloc(q_elems).expect("out_prefill alloc");
+        let mut out_ref = Q35Buf::<f32>::alloc(q_elems).expect("out_ref alloc");
+
+        for &(m, start_pos) in &[(1_usize, 0_usize), (7, 0), (8, 13), (17, 13), (64, 128)] {
+            out_prefill.zero(&stream).expect("zero prefill");
+            out_ref.zero(&stream).expect("zero ref");
+
+            gqa_attn_prefill_f32(
+                &q_buf,
+                &gate_buf,
+                &k_cache,
+                &v_cache,
+                &mut out_prefill,
+                m,
+                start_pos,
+                n_q_heads,
+                n_kv_heads,
+                head_dim,
+                max_ctx,
+                scale,
+                &stream,
+            )
+            .expect("gqa_attn_prefill_f32 launch");
+
+            for row in 0..m {
+                let seq_len = i32::try_from(start_pos + row + 1).expect("seq_len fits in i32");
+                gqa_attn_decode_row_f32(
+                    &q_buf,
+                    &gate_buf,
+                    &k_cache,
+                    &v_cache,
+                    &mut out_ref,
+                    row,
+                    seq_len,
+                    n_q_heads,
+                    n_kv_heads,
+                    head_dim,
+                    max_ctx,
+                    scale,
+                    &stream,
+                )
+                .expect("gqa_attn_decode_row_f32 launch");
+            }
+            stream.sync().expect("stream sync");
+
+            let count = m * n_q_heads * head_dim;
+            let mut got = vec![0.0_f32; count];
+            let mut want = vec![0.0_f32; count];
+            out_prefill.copy_to_host(&mut got, &stream).expect("got D2H");
+            out_ref.copy_to_host(&mut want, &stream).expect("want D2H");
+            stream.sync().expect("D2H sync");
+
+            let mut max_diff = 0.0_f32;
+            for (a, b) in got.iter().zip(want.iter()) {
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "non-finite attention output for m={m}, start_pos={start_pos}"
+                );
+                let diff = (a - b).abs();
+                if diff > max_diff {
+                    max_diff = diff;
+                }
+            }
+            assert!(
+                max_diff <= 1e-4,
+                "gqa_attn_prefill_f32 diverged from decode reference for m={m}, start_pos={start_pos}: max_abs_diff={max_diff}"
+            );
+        }
+    }
+
+    fn make_synthetic_q5k(rows: usize, blocks_per_row: usize) -> Vec<u8> {
+        let mut q5_host = vec![0_u8; rows * blocks_per_row * BLOCK_Q5_K_BYTES];
+        for (b_idx, chunk) in q5_host
+            .as_chunks_mut::<BLOCK_Q5_K_BYTES>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            chunk[0] = 0x00;
+            chunk[1] = 0x30; // d = 0.125
+            for s in &mut chunk[4..16] {
+                *s = u8::try_from((b_idx & 7) + 1).expect("fits in u8");
+            }
+            for (j, byte) in chunk[16..].iter_mut().enumerate() {
+                *byte = u8::try_from((b_idx.wrapping_mul(13).wrapping_add(j)) & 0xFF)
+                    .expect("masked u8");
+            }
+        }
+        q5_host
+    }
+
+    fn make_synthetic_q6k(rows: usize, blocks_per_row: usize) -> Vec<u8> {
+        let mut q6_host = vec![0_u8; rows * blocks_per_row * BLOCK_Q6_K_BYTES];
+        for (b_idx, chunk) in q6_host
+            .as_chunks_mut::<BLOCK_Q6_K_BYTES>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            for (j, byte) in chunk[..128].iter_mut().enumerate() {
+                *byte = u8::try_from((b_idx.wrapping_mul(7).wrapping_add(j)) & 0xFF)
+                    .expect("masked u8");
+            }
+            chunk[128..192].fill(0xFF);
+            for (j, byte) in chunk[192..208].iter_mut().enumerate() {
+                let signed = i8::try_from(((b_idx + j) & 7) + 1).expect("fits in i8");
+                *byte = signed.to_ne_bytes()[0];
+            }
+            chunk[208] = 0x00;
+            chunk[209] = 0x30; // d = 0.125
+        }
+        q6_host
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestQuantKind {
+        Q5K,
+        Q6K,
+    }
+
+    #[derive(Clone, Copy)]
+    struct GemmDims {
+        rows: usize,
+        out_dim: usize,
+        in_dim: usize,
+    }
+
+    fn dispatch_test_gemm(
+        kind: TestQuantKind,
+        weights: &Q35Buf<u8>,
+        x_buf: &Q35Buf<f32>,
+        out_buf: &mut Q35Buf<f32>,
+        scratch: &mut Q35Buf<u8>,
+        dims: GemmDims,
+        stream: &Q35Stream,
+    ) {
+        match kind {
+            TestQuantKind::Q5K => gemm_q5k_f32(
+                weights,
+                x_buf,
+                out_buf,
+                scratch,
+                dims.rows,
+                dims.out_dim,
+                dims.in_dim,
+                stream,
+            )
+            .expect("Q5_K GEMM"),
+            TestQuantKind::Q6K => gemm_q6k_f32(
+                weights,
+                x_buf,
+                out_buf,
+                scratch,
+                dims.rows,
+                dims.out_dim,
+                dims.in_dim,
+                stream,
+            )
+            .expect("Q6_K GEMM"),
+        }
+    }
+
+    impl TestQuantKind {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Q5K => "Q5_K",
+                Self::Q6K => "Q6_K",
+            }
+        }
+    }
+
+    fn verify_tiled_gemm_parity(
+        kind: TestQuantKind,
+        weights: &Q35Buf<u8>,
+        x_buf: &Q35Buf<f32>,
+        x_host: &[f32],
+        scratch: &mut Q35Buf<u8>,
+        dims: GemmDims,
+        stream: &Q35Stream,
+    ) -> Vec<f32> {
+        let label = kind.label();
+        let mut out_tiled =
+            Q35Buf::<f32>::alloc_zeroed(dims.rows * dims.out_dim, stream).expect("out alloc");
+        dispatch_test_gemm(kind, weights, x_buf, &mut out_tiled, scratch, dims, stream);
+
+        let mut got = vec![0.0_f32; dims.rows * dims.out_dim];
+        out_tiled.copy_to_host(&mut got, stream).expect("got D2H");
+        stream.sync().expect("got D2H sync");
+
+        let mut row_x = Q35Buf::<f32>::alloc(dims.in_dim).expect("row_x alloc");
+        let mut out_ref = Q35Buf::<f32>::alloc(dims.out_dim).expect("out_ref alloc");
+        for row in [0_usize, 11, 19] {
+            row_x
+                .copy_from_host(
+                    &x_host[row * dims.in_dim..(row + 1) * dims.in_dim],
+                    stream,
+                )
+                .expect("row_x H2D");
+            out_ref.zero(stream).expect("zero ref");
+            let single_dims = GemmDims { rows: 1, ..dims };
+            dispatch_test_gemm(kind, weights, &row_x, &mut out_ref, scratch, single_dims, stream);
+
+            let mut want = vec![0.0_f32; dims.out_dim];
+            out_ref.copy_to_host(&mut want, stream).expect("want D2H");
+            stream.sync().expect("want D2H sync");
+
+            let got_row = &got[row * dims.out_dim..(row + 1) * dims.out_dim];
+            let mut max_rel = 0.0_f32;
+            for (got_val, want_val) in got_row.iter().zip(want.iter()) {
+                assert!(
+                    got_val.is_finite() && want_val.is_finite(),
+                    "{label} non-finite output"
+                );
+                let rel = (got_val - want_val).abs() / want_val.abs().max(1.0);
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+            }
+            assert!(
+                max_rel <= 0.02,
+                "{label} L2-tiled GEMM diverged from Q8_1 GEMV on row {row}: max_rel={max_rel}"
+            );
+        }
+        got
+    }
+
+    #[test]
+    fn cuda_l2_tiled_gemm_q5k_q6k_parity() {
+        let _dev = Q35Device::init().expect("GB10 CUDA init should succeed");
+        let stream = Q35Stream::new().expect("CUDA stream creation should succeed");
+
+        let dims = GemmDims {
+            rows: 20,
+            out_dim: 2048,
+            in_dim: 2560,
+        };
+        let blocks_per_row = dims.in_dim / QK_K;
+
+        let q5_host = make_synthetic_q5k(dims.out_dim, blocks_per_row);
+        let q6_host = make_synthetic_q6k(dims.out_dim, blocks_per_row);
+        let x_host: Vec<f32> = (0..dims.rows * dims.in_dim)
+            .map(|i| seeded_f32(i, 19, 3, 0.02))
+            .collect();
+
+        let mut w5 = Q35Buf::<u8>::alloc(q5_host.len()).expect("w5 alloc");
+        let mut w6 = Q35Buf::<u8>::alloc(q6_host.len()).expect("w6 alloc");
+        let mut x_buf = Q35Buf::<f32>::alloc(x_host.len()).expect("x alloc");
+        let mut scratch = Q35Buf::<u8>::alloc(24 * 1024 * 1024).expect("scratch alloc");
+
+        w5.copy_from_bytes(&q5_host, &stream).expect("w5 H2D");
+        w6.copy_from_bytes(&q6_host, &stream).expect("w6 H2D");
+        x_buf.copy_from_host(&x_host, &stream).expect("x H2D");
+
+        let got_q5 = verify_tiled_gemm_parity(
+            TestQuantKind::Q5K,
+            &w5,
+            &x_buf,
+            &x_host,
+            &mut scratch,
+            dims,
+            &stream,
+        );
+        let _ = verify_tiled_gemm_parity(
+            TestQuantKind::Q6K,
+            &w6,
+            &x_buf,
+            &x_host,
+            &mut scratch,
+            dims,
+            &stream,
+        );
+
+        let tail_start_row = 1600_usize;
+        let tail_rows = dims.out_dim - tail_start_row;
+        let mut w5_tail = Q35Buf::<u8>::alloc(tail_rows * blocks_per_row * BLOCK_Q5_K_BYTES)
+            .expect("w5_tail alloc");
+        w5_tail
+            .copy_from_bytes(
+                &q5_host[tail_start_row * blocks_per_row * BLOCK_Q5_K_BYTES..],
+                &stream,
+            )
+            .expect("w5_tail H2D");
+        let mut out_tail =
+            Q35Buf::<f32>::alloc_zeroed(dims.rows * tail_rows, &stream).expect("out_tail alloc");
+        gemm_q5k_f32(
+            &w5_tail,
+            &x_buf,
+            &mut out_tail,
+            &mut scratch,
+            dims.rows,
+            tail_rows,
+            dims.in_dim,
+            &stream,
+        )
+        .expect("single-tile tail Q5_K GEMM");
+        let mut got_tail = vec![0.0_f32; dims.rows * tail_rows];
+        out_tail.copy_to_host(&mut got_tail, &stream).expect("tail D2H");
+        stream.sync().expect("tail D2H sync");
+
+        for row in 0..dims.rows {
+            for col in 0..tail_rows {
+                let tiled_val = got_q5[row * dims.out_dim + tail_start_row + col];
+                let tail_val = got_tail[row * tail_rows + col];
+                assert!(
+                    (tiled_val - tail_val).abs() <= 1e-4,
+                    "Q5_K L2-tile stride mismatch at row={row}, col={col}: tiled={tiled_val}, tail={tail_val}"
+                );
+            }
+        }
+    }
+}

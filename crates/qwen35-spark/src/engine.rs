@@ -66,7 +66,7 @@ impl Default for EngineConfig {
         Self {
             max_ctx: ds_config::qwen35::CONTEXT_LENGTH,
             max_slots: 4,
-            prefill_chunk: 512,
+            prefill_chunk: 2048,
             max_prefix_snapshots: 8,
         }
     }
@@ -652,7 +652,7 @@ impl ScratchWorkspace {
         let kv_dim = cfg.head_count_kv * cfg.key_length;
         let max_q8_k = ffn.max(d).max(cfg.ssm_inner_size).max(q_dim);
         let q8_bytes = q8_1_bytes(MAX_DECODE_BATCH, max_q8_k)?;
-        // 192 MiB holds full dequantized BF16 [17408, 5120] (170 MiB) + x_bf16[512, 17408] (17 MiB)
+        // 192 MiB comfortably holds x_bf16[2048, 17408] (68 MiB) + L2-resident 8 MiB w_bf16 tiles
         let gemm_scratch_bytes = 192 * 1024 * 1024;
 
         Ok(Self {
