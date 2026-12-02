@@ -10,9 +10,9 @@ if ! [[ "$RAW_CAP" =~ ^[1-9][0-9]{0,2}$ ]] || (( RAW_CAP > 300 )); then
 fi
 export MAX_CYCLE_SECONDS="$RAW_CAP"
 
-# Fixed GB300 hardware safety invariants (not user configuration).
-export CUDA_VISIBLE_DEVICES="GPU-266a22fe-380a-3200-afa4-40faf996ff4a"
-export CUDA_DEVICE_MODALITY="ATS"
+# Fixed DGX Spark GB10 hardware safety invariants (not user configuration).
+export CUDA_VISIBLE_DEVICES="GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225"
+unset CUDA_DEVICE_MODALITY
 export CUDA_HOME="/usr/local/cuda"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -23,7 +23,7 @@ START_TS="$(date +%s)"
 CYCLE_STAMP="$(date +%Y%m%d-%H%M%S)"
 CYCLE_JSON="results/cycle-${CYCLE_STAMP}.json"
 LATEST_MD="results/latest.md"
-GB300_UUID="GPU-266a22fe-380a-3200-afa4-40faf996ff4a"
+GB10_UUID="GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225"
 
 # Budget kill-after + bounded fallback receipt publication inside MAX_CYCLE_SECONDS.
 if (( MAX_CYCLE_SECONDS >= 20 )); then
@@ -94,17 +94,55 @@ emit_fallback_receipt() {
       git_dirty_bool=false
     fi
     gpu_src="not measured (nvidia-smi unavailable)"
-    if smi_raw="$(timeout --kill-after=1 2 nvidia-smi --id="$GB300_UUID" --query-gpu=memory.free,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1)"; then
+    if smi_raw="$(timeout --kill-after=1 2 nvidia-smi --id="$GB10_UUID" --query-gpu=memory.free,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1)"; then
       if [[ "$smi_raw" =~ ^[[:space:]]*([0-9]+(\.[0-9]+)?)[[:space:]]*,[[:space:]]*([0-9]+(\.[0-9]+)?)[[:space:]]*,[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
         free_gib="$(awk -v m="${BASH_REMATCH[1]}" 'BEGIN { printf "%.6f", m / 1024.0 }')"
         used_gib="$(awk -v m="${BASH_REMATCH[3]}" 'BEGIN { printf "%.6f", m / 1024.0 }')"
         total_gib="$(awk -v m="${BASH_REMATCH[5]}" 'BEGIN { printf "%.6f", m / 1024.0 }')"
         gpu_src="nvidia-smi (passive, no CUDA init)"
+      elif [[ -r /proc/meminfo ]]; then
+        read -r free_gib used_gib total_gib < <(awk '
+          /^MemTotal:/     { tot = $2 }
+          /^MemAvailable:/ { avail = $2 }
+          /^MemFree:/      { mfree = $2 }
+          END {
+            a = (avail > 0 ? avail : mfree);
+            if (tot > 0) {
+              fg = a / 1048576.0;
+              tg = tot / 1048576.0;
+              ug = tg - fg;
+              if (ug < 0) ug = 0;
+              printf "%.6f %.6f %.6f\n", fg, ug, tg;
+            }
+          }' /proc/meminfo)
+        if [[ -n "${free_gib:-}" && "$free_gib" != "null" ]]; then
+          gpu_src="/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])"
+        else
+          gpu_src="nvidia-smi (unparseable output)"
+        fi
       else
         gpu_src="nvidia-smi (unparseable output)"
       fi
+    elif [[ -r /proc/meminfo ]]; then
+      read -r free_gib used_gib total_gib < <(awk '
+        /^MemTotal:/     { tot = $2 }
+        /^MemAvailable:/ { avail = $2 }
+        /^MemFree:/      { mfree = $2 }
+        END {
+          a = (avail > 0 ? avail : mfree);
+          if (tot > 0) {
+            fg = a / 1048576.0;
+            tg = tot / 1048576.0;
+            ug = tg - fg;
+            if (ug < 0) ug = 0;
+            printf "%.6f %.6f %.6f\n", fg, ug, tg;
+          }
+        }' /proc/meminfo)
+      if [[ -n "${free_gib:-}" && "$free_gib" != "null" ]]; then
+        gpu_src="/proc/meminfo (GB10 unified memory; nvidia-smi unavailable)"
+      fi
     fi
-    vllm_active="$(timeout --kill-after=1 2 systemctl is-active vllm-current.service 2>/dev/null || true)"
+    vllm_active="$(timeout --kill-after=1 2 systemctl is-active qwen-blend.service 2>/dev/null || true)"
   fi
 
   # Capture elapsed immediately before receipt publication so probe time is included.
@@ -129,7 +167,7 @@ emit_fallback_receipt() {
     --argjson gb300_total_gib "$total_gib" \
     --arg gpu_src "$gpu_src" \
     --arg smi_raw "$smi_raw" \
-    --arg gpu_uuid "$GB300_UUID" \
+    --arg gpu_uuid "$GB10_UUID" \
     --arg vllm_active "$vllm_active" \
     --arg git_sha "$git_sha" \
     --arg git_short "$git_short" \
@@ -221,7 +259,7 @@ emit_fallback_receipt() {
           spills_local_mem: null,
           shared_mem_bytes: null,
           dominant_stalls: null,
-          note: "SM103 compiler register/spill reports and hardware stall counters not collected."
+          note: "SM121 compiler register/spill reports and hardware stall counters not collected."
         }
       },
       verification: {
@@ -244,12 +282,12 @@ emit_fallback_receipt() {
     printf '# deepseek-scratch Test & Benchmark Cycle Results\n\n'
     printf -- '- **Mode**: `%s` (`engine_mode=%s`, `is_real_model=false`) | **Elapsed**: `%ss` / `%ss` cap (timed_out=`%s`, exit=`%s`)\n' \
       "$mode_label" "$engine_mode" "$elapsed_s" "$MAX_CYCLE_SECONDS" "$timed_out" "$exit_code"
-    printf -- '- **GB300 HBM3e**: %s\n' "$hbm_line"
+    printf -- '- **GB10 Unified Memory**: %s\n' "$hbm_line"
     printf -- '- **Revision**: `%s` (dirty=`%s`, model_snapshot=`%s`)\n' \
       "${git_short:-unknown}" "$git_dirty_bool" "${model_snap:-not resolved}"
     printf -- '- **Stages**: build=`%s`, unit_tests=`%s`, cuda_kernels=`%s`, benchmark=`%s`\n' \
       "$build_st" "$unit_st" "$cuda_st" "$bench_st"
-    printf -- '- **Live Services**: `vllm-current.service=%s` (modified=`false`)\n' "${vllm_active:-unknown}"
+    printf -- '- **Live Services**: `qwen-blend.service=%s` (modified=`false`)\n' "${vllm_active:-unknown}"
     if [[ -n "$failure_msg" ]]; then
       printf -- '- **Failure**: `%s`\n' "$failure_msg"
     fi
@@ -260,7 +298,7 @@ emit_fallback_receipt() {
     printf -- '- **Output Quality**: `NOT VALIDATED`\n'
     printf -- '- **KV Capacity**: `NOT MEASURED`\n'
     printf -- '- **Single-Stream & Concurrent Throughput**: `not measured`\n'
-    printf -- '- **SM103 Kernel Benchmarks & Profiling**: `not measured`\n'
+    printf -- '- **SM121 Kernel Benchmarks & Profiling**: `not measured`\n'
   } > "$tmp_md"
   mv -f "$tmp_md" "$LATEST_MD"
 
@@ -352,7 +390,7 @@ run_bounded_step() {
 }
 
 # [1/3] Build release workspace (CPU compilation only; no CUDA runtime init)
-echo "[1/3] Building release workspace (Rust 1.100.0 + neoverse-v2 + CUDA 13.2 sm_103a)..."
+echo "[1/3] Building release workspace (Rust 1.100.0 + native ARMv9 + CUDA sm_121a)..."
 if run_bounded_step cargo build --release --workspace; then
   BUILD_ST="pass"
 else
@@ -410,7 +448,7 @@ if [[ "$MODE" == "mock" ]]; then
   CUDA_DETAIL="mock mode: GPU/CUDA tests intentionally skipped"
   echo "[2b/3] Skipping ds-cuda GPU tests in mock mode."
 else
-  echo "[2b/3] Running GB300 SM103 ds-cuda GPU tests..."
+  echo "[2b/3] Running GB10 SM121 ds-cuda GPU tests..."
   if run_bounded_step cargo test --release -p ds-cuda -- --nocapture; then
     CUDA_ST="pass"
   else

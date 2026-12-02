@@ -8,7 +8,13 @@ install:
 
 # Exhaustively model-check all TLA+ state machines + broken-mutation checks via everystate (~0.7s).
 verify-specs:
-    ./scripts/verify_specs.sh
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v everystate >/dev/null 2>&1; then
+      ./scripts/verify_specs.sh
+    else
+      echo "everystate not installed; skipping TLA+ spec check"
+    fi
 
 # Run Rust trace-conformance tests (`everystate conform`) across frontend, engine, server, and CLI.
 test-conform:
@@ -17,11 +23,21 @@ test-conform:
     cargo test --release -p ds-server everystate_conform_ -- --nocapture
     cargo test --release -p ds-cli --bin ds printer_fsm_tests -- --nocapture
 
-# Run all 17 TLA+ specs + 19 mutations + workspace CPU & conform tests (safe alongside live server).
+# Run all TLA+ specs (if everystate is installed) + workspace CPU & conform tests (safe alongside live server).
 test: verify-specs
     cargo test --release -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-engine -p ds-server -- --skip gb300_
     cargo test --release -p d1-decision -- --skip rtx2000_
+    cargo test --release -p qwen3-embed
     cargo test --release -p ds-cli --bin ds -- --skip gb300_
+    cargo test --release -p ds-bench
+
+# Run native SM121a GPU kernel unit tests on NVIDIA DGX Spark GB10.
+test-cuda:
+    cargo test --release -p ds-cuda
+
+# Run CPU-only SM121a static compiler resource & SASS audit (HMMA / mma.sync / LDSM / spills).
+audit-sm121 *args:
+    bun scripts/sm121_static_audit.ts {{args}}
 
 # Measure max C=1 & C=4 TPS on a 3-turn shared-prefix coding task against live ds serve (<=300s).
 bench url="http://127.0.0.1:8002":
@@ -32,7 +48,7 @@ bench-pi url="http://127.0.0.1:8002":
     cd benchmarks/pi-coding-bench && ([ -x dist/pi-coding-bench ] || bun run build)
     ./scripts/run_test_cycle.sh --command benchmarks/pi-coding-bench/dist/pi-coding-bench --url {{url}} --thinking medium --greedy --emit-metrics
 
-# Benchmark live ds-d1 decision endpoint on RTX PRO 2000 Blackwell (C=1 & C=4, <=300s).
+# Benchmark live ds-d1 decision endpoint on NVIDIA DGX Spark GB10 (C=1 & C=4, <=300s).
 bench-d1 url="http://127.0.0.1:8003/v1/decisions":
     ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/bench_d1.py --url {{url}}
 
