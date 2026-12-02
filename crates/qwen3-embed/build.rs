@@ -3,6 +3,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    let cuda_home = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
+    let nvcc = PathBuf::from(&cuda_home).join("bin/nvcc");
+    let cuda_lib = PathBuf::from(&cuda_home).join("lib64");
+
     println!("cargo:rerun-if-changed=csrc/embed_kernels.cu");
     println!("cargo:rerun-if-changed=csrc/embed_kernels.h");
     println!("cargo:rerun-if-changed=build.rs");
@@ -11,21 +15,21 @@ fn main() {
     let obj_path = out_dir.join("embed_kernels.o");
     let lib_path = out_dir.join("libembed_kernels.a");
 
-    let status = Command::new("/usr/local/cuda/bin/nvcc")
+    let status = Command::new(&nvcc)
         .args([
-            "-arch=sm_120a",
+            "-gencode=arch=compute_121a,code=sm_121a",
             "-O3",
             "--use_fast_math",
             "-std=c++17",
             "-Xcompiler",
-            "-fPIC",
+            "-fPIC,-O3,-mcpu=native",
             "-c",
             "csrc/embed_kernels.cu",
             "-o",
         ])
         .arg(&obj_path)
         .status()
-        .expect("invoke nvcc for qwen3-embed SM120a kernels");
+        .expect("invoke nvcc for qwen3-embed SM121a kernels");
     assert!(status.success(), "nvcc failed for embed_kernels.cu");
 
     let ar = Command::new("ar")
@@ -38,7 +42,7 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=embed_kernels");
-    println!("cargo:rustc-link-search=native=/usr/local/cuda/lib64");
+    println!("cargo:rustc-link-search=native={}", cuda_lib.display());
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=stdc++");

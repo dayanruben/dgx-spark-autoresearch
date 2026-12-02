@@ -19,28 +19,28 @@ fn main() {
             "csrc/d1_kernels.cu",
             "-o",
             obj.to_str().unwrap(),
-            "-gencode=arch=compute_120a,code=sm_120a",
+            "-gencode=arch=compute_121a,code=sm_121a",
             "-O3",
             "-Xptxas=-v",
             "-std=c++20",
             "-Xcompiler",
-            "-fPIC,-O3,-mcpu=neoverse-v2",
+            "-fPIC,-O3,-mcpu=native",
             "-I",
             "csrc",
             "-I",
             cuda_inc.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to invoke nvcc for sm_120a");
+        .expect("failed to invoke nvcc for sm_121a");
 
     if !output.status.success() {
         eprintln!("{}", String::from_utf8_lossy(&output.stderr));
-        panic!("nvcc failed compiling csrc/d1_kernels.cu for sm_120a");
+        panic!("nvcc failed compiling csrc/d1_kernels.cu for sm_121a");
     }
 
     let ptxas_report = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::write(out_dir.join("ptxas_sm120.log"), ptxas_report.as_ref());
-    let _ = std::fs::write("/tmp/d1_ptxas_sm120.log", ptxas_report.as_ref());
+    let _ = std::fs::write(out_dir.join("ptxas_sm121.log"), ptxas_report.as_ref());
+    let _ = std::fs::write("/tmp/d1_ptxas_sm121.log", ptxas_report.as_ref());
 
     let lib_path = out_dir.join("libd1_kernels.a");
     let ar_status = Command::new("ar")

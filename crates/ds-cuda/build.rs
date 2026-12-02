@@ -40,13 +40,14 @@ fn main() {
                 f,
                 "-o",
                 obj.to_str().unwrap(),
-                "-gencode=arch=compute_103a,code=sm_103a",
+                "-gencode=arch=compute_121a,code=sm_121a",
+                "-DDS_TARGET_SM121=1",
                 "-O3",
                 "--use_fast_math",
                 "-Xptxas=-v",
                 "-std=c++20",
                 "-Xcompiler",
-                "-fPIC,-O3,-mcpu=neoverse-v2",
+                "-fPIC,-O3,-mcpu=native",
                 "-I",
                 "csrc",
                 "-I",
@@ -62,8 +63,8 @@ fn main() {
         ptxas_report.push_str(&String::from_utf8_lossy(&output.stderr));
         objs.push(obj);
     }
-    let _ = std::fs::write(out_dir.join("ptxas_sm103.log"), &ptxas_report);
-    let _ = std::fs::write("/tmp/ds_ptxas_sm103.log", &ptxas_report);
+    let _ = std::fs::write(out_dir.join("ptxas_sm121.log"), &ptxas_report);
+    let _ = std::fs::write("/tmp/ds_ptxas_sm121.log", &ptxas_report);
 
     let lib_path = out_dir.join("libds_kernels.a");
     let mut ar = Command::new("ar");
