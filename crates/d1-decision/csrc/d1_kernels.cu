@@ -11,10 +11,10 @@
 
 namespace {
 
-// Exact 16-byte UUID for RTX PRO 2000 Blackwell: GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00
-static constexpr uint8_t RTX2000_UUID_BYTES[16] = {
-    0x28, 0x61, 0x93, 0xac, 0x34, 0xa5, 0xbc, 0xf6,
-    0x1b, 0x1d, 0x51, 0x6e, 0x18, 0x4c, 0x0e, 0x00,
+// Exact 16-byte UUID for NVIDIA GB10 (DGX Spark): GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225
+static constexpr uint8_t GB10_UUID_BYTES[16] = {
+    0xf4, 0xc3, 0x25, 0x7e, 0xb1, 0x5b, 0xb3, 0x24,
+    0x74, 0x28, 0xe1, 0xc4, 0xef, 0x99, 0xc2, 0x25,
 };
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
@@ -871,11 +871,11 @@ int d1_cuda_init_rtx2000(int* out_device_id, size_t* out_free_bytes, size_t* out
         return static_cast<int>(err);
     }
 
-    // Strict hardware contract: ONLY bind NVIDIA RTX PRO 2000 Blackwell (SM 12.0 + exact UUID).
-    if (prop.major != 12 || prop.minor != 0) {
+    // Strict hardware contract: ONLY bind NVIDIA GB10 (SM 12.1 + exact Spark UUID).
+    if (prop.major != 12 || prop.minor != 1) {
         return -2;
     }
-    if (memcmp(prop.uuid.bytes, RTX2000_UUID_BYTES, 16) != 0) {
+    if (memcmp(prop.uuid.bytes, GB10_UUID_BYTES, 16) != 0) {
         return -2;
     }
 

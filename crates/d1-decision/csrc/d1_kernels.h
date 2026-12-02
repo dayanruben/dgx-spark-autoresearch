@@ -8,8 +8,8 @@ extern "C" {
 
 typedef void* d1_stream_t;
 
-// Strict RTX PRO 2000 Blackwell (SM 12.0, UUID GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00) init.
-// Refuses to bind any other device (never touches GB300).
+// Strict NVIDIA GB10 (DGX Spark, SM 12.1, UUID GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225) init.
+// Refuses to bind any other device.
 int d1_cuda_init_rtx2000(int* out_device_id, size_t* out_free_bytes, size_t* out_total_bytes);
 int d1_cuda_mem_info(size_t* out_free_bytes, size_t* out_total_bytes);
 int d1_cuda_malloc(void** ptr, size_t bytes);

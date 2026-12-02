@@ -53,6 +53,14 @@ __device__ __forceinline__ float warp_reduce_max(float val) {
     return val;
 }
 
+__device__ __forceinline__ float warp_reduce_max_all(float val) {
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, mask));
+    }
+    return val;
+}
+
 static constexpr uint32_t DS_INVALID_TOKEN_ID = 0xFFFFFFFFu;
 
 __device__ __forceinline__ bool ds_argmax_better(

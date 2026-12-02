@@ -3211,13 +3211,14 @@ static inline int choose_mla_splits(int m, int n_heads, int topk) {
     int n_tiles = (topk + 15) >> 4;
     int n_hgrp = n_heads >> 4;
     int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, m));
-    int want_sp = (128 + m * n_hgrp - 1) / (m * n_hgrp);
-    if (m == 1 && n_tiles == 40) want_sp = 20; // exact 2 tiles/CTA, 80 CTAs, zero wave tail
-    if (m == 2 && n_tiles == 40) want_sp = 10; // exact 4 tiles/CTA, 80 CTAs
+    int want_sp = (48 + m * n_hgrp - 1) / (m * n_hgrp);
+    if (m == 1 && n_tiles == 40) want_sp = 12; // 48 CTAs = 1 wave on 48 GB10 SMs
+    if (m == 2 && n_tiles == 40) want_sp = 6;  // 48 CTAs = 1 wave on 48 GB10 SMs
     int sp = min(n_tiles, min(max_sp, want_sp));
     return max(1, sp);
 }
 
+#if !defined(DS_TARGET_SM121)
 // =============================================================================
 // Blackwell SM103 native tcgen05 BF16 FlashMLA (KV_TILE=128, M=128 QK & PV)
 //
@@ -3314,15 +3315,11 @@ __device__ __forceinline__ void mla_tc5_st16(const float in[16], uint32_t a) {
 }
 
 __device__ __forceinline__ float mla_tc5_redux_max(float v) {
-    float r;
-    asm volatile("redux.sync.max.f32 %0, %1, 0xffffffff;\n" : "=f"(r) : "f"(v));
-    return r;
+    return warp_reduce_max_all(v);
 }
 
 __device__ __forceinline__ float mla_tc5_redux_maxabs(float v) {
-    float r;
-    asm volatile("redux.sync.max.abs.f32 %0, %1, 0xffffffff;\n" : "=f"(r) : "f"(v));
-    return r;
+    return warp_reduce_max_all(fabsf(v));
 }
 
 __device__ __forceinline__ float mla_tc5_ex2_ftz(float x) {
@@ -3821,6 +3818,7 @@ sparse_mla_tc5_kv128_m128_kernel(
         asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;\n" :: "r"(tmem));
     }
 }
+#endif // !defined(DS_TARGET_SM121)
 
 template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV>
 static inline int launch_mla_fused_dispatch(
@@ -3844,6 +3842,7 @@ static inline int launch_mla_fused_dispatch(
     int topk,
     float softmax_scale,
     cudaStream_t st) {
+#if !defined(DS_TARGET_SM121)
     if constexpr (FUSED_ROPE && WRITE_MXFP8 && DUAL_KV) {
         if (m >= 128 && (n_heads & 63) == 0 && o_groups * 8 == n_heads && rope_dim == 64 && topk >= 128) {
             ensure_mla_smem_attr(reinterpret_cast<const void*>(sparse_mla_tc5_kv128_m128_kernel), sizeof(MlaTc5Kv128Smem));
@@ -3863,7 +3862,9 @@ static inline int launch_mla_fused_dispatch(
             q_bf16, kv_bf16, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
             o_bf16, o_fp8_grouped, o_sf_grouped, m, n_heads, rope_dim, o_groups,
             window_size, max_comp_len, topk, softmax_scale);
-    } else if (m >= 64 && (n_heads & 31) == 0) {
+    } else
+#endif
+    if (m >= 64 && (n_heads & 31) == 0) {
         dim3 g(n_heads >> 5, m);
         sparse_mla_tc_fused_kernel<FUSED_ROPE, WRITE_MXFP8, DUAL_KV, 2, 2>
             <<<g, 256, sizeof(MlaWgSmem<2, 2>), st>>>(
@@ -4109,8 +4110,8 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
                 // 64-head shared-KV Stage 1: loads each KV tile ONCE across all 64 heads (4x less KV
                 // HBM + >32k Grace-C2C traffic!) with 120 CTAs (sp=20, 2 tiles/CTA) at B=6!
                 int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, sub_m));
-                sp = max(1, min(n_tiles, min(max_sp, (160 + sub_m - 1) / sub_m)));
-                if (sub_m == 6 && n_tiles == 40) sp = 20;
+                sp = max(1, min(n_tiles, min(max_sp, (48 + sub_m - 1) / sub_m)));
+                if (sub_m == 6 && n_tiles == 40) sp = 8;
                 auto k64 = sparse_mla_tc_splitkv_64h_stage1_kernel<true, true>;
                 ensure_mla_smem_attr(reinterpret_cast<const void*>(k64), sizeof(MlaWgSmem<4>));
                 dim3 g1(sp, sub_m);

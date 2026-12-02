@@ -5,10 +5,34 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
+
+namespace {
+// Exact 16-byte UUID for NVIDIA GB10 (DGX Spark): GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225
+static constexpr uint8_t GB10_UUID_BYTES[16] = {
+    0xf4, 0xc3, 0x25, 0x7e, 0xb1, 0x5b, 0xb3, 0x24,
+    0x74, 0x28, 0xe1, 0xc4, 0xef, 0x99, 0xc2, 0x25,
+};
+} // namespace
 
 extern "C" {
 
-int embed_cuda_set_device(int dev) { return static_cast<int>(cudaSetDevice(dev)); }
+int embed_cuda_set_device(int dev) {
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess || dev < 0 || dev >= count) {
+        return err == cudaSuccess ? -2 : static_cast<int>(err);
+    }
+    cudaDeviceProp prop;
+    err = cudaGetDeviceProperties(&prop, dev);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    // Strict hardware contract: ONLY bind NVIDIA GB10 (SM 12.1 + exact Spark UUID).
+    if (prop.major != 12 || prop.minor != 1 ||
+        memcmp(prop.uuid.bytes, GB10_UUID_BYTES, 16) != 0) {
+        return -2;
+    }
+    return static_cast<int>(cudaSetDevice(dev));
+}
 int embed_cuda_mem_info(size_t* free_b, size_t* total_b) {
     return static_cast<int>(cudaMemGetInfo(free_b, total_b));
 }

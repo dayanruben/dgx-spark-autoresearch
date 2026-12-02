@@ -21,6 +21,12 @@ __global__ void zero_u16_strided_kernel(
     }
 }
 
+// Exact 16-byte UUID for NVIDIA GB10 (DGX Spark): GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225
+static constexpr uint8_t GB10_UUID_BYTES[16] = {
+    0xf4, 0xc3, 0x25, 0x7e, 0xb1, 0x5b, 0xb3, 0x24,
+    0x74, 0x28, 0xe1, 0xc4, 0xef, 0x99, 0xc2, 0x25,
+};
+
 extern "C" {
 
 int ds_cuda_init_gb300(int* out_device_id, size_t* out_free_bytes, size_t* out_total_bytes) {
@@ -34,18 +40,15 @@ int ds_cuda_init_gb300(int* out_device_id, size_t* out_free_bytes, size_t* out_t
     for (int i = 0; i < count; ++i) {
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, i) != cudaSuccess) continue;
-        // Strict hardware fit: ONLY bind NVIDIA GB300 (SM 10.3), NEVER RTX PRO 2000 (SM 12.0).
-        if (prop.major == 10 && prop.minor == 3) {
-            chosen = i;
-            break;
-        }
-        if (strstr(prop.name, "GB300") != nullptr) {
+        // Strict hardware fit: ONLY bind NVIDIA GB10 (SM 12.1 + exact Spark UUID).
+        if (prop.major == 12 && prop.minor == 1 &&
+            memcmp(prop.uuid.bytes, GB10_UUID_BYTES, 16) == 0) {
             chosen = i;
             break;
         }
     }
     if (chosen < 0) {
-        return -2; // GB300 not visible (check CUDA_VISIBLE_DEVICES / CUDA_DEVICE_MODALITY=ATS)
+        return -2; // GB10 not visible (check CUDA_VISIBLE_DEVICES)
     }
 
     err = cudaSetDevice(chosen);
@@ -704,6 +707,7 @@ __global__ void __launch_bounds__(256, 3) hc_mixes_dot_sq_m16_kernel(
     }
 }
 
+#if !defined(DS_TARGET_SM121)
 // =============================================================================
 // Blackwell SM103 native tcgen05 Exact-FP32 (3-term lossless BF16) HC Mixes
 //
@@ -1016,6 +1020,7 @@ static inline void ensure_hc_tc5_smem_attr() {
         done = true;
     }
 }
+#endif // !defined(DS_TARGET_SM121)
 
 // Stage 2 (ZERO x_hc reads, ZERO SMEM, ZERO __syncthreads()): 1 warp/token, 4 tokens/CTA!
 // Reduces L2-resident partials and runs exact 16-lane warp-shuffle Sinkhorn-20.
@@ -2386,7 +2391,7 @@ __global__ void build_dspark_topk_idxs_kernel(
 // DSpark Markov head: logits[v] += dot(markov_embed[prev_tok], markov_head[v]) + fused stage1 argmax!
 static float* g_dspark_am_val = nullptr;
 static uint32_t* g_dspark_am_idx = nullptr;
-static constexpr int DSPARK_AM_BLOCKS = 640; // Exact 4 CTAs/SM x 160 SMs on GB300!
+static constexpr int DSPARK_AM_BLOCKS = 192; // Exact 4 CTAs/SM x 48 SMs on GB10!
 
 // Zero-CE-blocking Compute-Engine expert table + HBM mask patcher (~1.5us over ATS UVA).
 // Never touches the hardware H2D Copy Engine, eliminating 500-700us head-of-line blocking behind swap_stream!
@@ -2579,7 +2584,7 @@ __global__ void dspark_markov_argmax_s2_kernel(
 }
 
 static uint32_t* g_dspark_am_done = nullptr;
-static constexpr int DSPARK_PRUNED_BLOCKS = 160; // Exact 1 CTA/SM on GB300!
+static constexpr int DSPARK_PRUNED_BLOCKS = 48; // Exact 1 CTA/SM on GB10!
 
 // 100% mathematically bit-exact Cauchy-Schwarz pruned + fused 1-launch DSpark Markov argmax!
 // Precomputed m_head_norm[v] = ||m_head[v]||_2 * 1.001 + 1e-4 guarantees |dot(e, h_v)| <= e_norm * m_head_norm[v].
@@ -3204,6 +3209,31 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_kernel(
     }
 }
 
+__device__ __forceinline__ void idx_bitonic_sort_u32(uint32_t* arr, int n, int tid) {
+    if (n <= 1) return;
+    int p2 = 1;
+    while (p2 < n) p2 <<= 1;
+    for (int i = n + tid; i < p2; i += 256) arr[i] = 0xFFFFFFFFu;
+    __syncthreads();
+    for (int k = 2; k <= p2; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < p2; i += 256) {
+                int ixj = i ^ j;
+                if (ixj > i) {
+                    uint32_t a = arr[i];
+                    uint32_t b = arr[ixj];
+                    bool asc = ((i & k) == 0);
+                    if ((asc && a > b) || (!asc && a < b)) {
+                        arr[i] = b;
+                        arr[ixj] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
 // Fast exact 2-pass 12-bit (4096-bucket) vectorized float4 Radix Top-K + 0-global-read SMEM finish.
 // Cuts global score reads 2.5x (5 passes -> 2 passes), cand_block loads 8x (1 per 8 floats),
 // and SMEM histogram atomic contention 16x (4096 buckets = sign + exp + top 3 mantissa bits).
@@ -3579,16 +3609,35 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
                 }
             }
             __syncthreads();
-            for (int i = tid; i < n_ties; i += 256) {
-                if (sm.tie_k[i] == thresh) {
-                    uint32_t p = atomicAdd(&sm.out_cnt, 1u);
-                    if (p < static_cast<uint32_t>(index_topk)) {
-                        int orig_t = sm.tie_i[i];
-                        out_row[window_size + p] = (orig_t < compress_len) ? (ring_cap + orig_t) : -1;
+            {
+                const uint32_t base = sm.out_cnt;
+                if (base < static_cast<uint32_t>(index_topk)) {
+                    if (tid == 0) sm.gt_cnt = 0u;
+                    __syncthreads();
+                    for (int i = tid; i < n_ties; i += 256) {
+                        if (sm.tie_k[i] == thresh) {
+                            uint32_t p = atomicAdd(&sm.gt_cnt, 1u);
+                            if (p < static_cast<uint32_t>(IDX_RADIX12_BUCKETS)) {
+                                sm.hist[p] = static_cast<uint32_t>(sm.tie_i[i]);
+                            }
+                        }
                     }
+                    __syncthreads();
+                    const int eq_cnt = static_cast<int>(min(sm.gt_cnt, static_cast<uint32_t>(IDX_RADIX12_BUCKETS)));
+                    const int rem_eq = index_topk - static_cast<int>(base);
+                    if (eq_cnt > rem_eq) {
+                        idx_bitonic_sort_u32(sm.hist, eq_cnt, tid);
+                    }
+                    const int take = min(eq_cnt, rem_eq);
+                    for (int i = tid; i < take; i += 256) {
+                        int orig_t = static_cast<int>(sm.hist[i]);
+                        out_row[window_size + static_cast<int>(base) + i] =
+                            (orig_t < compress_len) ? (ring_cap + orig_t) : -1;
+                    }
+                    if (tid == 0) sm.out_cnt = base + static_cast<uint32_t>(take);
+                    __syncthreads();
                 }
             }
-            __syncthreads();
         }
     } else if (rem_needed > 0) {
         // Rare exact global fallback when > 2048 elements share the exact same top 12 bits
@@ -3669,20 +3718,54 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
             }
         }
         __syncthreads();
-        for (int t = tid; t < scan_len; t += 256) {
-            uint32_t k = indexer_score_to_key(load_s(t));
-            if (k == thresh) {
-                uint32_t p = atomicAdd(&sm.out_cnt, 1u);
+        for (int base_t = 0; base_t < scan_len; base_t += 256) {
+            if (sm.out_cnt >= static_cast<uint32_t>(index_topk)) break;
+            int t = base_t + tid;
+            bool eq = (t < scan_len) && (indexer_score_to_key(load_s(t)) == thresh);
+            uint32_t mask = __ballot_sync(0xFFFFFFFFu, eq);
+            int w_off = __popc(mask & ((1u << lane) - 1u));
+            if (lane == 0) sm.warp_tot[warp] = static_cast<uint32_t>(__popc(mask));
+            __syncthreads();
+            if (warp == 0) {
+                uint32_t wt = (lane < 8) ? sm.warp_tot[lane] : 0u;
+                uint32_t orig = wt;
+#pragma unroll
+                for (int off = 1; off < 8; off <<= 1) {
+                    uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                    if (lane >= off) wt += n;
+                }
+                if (lane < 8) sm.warp_tot[lane] = wt - orig;
+                if (lane == 7) sm.gt_cnt = wt;
+            }
+            __syncthreads();
+            if (eq) {
+                uint32_t p = sm.out_cnt + sm.warp_tot[warp] + static_cast<uint32_t>(w_off);
                 if (p < static_cast<uint32_t>(index_topk)) {
                     int orig_t = get_orig_t(t);
                     out_row[window_size + p] = (orig_t < compress_len) ? (ring_cap + orig_t) : -1;
                 }
             }
+            __syncthreads();
+            if (tid == 0) {
+                sm.out_cnt = min(static_cast<uint32_t>(index_topk), sm.out_cnt + sm.gt_cnt);
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     const int out_w = static_cast<int>(min(sm.out_cnt, static_cast<uint32_t>(index_topk)));
+    if (out_w > 1 && out_w <= IDX_RADIX12_BUCKETS) {
+        for (int i = tid; i < out_w; i += 256) {
+            int v = out_row[window_size + i];
+            sm.hist[i] = (v >= 0) ? static_cast<uint32_t>(v) : 0xFFFFFFFFu;
+        }
+        __syncthreads();
+        idx_bitonic_sort_u32(sm.hist, out_w, tid);
+        for (int i = tid; i < out_w; i += 256) {
+            uint32_t v = sm.hist[i];
+            out_row[window_size + i] = (v == 0xFFFFFFFFu) ? -1 : static_cast<int>(v);
+        }
+    }
     for (int t = out_w + tid; t < index_topk; t += 256) {
         out_row[window_size + t] = -1;
     }
@@ -4161,6 +4244,7 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_candidates_kern
 
 // Level-2 Radix Top-K Stage 2 (Layers 24, 28, 32, 36):
 // Maps selected candidate positions back to strictly ascending original compressed slots.
+#if !defined(DS_TARGET_SM121)
 // =============================================================================
 // Blackwell SM103 native tcgen05 BF16 Lightning Indexer (M=128, N=256)
 //
@@ -4420,6 +4504,7 @@ static inline void ensure_idx_tc5_smem_attr() {
         done = true;
     }
 }
+#endif // !defined(DS_TARGET_SM121)
 
 template <bool FULL_SCORE_STRIDE = false>
 __global__ void __launch_bounds__(256, 4) indexer_topk_radix8_candidates_kernel(
@@ -4844,6 +4929,7 @@ int ds_hc_mixes_sinkhorn_bf16(
     auto st = static_cast<cudaStream_t>(stream);
     float* partials = get_hc_partials();
     int hc_dim = dim * hc_mult;
+#if !defined(DS_TARGET_SM121)
     if (n_tokens >= 128 && n_tokens <= 8192 && hc_mult == 4 && (hc_dim & 127) == 0) {
         ensure_hc_tc5_smem_attr();
         int n_m_tiles = (n_tokens + 127) >> 7;
@@ -4857,6 +4943,7 @@ int ds_hc_mixes_sinkhorn_bf16(
             n_tokens, hc_dim, k_splits, sinkhorn_iters, norm_eps, hc_eps);
         return static_cast<int>(cudaGetLastError());
     }
+#endif
     if (n_tokens >= 32 && n_tokens <= 8192 && hc_mult == 4 && (hc_dim & 255) == 0) {
         int k_splits = (n_tokens <= 256) ? 8 : (n_tokens <= 512) ? 5 : 4;
         dim3 dot_grid(k_splits, (n_tokens + 15) / 16);
@@ -5377,28 +5464,30 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
         cand_blocks == nullptr || index_n_heads != 32 || index_head_dim != 128) {
         if (index_n_heads == 32 && index_head_dim == 128) {
             if (n_tokens == 1 || (n_tokens > 8 && n_tokens <= 12)) {
-                int k_splits = max(1, 160 / n_tokens);
+                int k_splits = max(1, 48 / n_tokens);
                 dim3 grid_s(k_splits, n_tokens);
                 indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
                     index_topk, compress_ratio, max_comp_len, score_stride);
             } else if (n_tokens <= 8) {
-                // B=2..8 (incl. B=6 DSpark-5 verify) on L2/8/14: 6x less index_k HBM/C2C traffic across 160 SMs!
-                dim3 grid_s(1, 160);
+                // B=2..8 (incl. B=6 DSpark-5 verify) on L2/8/14 across 48 GB10 SMs
+                dim3 grid_s(1, 48);
                 indexer_score_tc_qtiled_32x128_kernel<false, 8><<<grid_s, 256, 0, st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
                     n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
+#if !defined(DS_TARGET_SM121)
             } else if (n_tokens >= 32) {
                 ensure_idx_tc5_smem_attr();
                 int q_tiles = (n_tokens + 7) / 8;
-                int k_splits = max(1, 152 / q_tiles);
+                int k_splits = max(1, 48 / q_tiles);
                 dim3 grid_s(q_tiles, k_splits);
                 indexer_score_tc5_shared_m128n256_kernel<<<grid_s, 512, sizeof(IdxTc5SharedSmem), st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
                     n_tokens, index_topk, compress_ratio, max_comp_len, score_stride);
+#endif
             } else {
                 int q_tiles = (n_tokens + 15) / 16;
-                int k_splits = max(1, 148 / q_tiles);
+                int k_splits = max(1, 48 / q_tiles);
                 dim3 grid_s(q_tiles, k_splits);
                 indexer_score_tc_qtiled_32x128_kernel<false, 16><<<grid_s, 512, 0, st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
@@ -5416,28 +5505,29 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
     }
     if (cand_mode == 1) {
         if (n_tokens == 1 || (n_tokens > 8 && n_tokens <= 12)) {
-            int k_splits = max(1, 160 / n_tokens);
+            int k_splits = max(1, 48 / n_tokens);
             dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
                 index_topk, compress_ratio, max_comp_len, score_stride);
         } else if (n_tokens <= 8) {
-            // L20 full-context indexer (incl. >32k Grace-C2C overflow): 6x fewer index_k reads!
-            dim3 grid_s(1, 160);
+            dim3 grid_s(1, 48);
             indexer_score_tc_qtiled_32x128_kernel<false, 8><<<grid_s, 256, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
+#if !defined(DS_TARGET_SM121)
         } else if (n_tokens >= 32) {
             ensure_idx_tc5_smem_attr();
             int q_tiles = (n_tokens + 7) / 8;
-            int k_splits = max(1, 152 / q_tiles);
+            int k_splits = max(1, 48 / q_tiles);
             dim3 grid_s(q_tiles, k_splits);
             indexer_score_tc5_shared_m128n256_kernel<<<grid_s, 512, sizeof(IdxTc5SharedSmem), st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride);
+#endif
         } else {
             int q_tiles = (n_tokens + 15) / 16;
-            int k_splits = max(1, 148 / q_tiles);
+            int k_splits = max(1, 48 / q_tiles);
             dim3 grid_s(q_tiles, k_splits);
             indexer_score_tc_qtiled_32x128_kernel<false, 16><<<grid_s, 512, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
@@ -5451,12 +5541,12 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             pos_ids, score_scratch, nullptr, topk_idxs, window_size, ring_cap, index_topk,
             compress_ratio, max_comp_len, score_stride, 0);
     } else {
+#if !defined(DS_TARGET_SM121)
         bool can_shared_tc5 = (n_tokens >= 32)
             && ((cand_block_stride <= cand_topk_blocks) || (score_stride > cand_topk_blocks * 8));
+#endif
         if (n_tokens >= 2 && n_tokens <= 8 && score_stride >= max_comp_len) {
-            // B=2..8 (incl. B=6 DSpark-5 verify) on L24..39: shared-SMEM up to 96k ctx (65.8us -> 11.2us,
-            // 5.9x faster!), seamless candidate-only fallback at 96k..1M ctx, 100% bit-exact via SHARED_SCORES!
-            dim3 grid_s(1, 160);
+            dim3 grid_s(1, 48);
             indexer_score_tc_qtiled_32x128_kernel<true, 8, true><<<grid_s, 256, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
@@ -5464,7 +5554,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
         } else if (n_tokens <= 12) {
-            int k_splits = max(1, 148 / n_tokens);
+            int k_splits = max(1, 48 / n_tokens);
             dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_candidates_kernel<<<grid_s, 64, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
@@ -5472,10 +5562,11 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             indexer_topk_radix12_v2_kernel<false, true><<<n_tokens, 256, 0, st>>>(
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+#if !defined(DS_TARGET_SM121)
         } else if (can_shared_tc5) {
             ensure_idx_tc5_smem_attr();
             int q_tiles = (n_tokens + 7) / 8;
-            int k_splits = max(1, 152 / q_tiles);
+            int k_splits = max(1, 48 / q_tiles);
             dim3 grid_s(q_tiles, k_splits);
             indexer_score_tc5_shared_m128n256_kernel<<<grid_s, 512, sizeof(IdxTc5SharedSmem), st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
@@ -5483,9 +5574,10 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             indexer_topk_radix12_v2_kernel<true, true><<<n_tokens, 256, 0, st>>>(
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+#endif
         } else {
             int q_tiles = (n_tokens + 15) / 16;
-            int k_splits = max(1, 148 / q_tiles);
+            int k_splits = max(1, 48 / q_tiles);
             dim3 grid_s(q_tiles, k_splits);
             indexer_score_tc_qtiled_32x128_kernel<true, 16><<<grid_s, 512, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
@@ -6317,7 +6409,7 @@ static DsDistMeta* g_dspark_reject_meta = nullptr;
 // threads -> only 8 expf() calls per thread!) while staying 100% CUDA-Graph safe.
 
 constexpr int MB_MAX_ROWS = 32;
-constexpr int MB_MAX_BLKS = 160;
+constexpr int MB_MAX_BLKS = 64;
 constexpr int MB_THREADS  = 256;
 constexpr int MB_WARPS    = MB_THREADS / 32;
 
@@ -7338,7 +7430,7 @@ extern "C" int ds_sample_top_p_f32(
     auto st = static_cast<cudaStream_t>(stream);
     if (m <= MB_MAX_ROWS && vocab >= 4096) {
         ensure_mb_ws();
-        int n_blks = (m == 1) ? 64 : (m <= 4 ? 32 : 16);
+        int n_blks = (m == 1) ? 48 : (m <= 4 ? 24 : 16);
         dim3 g(n_blks, m);
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, m, g_mb_ws, n_blks, vocab);
         mb_max_reduce_zero_kernel<<<m, 256, 0, st>>>(temps, 0, g_mb_ws, n_blks);
@@ -7382,7 +7474,7 @@ extern "C" int ds_dspark_markov_add_sample_save_meta_f32(
         dspark_markov_add_max_zero_kernel<<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
             logits_row, m_embed, m_head, prev_tok_ptr, temp_ptr,
             g_dspark_am_val, g_dspark_am_idx, g_dspark_am_done, g_mb_ws, vocab);
-        int n_blks = 160; // Saturates all 160 SM103 SMs (2.5x fewer elements/CTA vs 64)!
+        int n_blks = 48; // Saturates all 48 GB10 SMs in 1 wave!
         dim3 g(n_blks, 1);
         mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits_row, nullptr, 1, top_p_ptr, 0, g_mb_ws, n_blks, vocab);
         mb_hist_find_bstar_kernel<<<1, 256, 0, st>>>(temp_ptr, top_p_ptr, 0, g_mb_ws);
@@ -7432,7 +7524,7 @@ extern "C" int ds_dspark_reject_sample_k_f32(
     if (vocab >= 4096) {
         ensure_mb_ws();
         int n_rows = 2 * k_drafts + 1;
-        int n_blks = min(MB_MAX_BLKS, max(16, 160 / n_rows)); // Saturates all 160 SM103 SMs in 1 wave!
+        int n_blks = min(MB_MAX_BLKS, max(8, 48 / n_rows)); // Saturates all 48 GB10 SMs in 1 wave!
         dim3 g(n_blks, n_rows);
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, g_mb_ws, n_blks, vocab);
         mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, g_mb_ws, n_blks);
@@ -7442,7 +7534,7 @@ extern "C" int ds_dspark_reject_sample_k_f32(
         mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws);
         mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
             target_logits, draft_logits, draft_ids, params, g_mb_ws, out_tokens, out_count, k_drafts, vocab);
-        int tail_blks = 160;
+        int tail_blks = 48;
         mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
             target_logits, draft_logits, g_mb_ws, k_drafts, tail_blks, vocab);
         mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
@@ -7500,7 +7592,7 @@ extern "C" int ds_dspark_reject_sample_k_reuse_f32(
     if (vocab >= 4096) {
         ensure_mb_ws();
         int n_rows = k_drafts + 1; // target rows only; draft DsDistMeta reused from draft_meta_base!
-        int n_blks = min(MB_MAX_BLKS, max(16, 160 / n_rows)); // 4*40=160 CTAs at B=4!
+        int n_blks = min(MB_MAX_BLKS, max(8, 48 / n_rows)); // Saturates 48 GB10 SMs in 1 wave!
         dim3 g(n_blks, n_rows);
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, n_rows, g_mb_ws, n_blks, vocab);
         mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, g_mb_ws, n_blks);
@@ -7511,7 +7603,7 @@ extern "C" int ds_dspark_reject_sample_k_reuse_f32(
         mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(g_mb_ws, n_rows, draft_meta_base, k_drafts);
         mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
             target_logits, draft_logits, draft_ids, params, g_mb_ws, out_tokens, out_count, k_drafts, vocab);
-        int tail_blks = 160;
+        int tail_blks = 48;
         mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
             target_logits, draft_logits, g_mb_ws, k_drafts, tail_blks, vocab);
         mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
@@ -7550,7 +7642,7 @@ extern "C" int ds_dspark_reject_sample_b6_reuse_f32(
     if (vocab >= 4096) {
         ensure_mb_ws();
         int n_rows = 6;  // target rows 0..5 only; draft rows 6..10 already in g_mb_ws->meta[6..10]!
-        int n_blks = 26; // 6 * 26 = 156 CTAs = 1 single wave on 160 SM103 SMs!
+        int n_blks = 8;  // 6 * 8 = 48 CTAs = 1 single wave on 48 GB10 SMs!
         dim3 g(n_blks, n_rows);
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, 6, g_mb_ws, n_blks, vocab);
         mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, g_mb_ws, n_blks);
@@ -7560,7 +7652,7 @@ extern "C" int ds_dspark_reject_sample_b6_reuse_f32(
         mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws, -1);
         mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
             target_logits, draft_logits, draft_ids, params, g_mb_ws, out_tokens, out_count, 5, vocab);
-        int tail_blks = 160;
+        int tail_blks = 48;
         mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
             target_logits, draft_logits, g_mb_ws, 5, tail_blks, vocab);
         mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
