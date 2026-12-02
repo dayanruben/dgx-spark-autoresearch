@@ -6,7 +6,7 @@ build:
 install:
     cargo install --profile release --locked --path crates/ds-cli --bin ds --force
 
-# Exhaustively model-check all TLA+ state machines + broken-mutation checks via everystate (~0.7s).
+# Exhaustively model-check all TLA+ state machines + broken-mutation checks via everystate (< 1s).
 verify-specs:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -16,7 +16,7 @@ verify-specs:
       echo "everystate not installed; skipping TLA+ spec check"
     fi
 
-# Run Rust trace-conformance tests (`everystate conform`) across all 15 TLA+ modules.
+# Run Rust trace-conformance tests (`everystate conform`) across all 17 TLA+ modules.
 test-conform:
     cargo test --release -p ds-frontend everystate_conform_ -- --nocapture
     cargo test --release -p ds-engine everystate_conform_ -- --nocapture
@@ -33,7 +33,7 @@ clippy:
 clippy-all:
     cargo clippy --workspace --all-targets -- -D warnings
 
-# Full gate: all 23 TLA+ specs + 27 mutations + strict clippy + workspace CPU & conform tests (safe alongside live server).
+# Full gate: all 24 TLA+ specs + 29 mutations + strict clippy + workspace CPU & conform tests (safe alongside live server).
 test: verify-specs clippy
     cargo test --release -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-engine -p ds-server -p ds-bench -p qwen3-embed -- --skip gb300_
     cargo test --release -p d1-decision -- --skip rtx2000_
