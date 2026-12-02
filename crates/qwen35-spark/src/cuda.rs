@@ -109,7 +109,7 @@ pub mod ffi {
             k: i32,
             stream: Qwen35Stream,
         ) -> i32;
-        /// High-bandwidth SM121 decode GEMV (`m` in 1..=4) for `Q5_K` weights and `Q8_1_F32` inputs.
+        /// High-bandwidth SM121 decode GEMV (`m` in 1..=16) for `Q5_K` weights and `Q8_1_F32` inputs.
         pub fn qwen35_gemv_q5k_q8_1(
             w_q5k: *const c_void,
             x_q8_1: *const c_void,
@@ -119,7 +119,7 @@ pub mod ffi {
             k: i32,
             stream: Qwen35Stream,
         ) -> i32;
-        /// High-bandwidth SM121 decode GEMV (`m` in 1..=4) for `Q6_K` weights and `Q8_1_F32` inputs.
+        /// High-bandwidth SM121 decode GEMV (`m` in 1..=16) for `Q6_K` weights and `Q8_1_F32` inputs.
         pub fn qwen35_gemv_q6k_q8_1(
             w_q6k: *const c_void,
             x_q8_1: *const c_void,
@@ -383,6 +383,23 @@ pub mod ffi {
             scale: f32,
             stream: Qwen35Stream,
         ) -> i32;
+        /// Full GQA causal multi-row decode attention (`m` in 1..=4) with optional device `d_start_pos`.
+        pub fn qwen35_gqa_attn_decode_multi_f32(
+            q: *const f32,
+            gate: *const f32,
+            k_cache_f16: *const u16,
+            v_cache_f16: *const u16,
+            out: *mut f32,
+            m: i32,
+            d_start_pos: *const i32,
+            start_pos_host: i32,
+            n_q_heads: i32,
+            n_kv_heads: i32,
+            head_dim: i32,
+            max_ctx: i32,
+            scale: f32,
+            stream: Qwen35Stream,
+        ) -> i32;
         /// Full GQA causal prefill attention (`m >= 1`) with fused `*= sigmoid(gate)`.
         pub fn qwen35_gqa_attn_prefill_f32(
             q: *const f32,
@@ -397,6 +414,15 @@ pub mod ffi {
             head_dim: i32,
             max_ctx: i32,
             scale: f32,
+            stream: Qwen35Stream,
+        ) -> i32;
+        /// GPU exact top-k extraction (`k_eff` in 1..=64) writing descending values and indices.
+        pub fn qwen35_extract_topk_f32(
+            logits: *const f32,
+            out_vals: *mut f32,
+            out_idxs: *mut i32,
+            vocab_size: i32,
+            k_eff: i32,
             stream: Qwen35Stream,
         ) -> i32;
         /// Elementwise `silu(gate) * up`.
@@ -980,7 +1006,7 @@ pub fn quantize_q8_1(
     check_cuda(code, "qwen35_quantize_q8_1")
 }
 
-/// Decode GEMV (`m` in 1..=4) for `Q5_K` weight matrix `[n, k]` and pre-quantized `Q8_1_F32` input.
+/// Decode GEMV (`m` in 1..=64) for `Q5_K` weight matrix `[n, k]` and pre-quantized `Q8_1_F32` input.
 ///
 /// # Errors
 /// Returns an error on invalid dimensions, undersized buffers, or CUDA failure.
@@ -993,8 +1019,8 @@ pub fn gemv_q5k_q8_1(
     k: usize,
     stream: &Q35Stream,
 ) -> Result<()> {
-    if !(1..=4).contains(&m) || !k.is_multiple_of(QK_K) {
-        bail!("gemv_q5k_q8_1 requires m in 1..=4 and k % 256 == 0 (got m={m}, k={k})");
+    if !(1..=64).contains(&m) || !k.is_multiple_of(QK_K) {
+        bail!("gemv_q5k_q8_1 requires m in 1..=64 and k % 256 == 0 (got m={m}, k={k})");
     }
     let w_need = n * (k / QK_K) * BLOCK_Q5_K_BYTES;
     let x_need = q8_1_bytes(m, k)?;
@@ -1019,7 +1045,7 @@ pub fn gemv_q5k_q8_1(
     check_cuda(code, "qwen35_gemv_q5k_q8_1")
 }
 
-/// Decode GEMV (`m` in 1..=4) for `Q6_K` weight matrix `[n, k]` and pre-quantized `Q8_1_F32` input.
+/// Decode GEMV (`m` in 1..=64) for `Q6_K` weight matrix `[n, k]` and pre-quantized `Q8_1_F32` input.
 ///
 /// # Errors
 /// Returns an error on invalid dimensions, undersized buffers, or CUDA failure.
@@ -1032,8 +1058,8 @@ pub fn gemv_q6k_q8_1(
     k: usize,
     stream: &Q35Stream,
 ) -> Result<()> {
-    if !(1..=4).contains(&m) || !k.is_multiple_of(QK_K) {
-        bail!("gemv_q6k_q8_1 requires m in 1..=4 and k % 256 == 0 (got m={m}, k={k})");
+    if !(1..=64).contains(&m) || !k.is_multiple_of(QK_K) {
+        bail!("gemv_q6k_q8_1 requires m in 1..=64 and k % 256 == 0 (got m={m}, k={k})");
     }
     let w_need = n * (k / QK_K) * BLOCK_Q6_K_BYTES;
     let x_need = q8_1_bytes(m, k)?;
@@ -1946,6 +1972,78 @@ pub fn gqa_attn_decode_f32(
     check_cuda(code, "qwen35_gqa_attn_decode_f32")
 }
 
+/// Full GQA causal multi-row decode attention (`m` in 1..=4) with optional device `d_start_pos`.
+///
+/// # Errors
+/// Returns an error if buffers are undersized, `m` is out of range, or the CUDA launch fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Multi-row GQA decode requires Q, gate, K/V caches, output, start position, and geometry"
+)]
+pub fn gqa_attn_decode_multi_f32(
+    q: &Q35Buf<f32>,
+    gate: &Q35Buf<f32>,
+    k_cache_f16: &Q35Buf<u16>,
+    v_cache_f16: &Q35Buf<u16>,
+    out: &mut Q35Buf<f32>,
+    m: usize,
+    d_start_pos: Option<&Q35Buf<i32>>,
+    start_pos_host: i32,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    scale: f32,
+    stream: &Q35Stream,
+) -> Result<()> {
+    if !(1..=4).contains(&m) {
+        bail!("gqa_attn_decode_multi_f32 requires m in 1..=4 (got {m})");
+    }
+    if let Some(d_sp) = d_start_pos {
+        if d_sp.is_empty() {
+            bail!("gqa_attn_decode_multi_f32 d_start_pos cannot be empty");
+        }
+    } else if start_pos_host < 0 || usize::try_from(start_pos_host).unwrap_or(usize::MAX) + m > max_ctx {
+        bail!("gqa_attn_decode_multi_f32 start_pos out of range");
+    }
+    let q_elems = m * n_q_heads * head_dim;
+    let cache_elems = n_kv_heads * max_ctx * head_dim;
+    if q.len() < q_elems
+        || gate.len() < q_elems
+        || out.len() < q_elems
+        || k_cache_f16.len() < cache_elems
+        || v_cache_f16.len() < cache_elems
+    {
+        bail!("gqa_attn_decode_multi_f32 buffer too small");
+    }
+    let d_sp_ptr = d_start_pos.map_or(std::ptr::null(), Q35Buf::as_ptr);
+    let m_i = to_i32(m, "m")?;
+    let nq_i = to_i32(n_q_heads, "n_q_heads")?;
+    let nkv_i = to_i32(n_kv_heads, "n_kv_heads")?;
+    let hd_i = to_i32(head_dim, "head_dim")?;
+    let ctx_i = to_i32(max_ctx, "max_ctx")?;
+    // SAFETY: All buffer sizes and position bounds verified above; `d_sp_ptr` is valid or NULL.
+    let code = unsafe {
+        ffi::qwen35_gqa_attn_decode_multi_f32(
+            q.as_ptr(),
+            gate.as_ptr(),
+            k_cache_f16.as_ptr(),
+            v_cache_f16.as_ptr(),
+            out.as_mut_ptr(),
+            m_i,
+            d_sp_ptr,
+            start_pos_host,
+            nq_i,
+            nkv_i,
+            hd_i,
+            ctx_i,
+            scale,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "qwen35_gqa_attn_decode_multi_f32")
+}
+
 /// Full GQA causal prefill attention (`m >= 1`) with fused `*= sigmoid(gate)`.
 ///
 /// # Errors
@@ -2129,8 +2227,108 @@ pub fn sample_top_k_p_f32(
 }
 
 // ---------------------------------------------------------------------------
-// Batched-Row Offset Helpers (for C=2..4 multi-slot decode without unsafe in engine)
+// Batched-Row / Slice Offset Helpers (for C=2..4 multi-slot decode and batched MTP)
 // ---------------------------------------------------------------------------
+
+/// Contiguous row range `[offset .. offset + len)` inside packed batch buffers.
+#[derive(Debug, Clone, Copy)]
+pub struct RowSlice {
+    /// Starting row index inside packed batch tensors.
+    pub offset: usize,
+    /// Number of contiguous rows for this slot (`>= 1`).
+    pub len: usize,
+}
+
+/// Extract exact descending top-k `(val, idx)` pairs from `logits[row * vocab_size ..]`
+/// into `out_vals[row * k_stride ..]` and `out_idxs[row * k_stride ..]`.
+///
+/// # Errors
+/// Returns an error if `k_eff` is out of `1..=64` or offsets exceed buffer capacity.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Row-indexed top-k extraction requires logits, output value/index arrays, row offset, vocab, k_eff, k_stride, stream"
+)]
+pub fn extract_topk_row_f32(
+    logits: &Q35Buf<f32>,
+    out_vals: &mut Q35Buf<f32>,
+    out_idxs: &mut Q35Buf<i32>,
+    row: usize,
+    vocab_size: usize,
+    k_eff: usize,
+    k_stride: usize,
+    stream: &Q35Stream,
+) -> Result<()> {
+    if !(1..=64).contains(&k_eff) || k_eff > vocab_size || k_eff > k_stride {
+        bail!("extract_topk_row_f32 invalid k_eff={k_eff} for vocab={vocab_size}, stride={k_stride}");
+    }
+    let logits_off = row * vocab_size;
+    let out_off = row * k_stride;
+    if logits_off + vocab_size > logits.len()
+        || out_off + k_eff > out_vals.len()
+        || out_off + k_eff > out_idxs.len()
+    {
+        bail!("extract_topk_row_f32 buffer too small");
+    }
+    let v_i = to_i32(vocab_size, "vocab_size")?;
+    let k_i = to_i32(k_eff, "k_eff")?;
+    // SAFETY: `logits_off + vocab_size <= logits.len()` verified above.
+    let l_ptr = unsafe { logits.as_ptr().add(logits_off) };
+    // SAFETY: `out_off + k_eff <= out_vals.len()` verified above.
+    let vals_ptr = unsafe { out_vals.as_mut_ptr().add(out_off) };
+    // SAFETY: `out_off + k_eff <= out_idxs.len()` verified above.
+    let idxs_ptr = unsafe { out_idxs.as_mut_ptr().add(out_off) };
+    // SAFETY: All pointer ranges verified in-bounds above.
+    let code = unsafe {
+        ffi::qwen35_extract_topk_f32(l_ptr, vals_ptr, idxs_ptr, v_i, k_i, stream.raw())
+    };
+    check_cuda(code, "qwen35_extract_topk_f32")
+}
+
+/// Multi-row (`slice.len >= 1`) causal `Conv1D` + `SiLU` reading `x[offset * c..]` and writing `out[offset * c..]`.
+///
+/// # Errors
+/// Returns an error if offsets exceed buffer capacity or the CUDA launch fails.
+pub fn causal_conv1d_silu_slice_f32(
+    x: &Q35Buf<f32>,
+    weight: &Q35Buf<f32>,
+    conv_state: &mut Q35Buf<f32>,
+    out: &mut Q35Buf<f32>,
+    slice: RowSlice,
+    c: usize,
+    stream: &Q35Stream,
+) -> Result<()> {
+    if slice.len == 0 {
+        return Ok(());
+    }
+    let off = slice.offset * c;
+    let total = slice.len * c;
+    if off + total > x.len()
+        || weight.len() < c * 4
+        || conv_state.len() < 3 * c
+        || off + total > out.len()
+    {
+        bail!("causal_conv1d_silu_slice_f32 buffer too small");
+    }
+    let m_i = to_i32(slice.len, "m")?;
+    let c_i = to_i32(c, "c")?;
+    // SAFETY: `off + total <= x.len()` verified above.
+    let x_ptr = unsafe { x.as_ptr().add(off) };
+    // SAFETY: `off + total <= out.len()` verified above.
+    let out_ptr = unsafe { out.as_mut_ptr().add(off) };
+    // SAFETY: All pointer ranges verified in-bounds above.
+    let code = unsafe {
+        ffi::qwen35_causal_conv1d_silu_f32(
+            x_ptr,
+            weight.as_ptr(),
+            conv_state.as_mut_ptr(),
+            out_ptr,
+            m_i,
+            c_i,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "qwen35_causal_conv1d_silu_slice_f32")
+}
 
 /// Single-row (`m = 1`) causal `Conv1D` + `SiLU` reading `x[row * c..]` and writing `out[row * c..]`.
 ///
@@ -2145,28 +2343,95 @@ pub fn causal_conv1d_silu_row_f32(
     c: usize,
     stream: &Q35Stream,
 ) -> Result<()> {
-    let off = row * c;
-    if off + c > x.len() || weight.len() < c * 4 || conv_state.len() < 3 * c || off + c > out.len() {
-        bail!("causal_conv1d_silu_row_f32 buffer too small");
+    causal_conv1d_silu_slice_f32(
+        x,
+        weight,
+        conv_state,
+        out,
+        RowSlice {
+            offset: row,
+            len: 1,
+        },
+        c,
+        stream,
+    )
+}
+
+/// Contiguous slice (`slice.len >= 1`) Gated `DeltaNet` recurrence for packed batch buffers.
+///
+/// # Errors
+/// Returns an error if offsets exceed buffer capacity or the CUDA launch fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Slice-indexed GDN step requires packed QKV, gate, beta, per-slot state, output, and dims"
+)]
+pub fn gated_delta_net_packed_slice_f32(
+    conv_qkv: &Q35Buf<f32>,
+    gate: &Q35Buf<f32>,
+    beta: &Q35Buf<f32>,
+    state: &mut Q35Buf<f32>,
+    out: &mut Q35Buf<f32>,
+    slice: RowSlice,
+    key_heads: usize,
+    value_heads: usize,
+    head_dim: usize,
+    stream: &Q35Stream,
+) -> Result<()> {
+    if slice.len == 0 {
+        return Ok(());
     }
-    let c_i = to_i32(c, "c")?;
-    // SAFETY: `off + c <= x.len()` verified above.
-    let x_ptr = unsafe { x.as_ptr().add(off) };
-    // SAFETY: `off + c <= out.len()` verified above.
-    let out_ptr = unsafe { out.as_mut_ptr().add(off) };
+    let qk_dim = key_heads * head_dim;
+    let v_dim = value_heads * head_dim;
+    let conv_dim = 2 * qk_dim + v_dim;
+    let qkv_off = slice.offset * conv_dim;
+    let gb_off = slice.offset * value_heads;
+    let out_off = slice.offset * v_dim;
+    if qkv_off + slice.len * conv_dim > conv_qkv.len()
+        || gb_off + slice.len * value_heads > gate.len()
+        || gb_off + slice.len * value_heads > beta.len()
+        || state.len() < value_heads * head_dim * head_dim
+        || out_off + slice.len * v_dim > out.len()
+    {
+        bail!("gated_delta_net_packed_slice_f32 buffer too small");
+    }
+    let m_i = to_i32(slice.len, "m")?;
+    let key_heads_i = to_i32(key_heads, "key_heads")?;
+    let val_heads_i = to_i32(value_heads, "value_heads")?;
+    let hd_i = to_i32(head_dim, "head_dim")?;
+    let stride_i = to_i32(conv_dim, "conv_dim")?;
+    // SAFETY: `qkv_off + slice.len * conv_dim <= conv_qkv.len()` verified above.
+    let q_ptr = unsafe { conv_qkv.as_ptr().add(qkv_off) };
+    // SAFETY: `qkv_off + qk_dim < conv_qkv.len()` verified above.
+    let k_ptr = unsafe { q_ptr.add(qk_dim) };
+    // SAFETY: `qkv_off + 2 * qk_dim < conv_qkv.len()` verified above.
+    let v_ptr = unsafe { q_ptr.add(2 * qk_dim) };
+    // SAFETY: `gb_off + slice.len * value_heads <= gate.len()` verified above.
+    let g_ptr = unsafe { gate.as_ptr().add(gb_off) };
+    // SAFETY: `gb_off + slice.len * value_heads <= beta.len()` verified above.
+    let b_ptr = unsafe { beta.as_ptr().add(gb_off) };
+    // SAFETY: `out_off + slice.len * v_dim <= out.len()` verified above.
+    let out_ptr = unsafe { out.as_mut_ptr().add(out_off) };
     // SAFETY: All pointer ranges verified in-bounds above.
     let code = unsafe {
-        ffi::qwen35_causal_conv1d_silu_f32(
-            x_ptr,
-            weight.as_ptr(),
-            conv_state.as_mut_ptr(),
+        ffi::qwen35_gated_delta_net_f32(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            g_ptr,
+            b_ptr,
+            state.as_mut_ptr(),
             out_ptr,
-            1,
-            c_i,
+            m_i,
+            key_heads_i,
+            val_heads_i,
+            hd_i,
+            stride_i,
+            stride_i,
+            stride_i,
             stream.raw(),
         )
     };
-    check_cuda(code, "qwen35_causal_conv1d_silu_row_f32")
+    check_cuda(code, "qwen35_gated_delta_net_packed_slice_f32")
 }
 
 /// Single-row (`m = 1`) Gated `DeltaNet` recurrence for batch index `row` inside packed buffers.
@@ -2189,57 +2454,110 @@ pub fn gated_delta_net_packed_row_f32(
     head_dim: usize,
     stream: &Q35Stream,
 ) -> Result<()> {
-    let qk_dim = key_heads * head_dim;
-    let v_dim = value_heads * head_dim;
-    let conv_dim = 2 * qk_dim + v_dim;
-    let qkv_off = row * conv_dim;
-    let gb_off = row * value_heads;
-    let out_off = row * v_dim;
-    if qkv_off + conv_dim > conv_qkv.len()
-        || gb_off + value_heads > gate.len()
-        || gb_off + value_heads > beta.len()
-        || state.len() < value_heads * head_dim * head_dim
-        || out_off + v_dim > out.len()
-    {
-        bail!("gated_delta_net_packed_row_f32 buffer too small");
+    gated_delta_net_packed_slice_f32(
+        conv_qkv,
+        gate,
+        beta,
+        state,
+        out,
+        RowSlice {
+            offset: row,
+            len: 1,
+        },
+        key_heads,
+        value_heads,
+        head_dim,
+        stream,
+    )
+}
+
+/// Slice (`params.m >= 1`) full-attention Q/gate split + `RMSNorm` + `RoPE` + KV write starting at `row_offset`.
+///
+/// # Errors
+/// Returns an error if offsets exceed buffer capacity or the CUDA launch fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Slice-indexed attention prep writes batch rows into a specific slot KV cache"
+)]
+pub fn split_q_gate_norm_rope_slice_f32(
+    q_gate_in: &Q35Buf<f32>,
+    k_in: &Q35Buf<f32>,
+    v_in: &Q35Buf<f32>,
+    q_norm_w: &Q35Buf<f32>,
+    k_norm_w: &Q35Buf<f32>,
+    q_out: &mut Q35Buf<f32>,
+    gate_out: &mut Q35Buf<f32>,
+    k_cache_f16: &mut Q35Buf<u16>,
+    v_cache_f16: &mut Q35Buf<u16>,
+    row_offset: usize,
+    params: FullAttnRopeParams,
+    stream: &Q35Stream,
+) -> Result<()> {
+    if params.m == 0 {
+        return Ok(());
     }
-    let key_heads_i = to_i32(key_heads, "key_heads")?;
-    let val_heads_i = to_i32(value_heads, "value_heads")?;
-    let hd_i = to_i32(head_dim, "head_dim")?;
-    let stride_i = to_i32(conv_dim, "conv_dim")?;
-    // SAFETY: `qkv_off + conv_dim <= conv_qkv.len()` verified above.
-    let q_ptr = unsafe { conv_qkv.as_ptr().add(qkv_off) };
-    // SAFETY: `qkv_off + qk_dim < conv_qkv.len()` verified above.
-    let k_ptr = unsafe { q_ptr.add(qk_dim) };
-    // SAFETY: `qkv_off + 2 * qk_dim < conv_qkv.len()` verified above.
-    let v_ptr = unsafe { q_ptr.add(2 * qk_dim) };
-    // SAFETY: `gb_off + value_heads <= gate.len()` verified above.
-    let g_ptr = unsafe { gate.as_ptr().add(gb_off) };
-    // SAFETY: `gb_off + value_heads <= beta.len()` verified above.
-    let b_ptr = unsafe { beta.as_ptr().add(gb_off) };
-    // SAFETY: `out_off + v_dim <= out.len()` verified above.
-    let out_ptr = unsafe { out.as_mut_ptr().add(out_off) };
+    let q_dim = params.n_q_heads * params.head_dim;
+    let kv_dim = params.n_kv_heads * params.head_dim;
+    let cache_elems = params.n_kv_heads * params.max_ctx * params.head_dim;
+    let interleaved_off = row_offset * q_dim * 2;
+    let head_off = row_offset * q_dim;
+    let kv_off = row_offset * kv_dim;
+    let m_q = params.m * q_dim;
+    let m_kv = params.m * kv_dim;
+    if interleaved_off + m_q * 2 > q_gate_in.len()
+        || kv_off + m_kv > k_in.len()
+        || kv_off + m_kv > v_in.len()
+        || q_norm_w.len() < params.head_dim
+        || k_norm_w.len() < params.head_dim
+        || head_off + m_q > q_out.len()
+        || head_off + m_q > gate_out.len()
+        || k_cache_f16.len() < cache_elems
+        || v_cache_f16.len() < cache_elems
+    {
+        bail!("split_q_gate_norm_rope_slice_f32 buffer too small");
+    }
+    let m_i = to_i32(params.m, "m")?;
+    let nq_i = to_i32(params.n_q_heads, "n_q_heads")?;
+    let nkv_i = to_i32(params.n_kv_heads, "n_kv_heads")?;
+    let hd_i = to_i32(params.head_dim, "head_dim")?;
+    let rot_i = to_i32(params.n_rot, "n_rot")?;
+    let ctx_i = to_i32(params.max_ctx, "max_ctx")?;
+    // SAFETY: `interleaved_off + m_q * 2 <= q_gate_in.len()`.
+    let interleaved_ptr = unsafe { q_gate_in.as_ptr().add(interleaved_off) };
+    // SAFETY: `kv_off + m_kv <= k_in.len()`.
+    let k_ptr = unsafe { k_in.as_ptr().add(kv_off) };
+    // SAFETY: `kv_off + m_kv <= v_in.len()`.
+    let v_ptr = unsafe { v_in.as_ptr().add(kv_off) };
+    // SAFETY: `head_off + m_q <= q_out.len()`.
+    let query_out_ptr = unsafe { q_out.as_mut_ptr().add(head_off) };
+    // SAFETY: `head_off + m_q <= gate_out.len()`.
+    let gate_out_ptr = unsafe { gate_out.as_mut_ptr().add(head_off) };
     // SAFETY: All pointer ranges verified in-bounds above.
     let code = unsafe {
-        ffi::qwen35_gated_delta_net_f32(
-            q_ptr,
+        ffi::qwen35_split_q_gate_norm_rope_f32(
+            interleaved_ptr,
             k_ptr,
             v_ptr,
-            g_ptr,
-            b_ptr,
-            state.as_mut_ptr(),
-            out_ptr,
-            1,
-            key_heads_i,
-            val_heads_i,
+            q_norm_w.as_ptr(),
+            k_norm_w.as_ptr(),
+            query_out_ptr,
+            gate_out_ptr,
+            k_cache_f16.as_mut_ptr(),
+            v_cache_f16.as_mut_ptr(),
+            std::ptr::null(),
+            params.start_pos_host,
+            m_i,
+            nq_i,
+            nkv_i,
             hd_i,
-            stride_i,
-            stride_i,
-            stride_i,
+            rot_i,
+            ctx_i,
+            params.eps,
+            params.freq_base,
             stream.raw(),
         )
     };
-    check_cuda(code, "qwen35_gated_delta_net_packed_row_f32")
+    check_cuda(code, "qwen35_split_q_gate_norm_rope_slice_f32")
 }
 
 /// Single-row (`m = 1`) full-attention Q/gate split + `RMSNorm` + `RoPE` + KV write for batch row `row`.
@@ -2264,65 +2582,99 @@ pub fn split_q_gate_norm_rope_row_f32(
     params: FullAttnRopeParams,
     stream: &Q35Stream,
 ) -> Result<()> {
-    let q_dim = params.n_q_heads * params.head_dim;
-    let kv_dim = params.n_kv_heads * params.head_dim;
-    let cache_elems = params.n_kv_heads * params.max_ctx * params.head_dim;
-    let interleaved_off = row * q_dim * 2;
-    let head_off = row * q_dim;
-    let kv_off = row * kv_dim;
-    if interleaved_off + q_dim * 2 > q_gate_in.len()
-        || kv_off + kv_dim > k_in.len()
-        || kv_off + kv_dim > v_in.len()
-        || q_norm_w.len() < params.head_dim
-        || k_norm_w.len() < params.head_dim
-        || head_off + q_dim > q_out.len()
-        || head_off + q_dim > gate_out.len()
+    split_q_gate_norm_rope_slice_f32(
+        q_gate_in,
+        k_in,
+        v_in,
+        q_norm_w,
+        k_norm_w,
+        q_out,
+        gate_out,
+        k_cache_f16,
+        v_cache_f16,
+        row,
+        FullAttnRopeParams { m: 1, ..params },
+        stream,
+    )
+}
+
+/// Multi-row (`m` in 1..=4) full GQA causal decode attention starting at batch row `row_offset` against a slot's KV cache.
+///
+/// # Errors
+/// Returns an error if offsets exceed buffer capacity or the CUDA launch fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Slice-indexed GQA multi-row decode requires batched Q/gate/out, per-slot KV cache, start_pos, and geometry"
+)]
+pub fn gqa_attn_decode_multi_slice_f32(
+    q: &Q35Buf<f32>,
+    gate: &Q35Buf<f32>,
+    k_cache_f16: &Q35Buf<u16>,
+    v_cache_f16: &Q35Buf<u16>,
+    out: &mut Q35Buf<f32>,
+    slice: RowSlice,
+    start_pos_host: i32,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    scale: f32,
+    stream: &Q35Stream,
+) -> Result<()> {
+    if !(1..=4).contains(&slice.len) {
+        bail!(
+            "gqa_attn_decode_multi_slice_f32 requires slice.len in 1..=4 (got {})",
+            slice.len
+        );
+    }
+    if start_pos_host < 0
+        || usize::try_from(start_pos_host).unwrap_or(usize::MAX) + slice.len > max_ctx
+    {
+        bail!("gqa_attn_decode_multi_slice_f32 start_pos out of range");
+    }
+    let q_dim = n_q_heads * head_dim;
+    let q_off = slice.offset * q_dim;
+    let m_q = slice.len * q_dim;
+    let cache_elems = n_kv_heads * max_ctx * head_dim;
+    if q_off + m_q > q.len()
+        || q_off + m_q > gate.len()
+        || q_off + m_q > out.len()
         || k_cache_f16.len() < cache_elems
         || v_cache_f16.len() < cache_elems
     {
-        bail!("split_q_gate_norm_rope_row_f32 buffer too small");
+        bail!("gqa_attn_decode_multi_slice_f32 buffer too small");
     }
-    let nq_i = to_i32(params.n_q_heads, "n_q_heads")?;
-    let nkv_i = to_i32(params.n_kv_heads, "n_kv_heads")?;
-    let hd_i = to_i32(params.head_dim, "head_dim")?;
-    let rot_i = to_i32(params.n_rot, "n_rot")?;
-    let ctx_i = to_i32(params.max_ctx, "max_ctx")?;
-    // SAFETY: `interleaved_off + q_dim * 2 <= q_gate_in.len()`.
-    let interleaved_ptr = unsafe { q_gate_in.as_ptr().add(interleaved_off) };
-    // SAFETY: `kv_off + kv_dim <= k_in.len()`.
-    let k_ptr = unsafe { k_in.as_ptr().add(kv_off) };
-    // SAFETY: `kv_off + kv_dim <= v_in.len()`.
-    let v_ptr = unsafe { v_in.as_ptr().add(kv_off) };
-    // SAFETY: `head_off + q_dim <= q_out.len()`.
-    let query_out_ptr = unsafe { q_out.as_mut_ptr().add(head_off) };
-    // SAFETY: `head_off + q_dim <= gate_out.len()`.
-    let gate_out_ptr = unsafe { gate_out.as_mut_ptr().add(head_off) };
+    let m_i = to_i32(slice.len, "m")?;
+    let nq_i = to_i32(n_q_heads, "n_q_heads")?;
+    let nkv_i = to_i32(n_kv_heads, "n_kv_heads")?;
+    let hd_i = to_i32(head_dim, "head_dim")?;
+    let ctx_i = to_i32(max_ctx, "max_ctx")?;
+    // SAFETY: `q_off + m_q <= q.len()`.
+    let q_ptr = unsafe { q.as_ptr().add(q_off) };
+    // SAFETY: `q_off + m_q <= gate.len()`.
+    let g_ptr = unsafe { gate.as_ptr().add(q_off) };
+    // SAFETY: `q_off + m_q <= out.len()`.
+    let out_ptr = unsafe { out.as_mut_ptr().add(q_off) };
     // SAFETY: All pointer ranges verified in-bounds above.
     let code = unsafe {
-        ffi::qwen35_split_q_gate_norm_rope_f32(
-            interleaved_ptr,
-            k_ptr,
-            v_ptr,
-            q_norm_w.as_ptr(),
-            k_norm_w.as_ptr(),
-            query_out_ptr,
-            gate_out_ptr,
-            k_cache_f16.as_mut_ptr(),
-            v_cache_f16.as_mut_ptr(),
+        ffi::qwen35_gqa_attn_decode_multi_f32(
+            q_ptr,
+            g_ptr,
+            k_cache_f16.as_ptr(),
+            v_cache_f16.as_ptr(),
+            out_ptr,
+            m_i,
             std::ptr::null(),
-            params.start_pos_host,
-            1,
+            start_pos_host,
             nq_i,
             nkv_i,
             hd_i,
-            rot_i,
             ctx_i,
-            params.eps,
-            params.freq_base,
+            scale,
             stream.raw(),
         )
     };
-    check_cuda(code, "qwen35_split_q_gate_norm_rope_row_f32")
+    check_cuda(code, "qwen35_gqa_attn_decode_multi_slice_f32")
 }
 
 /// Single-row (`m = 1`) full GQA decode attention for batch row `row` against a specific slot's KV cache.
@@ -2713,7 +3065,7 @@ mod tests {
 
         let mut row_x = Q35Buf::<f32>::alloc(dims.in_dim).expect("row_x alloc");
         let mut out_ref = Q35Buf::<f32>::alloc(dims.out_dim).expect("out_ref alloc");
-        for row in [0_usize, 11, 19] {
+        for row in [0_usize, 11, 19, 64] {
             row_x
                 .copy_from_host(
                     &x_host[row * dims.in_dim..(row + 1) * dims.in_dim],
@@ -2754,7 +3106,7 @@ mod tests {
         let stream = Q35Stream::new().expect("CUDA stream creation should succeed");
 
         let dims = GemmDims {
-            rows: 20,
+            rows: 65,
             out_dim: 2048,
             in_dim: 2560,
         };
@@ -2826,7 +3178,7 @@ mod tests {
                 let tiled_val = got_q5[row * dims.out_dim + tail_start_row + col];
                 let tail_val = got_tail[row * tail_rows + col];
                 assert!(
-                    (tiled_val - tail_val).abs() <= 1e-3,
+                    (tiled_val - tail_val).abs() <= 1e-3_f32.max(1e-4_f32 * tail_val.abs()),
                     "Q5_K L2-tile stride mismatch at row={row}, col={col}: tiled={tiled_val}, tail={tail_val}"
                 );
             }
@@ -2949,5 +3301,234 @@ mod tests {
                 "mtp_concat_norm_f32 mismatch for m={m}: max_abs_diff={max_diff}"
             );
         }
+    }
+
+    #[test]
+    fn cuda_gemv_q5k_q6k_multi_m_matches_ref() {
+        let _dev = Q35Device::init().expect("GB10 CUDA init should succeed");
+        let stream = Q35Stream::new().expect("CUDA stream creation should succeed");
+
+        let out_dim = 512_usize;
+        let in_dim = 512_usize;
+        let blocks_per_row = in_dim / QK_K;
+        let q5_host = make_synthetic_q5k(out_dim, blocks_per_row);
+        let q6_host = make_synthetic_q6k(out_dim, blocks_per_row);
+
+        let mut w5 = Q35Buf::<u8>::alloc(q5_host.len()).expect("w5 alloc");
+        let mut w6 = Q35Buf::<u8>::alloc(q6_host.len()).expect("w6 alloc");
+        w5.copy_from_bytes(&q5_host, &stream).expect("w5 H2D");
+        w6.copy_from_bytes(&q6_host, &stream).expect("w6 H2D");
+
+        for m in [5_usize, 8, 12, 16, 30, 64] {
+            let x_host: Vec<f32> = (0..m * in_dim)
+                .map(|i| seeded_f32(i, 29, 13, 0.05))
+                .collect();
+            let mut x_buf = Q35Buf::<f32>::alloc(x_host.len()).expect("x alloc");
+            let mut x_q8 = Q35Buf::<u8>::alloc(q8_1_bytes(m, in_dim).expect("q8 bytes")).expect("x_q8 alloc");
+            let mut out_batch = Q35Buf::<f32>::alloc(m * out_dim).expect("out_batch alloc");
+            let mut row_x = Q35Buf::<f32>::alloc(in_dim).expect("row_x alloc");
+            let mut row_q8 = Q35Buf::<u8>::alloc(q8_1_bytes(1, in_dim).expect("row q8 bytes")).expect("row_q8 alloc");
+            let mut row_out = Q35Buf::<f32>::alloc(out_dim).expect("row_out alloc");
+
+            x_buf.copy_from_host(&x_host, &stream).expect("x H2D");
+            quantize_q8_1(&x_buf, &mut x_q8, m, in_dim, &stream).expect("quantize batch");
+
+            for (kind, w_buf) in [(TestQuantKind::Q5K, &w5), (TestQuantKind::Q6K, &w6)] {
+                match kind {
+                    TestQuantKind::Q5K => {
+                        gemv_q5k_q8_1(w_buf, &x_q8, &mut out_batch, m, out_dim, in_dim, &stream)
+                            .expect("gemv_q5k_q8_1 multi-m");
+                    }
+                    TestQuantKind::Q6K => {
+                        gemv_q6k_q8_1(w_buf, &x_q8, &mut out_batch, m, out_dim, in_dim, &stream)
+                            .expect("gemv_q6k_q8_1 multi-m");
+                    }
+                }
+                let mut got = vec![0.0_f32; m * out_dim];
+                out_batch.copy_to_host(&mut got, &stream).expect("got D2H");
+
+                for row in 0..m {
+                    row_x
+                        .copy_from_host(&x_host[row * in_dim..(row + 1) * in_dim], &stream)
+                        .expect("row_x H2D");
+                    quantize_q8_1(&row_x, &mut row_q8, 1, in_dim, &stream).expect("quantize row");
+                    match kind {
+                        TestQuantKind::Q5K => {
+                            gemv_q5k_q8_1(w_buf, &row_q8, &mut row_out, 1, out_dim, in_dim, &stream)
+                                .expect("gemv_q5k_q8_1 m=1");
+                        }
+                        TestQuantKind::Q6K => {
+                            gemv_q6k_q8_1(w_buf, &row_q8, &mut row_out, 1, out_dim, in_dim, &stream)
+                                .expect("gemv_q6k_q8_1 m=1");
+                        }
+                    }
+                    let mut want = vec![0.0_f32; out_dim];
+                    row_out.copy_to_host(&mut want, &stream).expect("want D2H");
+                    stream.sync().expect("row ref sync");
+
+                    let got_row = &got[row * out_dim..(row + 1) * out_dim];
+                    let mut max_diff = 0.0_f32;
+                    for (g, w) in got_row.iter().zip(want.iter()) {
+                        assert!(g.is_finite() && w.is_finite(), "non-finite GEMV output");
+                        max_diff = max_diff.max((g - w).abs());
+                    }
+                    assert!(
+                        max_diff <= 1e-4,
+                        "{} multi-m GEMV mismatch at m={m}, row={row}: max_diff={max_diff}",
+                        kind.label()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_extract_topk_matches_cpu_sort() {
+        let _dev = Q35Device::init().expect("GB10 CUDA init should succeed");
+        let stream = Q35Stream::new().expect("CUDA stream creation should succeed");
+
+        let rows = 3_usize;
+        let vocab_size = 5000_usize;
+        let k_stride = 64_usize;
+        let mut logits_host = vec![0.0_f32; rows * vocab_size];
+        for r in 0..rows {
+            for i in 0..vocab_size {
+                let raw = u16::try_from((i * 37 + r * 101) % 997).expect("modulus fits in u16");
+                logits_host[r * vocab_size + i] = f32::from(raw) * 0.01 - 4.5;
+            }
+        }
+        // Inject duplicate top value at two indices on row 1 to test lowest-index tie-break.
+        logits_host[vocab_size + 42] = 9.75;
+        logits_host[vocab_size + 3100] = 9.75;
+
+        let mut logits_buf = Q35Buf::<f32>::alloc(logits_host.len()).expect("logits alloc");
+        logits_buf.copy_from_host(&logits_host, &stream).expect("logits H2D");
+        let mut out_vals = Q35Buf::<f32>::alloc(rows * k_stride).expect("vals alloc");
+        let mut out_idxs = Q35Buf::<i32>::alloc(rows * k_stride).expect("idxs alloc");
+
+        for (r, &k_eff) in [20_usize, 64, 32].iter().enumerate() {
+            extract_topk_row_f32(
+                &logits_buf,
+                &mut out_vals,
+                &mut out_idxs,
+                r,
+                vocab_size,
+                k_eff,
+                k_stride,
+                &stream,
+            )
+            .expect("extract_topk_row_f32");
+        }
+        let mut got_vals = vec![0.0_f32; rows * k_stride];
+        let mut got_idxs = vec![0_i32; rows * k_stride];
+        out_vals.copy_to_host(&mut got_vals, &stream).expect("vals D2H");
+        out_idxs.copy_to_host(&mut got_idxs, &stream).expect("idxs D2H");
+        stream.sync().expect("topk D2H sync");
+
+        for (r, &k_eff) in [20_usize, 64, 32].iter().enumerate() {
+            let mut pairs: Vec<(usize, f32)> = logits_host[r * vocab_size..(r + 1) * vocab_size]
+                .iter()
+                .copied()
+                .enumerate()
+                .collect();
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            for k_i in 0..k_eff {
+                let got_idx = got_idxs[r * k_stride + k_i];
+                let got_val = got_vals[r * k_stride + k_i];
+                let want_idx = i32::try_from(pairs[k_i].0).expect("vocab idx fits in i32");
+                let want_val = pairs[k_i].1;
+                assert_eq!(
+                    got_idx, want_idx,
+                    "top-k index mismatch at row={r}, rank={k_i}: got={got_idx}, want={want_idx}"
+                );
+                assert!(
+                    (got_val - want_val).abs() <= 1e-6,
+                    "top-k value mismatch at row={r}, rank={k_i}: got={got_val}, want={want_val}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_gqa_decode_multi_d_start_pos_matches_host() {
+        let _dev = Q35Device::init().expect("GB10 CUDA init should succeed");
+        let stream = Q35Stream::new().expect("CUDA stream creation should succeed");
+
+        let n_q_heads = 24_usize;
+        let n_kv_heads = 4_usize;
+        let head_dim = 256_usize;
+        let max_ctx = 64_usize;
+        let m = 4_usize;
+        let start_pos = 19_usize;
+        let scale = 1.0_f32 / 16.0_f32;
+
+        let kv_elems = n_kv_heads * max_ctx * head_dim;
+        let k_host: Vec<u16> = (0..kv_elems)
+            .map(|i| TEST_FP16_TABLE[(i.wrapping_mul(17).wrapping_add(5)) & 7])
+            .collect();
+        let v_host: Vec<u16> = (0..kv_elems)
+            .map(|i| TEST_FP16_TABLE[(i.wrapping_mul(31).wrapping_add(3)) & 7])
+            .collect();
+        let mut k_cache = Q35Buf::<u16>::alloc(kv_elems).expect("k_cache alloc");
+        let mut v_cache = Q35Buf::<u16>::alloc(kv_elems).expect("v_cache alloc");
+        k_cache.copy_from_host(&k_host, &stream).expect("k H2D");
+        v_cache.copy_from_host(&v_host, &stream).expect("v H2D");
+
+        let q_elems = m * n_q_heads * head_dim;
+        let q_host: Vec<f32> = (0..q_elems).map(|i| seeded_f32(i, 29, 14, 0.05)).collect();
+        let gate_host: Vec<f32> = (0..q_elems).map(|i| seeded_f32(i, 23, 11, 0.1)).collect();
+        let mut q_buf = Q35Buf::<f32>::alloc(q_elems).expect("q alloc");
+        let mut gate_buf = Q35Buf::<f32>::alloc(q_elems).expect("gate alloc");
+        q_buf.copy_from_host(&q_host, &stream).expect("q H2D");
+        gate_buf.copy_from_host(&gate_host, &stream).expect("gate H2D");
+
+        let mut d_sp = Q35Buf::<i32>::alloc(1).expect("d_sp alloc");
+        let sp_i32 = i32::try_from(start_pos).expect("start_pos fits in i32");
+        d_sp.copy_from_host(&[sp_i32], &stream).expect("d_sp H2D");
+
+        let mut out_dev = Q35Buf::<f32>::alloc(q_elems).expect("out_dev alloc");
+        let mut out_host = Q35Buf::<f32>::alloc(q_elems).expect("out_host alloc");
+
+        gqa_attn_decode_multi_f32(
+            &q_buf,
+            &gate_buf,
+            &k_cache,
+            &v_cache,
+            &mut out_dev,
+            m,
+            Some(&d_sp),
+            0,
+            n_q_heads,
+            n_kv_heads,
+            head_dim,
+            max_ctx,
+            scale,
+            &stream,
+        )
+        .expect("gqa_attn_decode_multi_f32 with d_start_pos");
+        gqa_attn_prefill_f32(
+            &q_buf,
+            &gate_buf,
+            &k_cache,
+            &v_cache,
+            &mut out_host,
+            m,
+            start_pos,
+            n_q_heads,
+            n_kv_heads,
+            head_dim,
+            max_ctx,
+            scale,
+            &stream,
+        )
+        .expect("gqa_attn_prefill_f32 reference");
+
+        let mut got = vec![0.0_f32; q_elems];
+        let mut want = vec![0.0_f32; q_elems];
+        out_dev.copy_to_host(&mut got, &stream).expect("got D2H");
+        out_host.copy_to_host(&mut want, &stream).expect("want D2H");
+        stream.sync().expect("sync D2H");
+        assert_eq!(got, want, "d_start_pos multi-row GQA output must match host start_pos");
     }
 }

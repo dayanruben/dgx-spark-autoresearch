@@ -146,6 +146,23 @@ FallbackSingleStep2 ==
   /\ s2Synced' = FALSE
   /\ UNCHANGED <<s2Active, s2MtpPos, s1Active, s1Pos, s1MtpPos, s1Synced, snapValid, snapPos, snapSynced>>
 
+BatchedMtpSpecStep(k1, acc1, k2, acc2) ==
+  /\ s1Active /\ s2Active
+  /\ s1Synced /\ s2Synced
+  /\ s1MtpPos = s1Pos
+  /\ s2MtpPos = s2Pos
+  /\ acc1 <= k1
+  /\ acc2 <= k2
+  /\ s1Pos + 1 + k1 < MaxCtx
+  /\ s2Pos + 1 + k2 < MaxCtx
+  /\ s1Pos' = s1Pos + 1 + acc1
+  /\ s2Pos' = s2Pos + 1 + acc2
+  /\ s1MtpPos' = IF AllowRollbackDesyncBug THEN s1MtpPos ELSE s1Pos + 1 + acc1
+  /\ s2MtpPos' = IF AllowRollbackDesyncBug THEN s2MtpPos ELSE s2Pos + 1 + acc2
+  /\ s1Synced' = TRUE
+  /\ s2Synced' = TRUE
+  /\ UNCHANGED <<s1Active, s2Active, snapValid, snapPos, snapSynced>>
+
 BatchedDecodeStep ==
   /\ s1Active /\ s2Active
   /\ s1Pos < MaxCtx
@@ -197,6 +214,7 @@ Next ==
   \/ \E k \in {1, 2}, acc \in {0, 1, 2} : MtpSpecStep2(k, acc)
   \/ FallbackSingleStep1
   \/ FallbackSingleStep2
+  \/ \E k1, k2 \in {1, 2}, acc1, acc2 \in {0, 1, 2} : BatchedMtpSpecStep(k1, acc1, k2, acc2)
   \/ BatchedDecodeStep
   \/ SaveSnap1
   \/ SaveSnap2

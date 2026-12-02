@@ -53,7 +53,7 @@ int qwen35_quantize_q8_1(
     int k,
     qwen35_stream_t stream);
 
-// High-bandwidth SM121 decode GEMV (m in 1..4) using pre-quantized Q8_1_F32 activations.
+// High-bandwidth SM121 decode GEMV (m in 1..16) using pre-quantized Q8_1_F32 activations.
 // w_q5k: [n, k] in GGML block_q5_K format (k % 256 == 0).
 // y_f32: [m, n] row-major FP32.
 int qwen35_gemv_q5k_q8_1(
@@ -65,7 +65,7 @@ int qwen35_gemv_q5k_q8_1(
     int k,
     qwen35_stream_t stream);
 
-// High-bandwidth SM121 decode GEMV (m in 1..4) for GGML block_q6_K weights.
+// High-bandwidth SM121 decode GEMV (m in 1..16) for GGML block_q6_K weights.
 int qwen35_gemv_q6k_q8_1(
     const void* w_q6k,
     const void* x_q8_1,
@@ -368,6 +368,24 @@ int qwen35_gqa_attn_decode_f32(
     float scale,
     qwen35_stream_t stream);
 
+// Full GQA causal multi-row decode attention (m in 1..4) with optional device d_start_pos.
+// Token t in 0..m-1 attends to KV positions 0..(d_start_pos ? *d_start_pos : start_pos_host) + t.
+int qwen35_gqa_attn_decode_multi_f32(
+    const float* q,
+    const float* gate,
+    const uint16_t* k_cache_f16,
+    const uint16_t* v_cache_f16,
+    float* out,
+    int m,
+    const int32_t* d_start_pos,
+    int32_t start_pos_host,
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    int max_ctx,
+    float scale,
+    qwen35_stream_t stream);
+
 // Full GQA causal prefill attention (m >= 1) with fused output *= sigmoid(gate).
 // Token t in 0..m-1 attends to KV positions 0..start_pos + t (inclusive).
 int qwen35_gqa_attn_prefill_f32(
@@ -383,6 +401,15 @@ int qwen35_gqa_attn_prefill_f32(
     int head_dim,
     int max_ctx,
     float scale,
+    qwen35_stream_t stream);
+
+// Extract exact top-k (values, indices) descending from logits[vocab_size] on GPU (k_eff in 1..64).
+int qwen35_extract_topk_f32(
+    const float* logits,
+    float* out_vals,
+    int32_t* out_idxs,
+    int vocab_size,
+    int k_eff,
     qwen35_stream_t stream);
 
 // Elementwise SwiGLU: out[i] = silu(gate[i]) * up[i]

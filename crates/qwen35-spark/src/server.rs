@@ -1307,4 +1307,50 @@ mod tests {
         assert_eq!(clamp_max_tokens_to_window(Some(96), 1000, 262_144), Some(96));
         assert_eq!(clamp_max_tokens_to_window(Some(10), 262_144, 262_144), None);
     }
+
+    #[test]
+    fn qwen_tool_call_roundtrip_preserves_parameter_order() {
+        use super::{ChatFormatOptions, GenerationPrompt, ThinkingHistory};
+        use crate::tokenizer::{format_chat_prompt, parse_assistant_output};
+
+        let raw = "<tool_call>\n<function=edit>\n<parameter=path>\nsrc/a.ts\n</parameter>\n<parameter=oldText>\nold\n</parameter>\n<parameter=newText>\nnew\n</parameter>\n</function>\n</tool_call>";
+        let parsed = parse_assistant_output(raw, ThinkingMode::Disabled);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        let call = &parsed.tool_calls[0];
+        let args_json = serde_json::to_string(&call.arguments).expect("serialize tool arguments");
+        assert_eq!(
+            args_json,
+            r#"{"path":"src/a.ts","oldText":"old","newText":"new"}"#,
+            "serde_json preserve_order must keep original parameter order"
+        );
+
+        let msgs = parse_responses_input(&json!({
+            "instructions": "sys",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "edit file"}]},
+                {"type": "function_call", "call_id": "c1", "name": "edit", "arguments": args_json},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+            ]
+        }))
+        .expect("parse roundtripped function_call");
+        let prompt = format_chat_prompt(
+            &msgs,
+            &[],
+            ChatFormatOptions {
+                thinking: ThinkingMode::Disabled,
+                generation_prompt: GenerationPrompt::Include,
+                thinking_history: ThinkingHistory::Preserve,
+                ..ChatFormatOptions::default()
+            },
+        )
+        .expect("format roundtripped prompt");
+
+        let p_path = prompt.find("<parameter=path>").expect("path parameter");
+        let p_old = prompt.find("<parameter=oldText>").expect("oldText parameter");
+        let p_new = prompt.find("<parameter=newText>").expect("newText parameter");
+        assert!(
+            p_path < p_old && p_old < p_new,
+            "prompt must keep path -> oldText -> newText order, got:\n{prompt}"
+        );
+    }
 }
