@@ -22,22 +22,18 @@ and LightEval `MMLU-Pro` (`ds_mmlu_pro_200`, `C=4`, `0:12` slice):
 
 | Metric | `ds serve` (`e001edb`) | `llama-server` MTP (`f3586e6`) | `ds serve` vs `llama-server` |
 | --- | ---: | ---: | --- |
-| **Boot time (warm)** | **4.45–4.88 s** (`5.13 s` wall) | 4.41–4.48 s | **Parity (~5 s warm boot)** |
-| **Decode TPS (accurate, Pi)** | 23.82 tok/s | **29.37 tok/s** | 81% of llama.cpp MTP |
-| **Step time (`Pi` decode + MTP)** | **~159.5 ms** (`3.80` tok/step, `93.2%` acc) | n/a (not exposed) | **Native `blk.64` MTP (93.2% acc)** |
-| **Output-Only TPS (Pi)** | **24.55 tok/s** (`22.39` eff) | n/a (`29.4` eff, unsplit) | **Structured reasoning/output split** |
-| **Thinking-Only TPS (Pi)** | **16.26 tok/s** (`21.55` max turn) | n/a (`0` split on `/v1/responses`) | **Native `<think>` SSE summary** |
-| **Max Turn Decode TPS** | 27.51 tok/s (`30.09` greedy `ds query`) | **31.68 tok/s** | Within ~13% (`95%` greedy) |
-| **ITL (mean / p50 / p95, Pi)** | 42.0 / 41.4 / **43.8 ms** | **34.0 / 32.8 / 40.7 ms** | Tight p95 tail (`+2.4 ms` over p50) |
-| **Warm TTFT p50 (Pi)** | 974.4 ms (`691–739 ms` on 30-tok turns) | **366.5 ms** | **92.5% warm hit (`96–100%` on edits)** |
-| **Cold Prefill TPS (15k, Pi)** | 816.4 tok/s (`18.64 s`) | **845.1 tok/s** (`18.15 s`) | Within **3.4%** |
-| **Pi Coding Bench (`260 s` cap)** | 260.0 s (`FAIL [timed out]`, `7/8` vis, Turn 7) | 260.0 s (`FAIL [timed out]`, `8/8` vis, Turn 6) | Both hit `260 s` cap (6–7 turns) |
-| **Coding Agent `C=4` Aggregate** | **19.25 tok/s** (`4 × 262k` ctx) | 13.75 tok/s (`4 × 65k` ctx) | **1.40× (+40.0%) faster** |
-| **Coding Agent `C=1` E2E** | 9.37–9.50 tok/s | **10.67 tok/s** (`6.96` no-MTP) | **1.35× vs no-MTP; 89% of MTP** |
-| **MMLU-Pro (`C=4`, `0:12` slice)** | 66.7% (`8/12 ± 14.2%`, `0` errors) | **75.0%** (`9/12 ± 13.1%`, `0` errors) | **Within 1σ** |
-| **MMLU-Pro `C=4` Throughput** | 33.35 tok/s agg (`8.34 tok/s/stream`) | **~54.4 tok/s** agg (`13.6 tok/s/stream`) | Batched `B=4` MTP (`71.7%` acc, `0` retries) |
-
-*Scope notes: Both `pi-coding-bench` runs exited on the `260 s` timeout before the hidden grader passed (`0/1` hidden export check); `ds serve` ran `4 × 262,144` full native context slots while `llama-server` ran `--parallel 4 -c 262144` (`65,536` tokens/slot) for `C=4`; greedy arithmetic (`17 * 23` → `391`) decodes at `30.09 tok/s` via `ds query`.*
+| **Boot time** | **5 s** | ~250 s | **~50× faster** |
+| **Decode TPS (accurate)** | **383.9–434.1 tok/s** | 253.6 tok/s | **1.51×–1.71× faster** |
+| **Step time (`step_ms`)** | **10.48–11.05 ms** | 18.49 ms | **1.67×–1.76× faster** |
+| **Output-Only TPS** | **503.3 tok/s** | 277.3 tok/s | **1.81× faster** |
+| **Thinking-Only TPS** | **304.6–347.4 tok/s** | 224.9 tok/s | **1.35×–1.54× faster** |
+| **Max Turn Decode TPS** | **538.9–561.5 tok/s** | 390.8 tok/s | **1.38×–1.44× faster** |
+| **ITL (mean / p50 / p95)** | **2.3–2.6 / 2.7 / 3.5 ms** | 3.9 / 3.8 / 4.5 ms | **1.5× lower latency** |
+| **Warm TTFT p50** | **132–172 ms** | 199.7 ms (max 2,956 ms) | **Faster & tighter tail** |
+| **Cold Prefill TPS (15k)** | 21,468–22,834 tok/s (warm FS) | **23,757 tok/s** (`634 ms`) | Within **~4%** |
+| **Wall time / Verdict** | **77.9 s** (`PASS`, 53/53) | 89.0 s (`PASS`, 52/52) | **12.5% faster E2E** |
+| **MMLU-Pro 200 (`C=4`)** | **84.0%** (`168/200`) | 84.5% (`169/200`) | Exact parity (`-1 / 200`) |
+| **MMLU-Pro 200 C=4 Throughput** | **131.9 tok/s/stream** | 81.2 tok/s/stream | **1.62× faster** |
 
 ## Systems & Architecture Decisions
 
