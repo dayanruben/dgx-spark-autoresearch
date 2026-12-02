@@ -45,6 +45,7 @@ const CU_TARGETS: readonly CuTarget[] = [
   { stem: "ds_vision", src: "crates/ds-cuda/csrc/ds_vision.cu", incDir: "crates/ds-cuda/csrc", extraFlags: ["-DDS_TARGET_SM121=1"] },
   { stem: "qwen35_kernels", src: "crates/qwen35-spark/csrc/qwen35_kernels.cu", incDir: "crates/qwen35-spark/csrc", extraFlags: [] },
   { stem: "qwen38_nvfp4", src: "crates/qwen35-spark/csrc/qwen38_nvfp4.cu", incDir: "crates/qwen35-spark/csrc", extraFlags: [] },
+  { stem: "qwen38_fp8", src: "crates/qwen35-spark/csrc/qwen38_fp8.cu", incDir: "crates/qwen35-spark/csrc", extraFlags: [] },
 ];
 
 const COMMON_HEADERS = [

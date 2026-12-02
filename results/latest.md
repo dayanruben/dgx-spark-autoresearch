@@ -1,5 +1,50 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 NVIDIA FP8 attention projection cycle
+
+The Rust checkpoint loader validates the 208 FP8 weight tensors for the input
+and output projections across all 64 text layers. For merged QKVZ and QKV,
+the CUDA loader uses the same maximum scale and FP16 dequantization as the
+pinned `ModelOpt` loader. The decode kernel multiplies native E4M3 fragments,
+adds a partial sum in FP32 every 128 products, and rounds the output to BF16.
+[NVIDIA CUDA 13.0 PTX ISA](https://docs.nvidia.com/cuda/archive/13.0.0/parallel-thread-execution/index.html#warp-level-matrix-instructions-mma)
+
+The fixed GB10 ran with CUDA 13.0.88 and about 118 GiB of available memory
+before the cycle. Both sides used snapshot `dbb8f445`. The reference was the
+pinned NVIDIA Sync vLLM image `0.30.1rc1.dev565+g8e58ac22a.d20261002`, using its
+FlashInfer FP8 path. Times are GPU-event medians in µs for warm CUDA graphs
+that include static input quantization and projection. Weight upload and packing
+are excluded. Each graph replayed 24 operations. Six measurements alternated
+the native and reference paths. Rows count tokens within one projection call.
+[vLLM ModelOpt quantization](https://docs.vllm.ai/en/stable/features/quantization/modelopt/)
+
+| Projection | Shape (N × K) | Native µs at 1 / 4 / 9 / 16 rows | Reference µs at 1 / 4 / 9 / 16 rows |
+| --- | --- | --- | --- |
+| Layer 0 Gated DeltaNet input | 16,384 × 5,120 | 369.0 / 362.7 / 375.6 / 368.0 | 386.4 / 385.0 / 396.2 / 382.1 |
+| Layer 0 Gated DeltaNet output | 5,120 × 6,144 | 104.6 / 105.7 / 116.4 / 118.7 | 135.8 / 133.4 / 130.8 / 124.6 |
+| Layer 3 full-attention input | 14,336 × 5,120 | 318.7 / 318.9 / 322.9 / 334.8 | 354.6 / 345.0 / 344.0 / 355.9 |
+| Layer 3 full-attention output | 5,120 × 6,144 | 110.1 / 111.0 / 121.5 / 122.1 | 135.5 / 133.6 / 132.7 / 129.2 |
+
+Measured latency was 3.7–10.1% lower for merged inputs and 4.7–23.0% lower
+for outputs. All 220,200,960 packed FP8 weight bytes and all measured
+activation bytes matched the reference. All 2,457,600 BF16 outputs across
+32 deterministic and wider-range fixtures passed `rtol=0.0079, atol=0.0002`.
+The 315 differing BF16 words had a maximum absolute difference of 0.125.
+The Rust path passed real-weight comparison on every output value at 1 and
+16 rows and ran bit-identical replays of its eager results. This verifies
+projection arithmetic. Whole-model token and response quality checks remain open.
+
+PTXAS reported 52 and 62 registers for the two decode variants and zero spills
+across the five FP8 kernels. The SM121a static audit covered 259 kernels across
+10 translation units. Strict Clippy, 21 library tests, and both real-weight
+FP8 and NVFP4 integration tests passed. The driver restricts hardware stall,
+memory-bandwidth, and active-warp counters for this benchmark user. Raw results are in
+`results/autoresearch-fp8-20261202/fp8-integrated.json`. The measurement cycle
+receipt is `cycle-20261202-192308.json` and the real-weight Rust test receipt is
+`cycle-20261202-192819.json`. `scripts/bench_qwen_fp8.py`
+emits the comparative timings and can write the reference fixtures for
+the ignored Rust FP8 integration test.
+
 ## 2026-12-02 NVIDIA NVFP4 projection cycle
 
 The native Rust/CUDA path opens `models/qwen38-nvfp4` and validates the 193

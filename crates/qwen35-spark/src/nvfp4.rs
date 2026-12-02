@@ -59,6 +59,7 @@ struct TextConfig {
     vocab_size: usize,
     num_hidden_layers: usize,
     max_position_embeddings: usize,
+    layer_types: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +75,7 @@ pub struct Qwen38Checkpoint {
 }
 
 impl Qwen38Checkpoint {
-    /// Open the fixed symlink and validate the configuration and all W4A4 tensor descriptors.
+    /// Open the fixed symlink and validate the configuration and quantized projection descriptors.
     ///
     /// # Errors
     /// Returns an error for a missing, malformed, or incompatible checkpoint.
@@ -94,7 +95,16 @@ impl Qwen38Checkpoint {
                 && text.intermediate_size == qwen35::FFN_INTERMEDIATE_SIZE
                 && text.vocab_size == qwen35::VOCAB_SIZE
                 && text.num_hidden_layers == qwen35::NUM_TRUNK_LAYERS
-                && text.max_position_embeddings == qwen35::CONTEXT_LENGTH,
+                && text.max_position_embeddings == qwen35::CONTEXT_LENGTH
+                && text.layer_types.len() == text.num_hidden_layers
+                && text.layer_types.iter().enumerate().all(|(layer, kind)| {
+                    let expected = if (layer + 1).is_multiple_of(qwen35::FULL_ATTENTION_INTERVAL) {
+                        "full_attention"
+                    } else {
+                        "linear_attention"
+                    };
+                    kind == expected
+                }),
             "{} is incompatible with NVIDIA Qwen3.8 27B mixed-precision inference",
             config_path.display()
         );
@@ -103,6 +113,7 @@ impl Qwen38Checkpoint {
             store: SafetensorsStore::open(dir, 0)?,
         };
         for layer in 0..text.num_hidden_layers {
+            checkpoint.attention_projections(layer)?;
             for (projection, n, k) in [
                 ("gate_proj", text.intermediate_size, text.hidden_size),
                 ("up_proj", text.intermediate_size, text.hidden_size),
@@ -161,7 +172,7 @@ impl Qwen38Checkpoint {
         })
     }
 
-    fn tensor_meta(&self, name: &str, dtype: DType) -> Result<&TensorMeta> {
+    pub(crate) fn tensor_meta(&self, name: &str, dtype: DType) -> Result<&TensorMeta> {
         let tensor = self
             .store
             .get_meta(name)
@@ -174,7 +185,11 @@ impl Qwen38Checkpoint {
         Ok(tensor)
     }
 
-    fn scalar(&self, name: &str) -> Result<f32> {
+    pub(crate) fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
+        self.store.tensor_bytes(name)
+    }
+
+    pub(crate) fn scalar(&self, name: &str) -> Result<f32> {
         let tensor = self.tensor_meta(name, DType::F32)?;
         ensure!(tensor.shape.is_empty(), "{name} must be an F32 scalar");
         let bytes = self.store.tensor_bytes(name)?.try_into()?;
