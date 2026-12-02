@@ -1,5 +1,57 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 NVIDIA NVFP4 projection cycle
+
+The native Rust/CUDA path opens `models/qwen38-nvfp4` and validates the 193
+W4A4 projections in `nvidia/Qwen3.8-27B-NVFP4` at `dbb8f445`. SM121a packs
+the stored E2M1 weights and UE4M3 scale bytes into tiles, quantizes BF16 inputs
+using the checkpoint input scale, and accumulates in FP32 before rounding to
+BF16. The final kernel uses one warp per block and accumulates the full K dimension
+in order. [NVIDIA PTX ISA](https://docs.nvidia.com/cuda/archive/13.0.0/parallel-thread-execution/index.html#warp-level-matrix-instructions-mma)
+
+The benchmark ran on the fixed GB10 with CUDA 13.0.88. It used the pinned
+NVIDIA Sync image `0.30.1rc1.dev565+g8e58ac22a.d20261002` and its FlashInfer
+CUTLASS W4A4 path. Both sides used the same checkpoint tensors, BF16 inputs,
+and output precision. The table reports GPU event medians in µs per warm replay
+of activation quantization plus projection, excluding weight load and packing.
+Each graph replayed 24 operations. Six measurement orderings interleaved the
+retained kernel, a four-warp control, and CUTLASS.
+[vLLM ModelOpt quantization](https://docs.vllm.ai/en/stable/features/quantization/modelopt/)
+
+| Projection | Shape (N × K) | Native µs at 1 / 4 / 9 / 16 rows | CUTLASS µs at 1 / 4 / 9 / 16 rows |
+| --- | --- | --- | --- |
+| Layer 0 down | 5,120 × 17,408 | 216.7 / 218.0 / 219.8 / 226.3 | 229.0 / 230.0 / 231.0 / 235.8 |
+| Layer 0 gate | 17,408 × 5,120 | 233.8 / 225.9 / 229.8 / 225.6 | 231.0 / 227.5 / 231.6 / 227.6 |
+| Output head | 248,320 × 5,120 | 3,050.6 / 3,082.0 / 3,083.7 / 3,118.2 | 3,125.9 / 3,150.9 / 3,176.1 / 3,211.0 |
+
+Down projection latency was 4.0–5.4% lower than CUTLASS. The output head was
+2.2–2.9% lower in the retained run. The gate was within 1.3% in that run.
+Earlier repeats showed slower native gate cases at small row counts. The
+one-warp layout improved the down projection in both allocation orders.
+Prefetch and vectorized loads produced mixed results. Splitting K improved the
+first down fixtures and was discarded after five BF16 words differed on a
+wider activation-range test. Initial empty-graph timings were caught and excluded.
+
+The retained path matched activation bytes, scales, and BF16 output bits in
+all 12 timing cases. A wider activation fixture matched all 5,570,560 BF16
+outputs across 64 down projections at 1 and 16 rows. Rust also verified
+the reference digests for eager execution and CUDA graph replay. The compiler
+reported 55 and 76 registers for the decode kernels and zero spills. Strict
+Clippy and the release suites for `ds-config`, `ds-weights`, and `qwen35-spark`
+passed. Real GGUF and DeepSeek checks exited through their checkpoint availability
+guards. The SM121a static audit covered 254 kernels across nine translation
+units, with zero spills in the four NVFP4 kernels. Hardware
+stall, achieved bandwidth, and active-warp counters were unavailable to the
+benchmark user because the driver restricts performance counters to administrators.
+
+Raw timings and parity receipts are in `results/autoresearch-nvfp4-20261202/`.
+`scripts/bench_qwen_nvfp4.py` records the shared libraries' SHA-256 digests and
+compares them against the pinned vLLM kernel. The 12-case timing receipt is
+`cycle-20261202-185613.json`. The 128-case parity receipt is
+`cycle-20261202-185715.json`. Row counts describe one projection invocation.
+Same-checkpoint serving and quality measurements require native FP8 attention,
+prefill, and DFlash2 execution.
+
 ## 2026-12-02 autoresearch cycle
 
 The NVIDIA Sync deployment is the retained Qwen provider on the GB10. Its pinned

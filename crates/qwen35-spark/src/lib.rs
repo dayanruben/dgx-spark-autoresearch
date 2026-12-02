@@ -4,5 +4,6 @@
 pub mod cuda;
 pub mod engine;
 pub mod gguf;
+pub mod nvfp4;
 pub mod server;
 pub mod tokenizer;

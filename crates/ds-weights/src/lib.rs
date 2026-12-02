@@ -45,7 +45,7 @@ fn host_mem_available_bytes() -> Option<u64> {
     None
 }
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ds_config::hw;
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -153,7 +153,7 @@ struct RawTensorInfo {
     data_offsets: [usize; 2],
 }
 
-/// Zero-copy mmap view across all safetensors shards of DeepSeek-V4.1-Flash-1017.
+/// Zero-copy mmap view across all indexed safetensors shards.
 pub struct SafetensorsStore {
     model_dir: PathBuf,
     shards: Vec<Mmap>,
@@ -187,7 +187,7 @@ pub struct ResidencySummary {
     pub skipped_bytes: usize,
 }
 
-/// One parsed safetensors shard: zero-copy view, owning file, Engram flag, and its tensors.
+/// One parsed safetensors shard with its view, owning file, Engram flag, and tensors.
 type ParsedShard = (Mmap, File, bool, Vec<TensorMeta>);
 
 impl SafetensorsStore {
@@ -195,12 +195,8 @@ impl SafetensorsStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when a shard cannot be opened or mmap'd, when a shard header is truncasted
-    /// or malformed, or when a tensor header carries an unsupported dtype.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a shard header is shorter than its declared 8-byte length prefix.
+    /// Returns an error when a shard cannot be opened or mmap'd, when a shard header is truncated
+    /// or malformed, or when a tensor's dtype, shape, or offsets are invalid.
     pub fn open(model_dir: impl AsRef<Path>, hot_experts_per_layer: usize) -> Result<Self> {
         let model_dir = model_dir.as_ref().to_path_buf();
         let index = ds_config::SafetensorsIndex::load_from_dir(&model_dir)?;
@@ -216,14 +212,12 @@ impl SafetensorsStore {
                 // SAFETY: Safetensors checkpoint files are immutable on disk.
                 let mmap = unsafe { Mmap::map(&file) }
                     .with_context(|| format!("mmap shard {}", path.display()))?;
-                if mmap.len() < 8 {
-                    bail!("truncated safetensors header in {}", path.display());
-                }
-                let header_len = usize::try_from(u64::from_le_bytes(
-                    mmap[..8].try_into().expect("8-byte safetensors header length"),
-                ))
-                .with_context(|| "safetensors header length exceeds usize")?;
-                let data_start = 8 + header_len;
+                let prefix = mmap
+                    .get(..8)
+                    .with_context(|| format!("truncated safetensors header in {}", path.display()))?;
+                let header_len = usize::try_from(u64::from_le_bytes(prefix.try_into()?))
+                    .context("safetensors header length exceeds usize")?;
+                let data_start = header_len.checked_add(8).context("safetensors header overflow")?;
                 if data_start > mmap.len() {
                     bail!("invalid header length {header_len} in {}", path.display());
                 }
@@ -243,14 +237,31 @@ impl SafetensorsStore {
                     let info: RawTensorInfo = serde_json::from_value(val)
                         .with_context(|| format!("parse tensor meta for {name}"))?;
                     let dtype = DType::from_safetensors(&info.dtype)?;
-                    let byte_len = info.data_offsets[1] - info.data_offsets[0];
+                    let [begin, end] = info.data_offsets;
+                    let byte_len = end
+                        .checked_sub(begin)
+                        .with_context(|| format!("reversed data offsets for {name}"))?;
+                    ensure!(
+                        end <= mmap.len() - data_start,
+                        "tensor {name} extends beyond shard {}",
+                        path.display()
+                    );
+                    let expected_len = info
+                        .shape
+                        .iter()
+                        .try_fold(dtype.elem_size(), |size, dim| size.checked_mul(*dim))
+                        .with_context(|| format!("tensor byte size overflow for {name}"))?;
+                    ensure!(
+                        byte_len == expected_len,
+                        "tensor {name} declares {byte_len} bytes, expected {expected_len}"
+                    );
                     let tier = classify_tensor_tier(&name, hot_experts_per_layer);
                     metas.push(TensorMeta {
                         name,
                         shard_idx,
                         dtype,
                         shape: info.shape,
-                        file_offset: data_start + info.data_offsets[0],
+                        file_offset: data_start + begin,
                         byte_len,
                         tier,
                     });
@@ -270,6 +281,11 @@ impl SafetensorsStore {
             shard_files_out.push(file);
             is_engram_shard.push(is_eng);
             for meta in metas {
+                ensure!(
+                    !tensors.contains_key(&meta.name),
+                    "duplicate safetensors tensor {}",
+                    meta.name
+                );
                 tensors.insert(meta.name.clone(), meta);
             }
         }

@@ -45,6 +45,7 @@ contents and use symlink setup for location changes.
 
 | Provider | Fixed entry |
 | --- | --- |
+| NVIDIA Qwen3.8 27B NVFP4 (projection validation) | `models/qwen38-nvfp4`, containing `config.json` and indexed safetensors shards |
 | Experimental Qwen3.8-3.6-27B-blend | `models/qwen38-blend`, containing `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` |
 | DeepSeek-V4.1-Flash-1017 | `models/deepseek-4.1-flash-1017` |
 | LiquidAI/d1-3B | `models/d1-3b` |

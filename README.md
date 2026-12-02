@@ -15,6 +15,8 @@ model quality, or serving functionality.
 The [December 2 Spark results](results/latest.md#2026-12-02-autoresearch-cycle)
 include the retained NVIDIA Sync NVFP4 deployment and a fresh same-checkpoint
 comparison between the native engine and llama.cpp.
+The [native NVFP4 projection results](results/latest.md#2026-12-02-nvidia-nvfp4-projection-cycle)
+compare the retained checkpoint's decode matrices with the pinned vLLM kernel.
 
 Measured head-to-head on this NVIDIA DGX Spark GB10 (`Qwen3.8-3.6-27B-blend-Q5_K_M.gguf`,
 stored Q5_K/Q6_K/F32 weights, FP16 KV cache, `262,144` native context per slot)

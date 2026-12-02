@@ -560,6 +560,18 @@ pub fn require_qwen35_gguf() -> Result<PathBuf> {
     Ok(file)
 }
 
+/// Resolve the installed NVIDIA Qwen3.8 NVFP4 snapshot through its fixed model entry.
+///
+/// # Errors
+/// Returns an error if the directory entry is missing, not a symlink, or has no shard index.
+pub fn require_qwen38_nvfp4() -> Result<PathBuf> {
+    let dir = PathBuf::from("models/qwen38-nvfp4");
+    validate_checkpoint_symlink(&dir, "Link the installed NVIDIA Qwen3.8 NVFP4 snapshot.")?;
+    let index = dir.join("model.safetensors.index.json");
+    ensure!(index.is_file(), "missing NVIDIA Qwen shard index {}", index.display());
+    Ok(dir)
+}
+
 fn validate_model_symlink(path: &Path) -> Result<()> {
     validate_checkpoint_symlink(path, MODEL_DOWNLOAD_HELP)
 }
