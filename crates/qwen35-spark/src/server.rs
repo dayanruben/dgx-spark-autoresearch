@@ -1,0 +1,1090 @@
+//! OpenAI-compatible HTTP/SSE inference server for `qwen35-spark`.
+//!
+//! Serves:
+//! - `GET /health`
+//! - `GET /v1/models`
+//! - `GET /metrics`
+//! - `POST /v1/chat/completions` (streaming SSE and non-streaming JSON)
+//! - `POST /v1/responses` (streaming SSE and non-streaming JSON)
+
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+
+use crate::engine::{EngineEvent, EngineHandle, FinishReason, RequestTimings, SamplingParams};
+use crate::tokenizer::{
+    ChatFormatOptions, ChatMessage, ChatRole, DecodeMode, GenerationPrompt, ParsedToolCall,
+    ReasoningEffort, StreamEvent, StreamOutputParser, ThinkingHistory, ThinkingMode, ToolCall,
+};
+
+/// Default advertised model ID.
+pub const DEFAULT_MODEL_ID: &str = "Qwen3.8-3.6-27B-blend-Q5_K_M";
+
+/// Server binding configuration.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Host address to bind (e.g. `"0.0.0.0"` or `"127.0.0.1"`).
+    pub host: String,
+    /// TCP port to listen on (e.g. `8002`).
+    pub port: u16,
+    /// Model identifier advertised in `/v1/models` and responses.
+    pub model_id: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "0.0.0.0".to_string(),
+            port: 8002,
+            model_id: DEFAULT_MODEL_ID.to_string(),
+        }
+    }
+}
+
+struct ServerState {
+    engine: EngineHandle,
+    model_id: String,
+    req_seq: AtomicU64,
+}
+
+impl ServerState {
+    fn next_id(&self, prefix: &str) -> String {
+        let n = self.req_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("{prefix}-{n}")
+    }
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Start the blocking HTTP/SSE server bound to `config.host:config.port`.
+///
+/// # Errors
+/// Returns an error if binding the TCP listener fails.
+pub fn run_server(engine: EngineHandle, config: ServerConfig) -> Result<()> {
+    let addr = format!("{}:{}", config.host, config.port);
+    let listener = TcpListener::bind(&addr).with_context(|| format!("failed to bind {addr}"))?;
+    let state = Arc::new(ServerState {
+        engine,
+        model_id: config.model_id,
+        req_seq: AtomicU64::new(0),
+    });
+
+    for incoming in listener.incoming() {
+        let Ok(stream) = incoming else {
+            continue;
+        };
+        let st = Arc::clone(&state);
+        let _ = thread::spawn(move || {
+            let _ = handle_connection(stream, &st);
+        });
+    }
+    Ok(())
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+fn read_http_request(stream: &TcpStream) -> Result<Option<HttpRequest>> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    let n = reader.read_line(&mut request_line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path
+        .split('?')
+        .next()
+        .unwrap_or(raw_path)
+        .to_string();
+
+    let mut content_length: usize = 0;
+    let mut is_chunked = false;
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "content-length" {
+                content_length = val.parse::<usize>().unwrap_or(0);
+            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let mut body = Vec::new();
+    if is_chunked {
+        loop {
+            let mut size_line = String::new();
+            if reader.read_line(&mut size_line)? == 0 {
+                break;
+            }
+            let hex = size_line.trim().split(';').next().unwrap_or("0");
+            let chunk_len = usize::from_str_radix(hex, 16).unwrap_or(0);
+            if chunk_len == 0 {
+                let mut trailer = String::new();
+                let _ = reader.read_line(&mut trailer);
+                break;
+            }
+            let start = body.len();
+            body.resize(start + chunk_len, 0);
+            reader.read_exact(&mut body[start..])?;
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf);
+        }
+    } else if content_length > 0 {
+        body.resize(content_length, 0);
+        reader.read_exact(&mut body)?;
+    }
+
+    Ok(Some(HttpRequest { method, path, body }))
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn write_json(stream: &mut TcpStream, status: &str, val: &Value) -> Result<()> {
+    let bytes = serde_json::to_vec(val)?;
+    write_http_response(stream, status, "application/json", &bytes)
+}
+
+fn write_sse_headers(stream: &mut TcpStream) -> Result<()> {
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    stream.write_all(header.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn write_sse_data(stream: &mut TcpStream, payload: &Value) -> Result<()> {
+    let s = serde_json::to_string(payload)?;
+    let mut frame = String::with_capacity(s.len() + 10);
+    frame.push_str("data: ");
+    frame.push_str(&s);
+    frame.push_str("\n\n");
+    stream.write_all(frame.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn write_sse_event(stream: &mut TcpStream, event: &str, payload: &Value) -> Result<()> {
+    let s = serde_json::to_string(payload)?;
+    let mut frame = String::with_capacity(event.len() + s.len() + 20);
+    frame.push_str("event: ");
+    frame.push_str(event);
+    frame.push_str("\ndata: ");
+    frame.push_str(&s);
+    frame.push_str("\n\n");
+    stream.write_all(frame.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
+    let _ = stream.set_nodelay(true);
+    let Some(req) = read_http_request(&stream)? else {
+        return Ok(());
+    };
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/health") => write_json(&mut stream, "200 OK", &json!({"status": "ok"})),
+        ("GET", "/v1/models") => {
+            let now = unix_timestamp();
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "object": "list",
+                    "data": [
+                        {"id": state.model_id, "object": "model", "created": now, "owned_by": "qwen35-spark"},
+                        {"id": "current", "object": "model", "created": now, "owned_by": "qwen35-spark"}
+                    ]
+                }),
+            )
+        }
+        ("GET", "/metrics") => {
+            let m = state.engine.metrics();
+            let mut body = String::with_capacity(512);
+            let tps = f64::from(
+                u32::try_from(m.last_decode_tps_x100.load(Ordering::Relaxed)).unwrap_or(0),
+            ) / 100.0;
+            let _ = writeln!(
+                body,
+                "qwen35_requests_total {}",
+                m.requests_total.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                body,
+                "qwen35_prompt_tokens_total {}",
+                m.prompt_tokens_total.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                body,
+                "qwen35_cached_tokens_total {}",
+                m.cached_tokens_total.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                body,
+                "qwen35_generated_tokens_total {}",
+                m.generated_tokens_total.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                body,
+                "qwen35_prefix_cache_hits_total {}",
+                m.prefix_cache_hits_total.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                body,
+                "qwen35_active_slots {}",
+                m.active_slots.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(body, "qwen35_decode_tps {tps:.2}");
+            let _ = writeln!(body, "qwen35_boot_ms {:.2}", state.engine.boot_ms());
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/plain; version=0.0.4",
+                body.as_bytes(),
+            )
+        }
+        ("POST", "/v1/chat/completions") => handle_chat_completions(&mut stream, &req.body, state),
+        ("POST", "/v1/responses") => handle_responses(&mut stream, &req.body, state),
+        _ => write_json(
+            &mut stream,
+            "404 Not Found",
+            &json!({"error": {"message": format!("Unknown route {} {}", req.method, req.path), "type": "invalid_request_error"}}),
+        ),
+    }
+}
+
+fn extract_text_content(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let mut out = String::new();
+            for item in items {
+                if let Some(txt) = item.get("text").and_then(Value::as_str) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(txt);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn parse_chat_messages(raw_msgs: &[Value]) -> Result<Vec<ChatMessage>> {
+    let mut messages = Vec::with_capacity(raw_msgs.len());
+    for item in raw_msgs {
+        let role_str = item
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user");
+        let content = item.get("content").map_or_else(String::new, extract_text_content);
+        let reasoning_content = item
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let mut tool_calls = Vec::new();
+        if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                let func = tc.get("function").unwrap_or(tc);
+                if let Some(name) = func.get("name").and_then(Value::as_str) {
+                    let args = match func.get("arguments") {
+                        Some(Value::Object(map)) => map.clone(),
+                        Some(Value::String(s)) => serde_json::from_str::<Map<String, Value>>(s)
+                            .unwrap_or_default(),
+                        _ => Map::new(),
+                    };
+                    tool_calls.push(ToolCall {
+                        name: name.to_string(),
+                        arguments: args,
+                    });
+                }
+            }
+        }
+        let msg = match role_str {
+            "system" | "developer" => ChatMessage::system(content),
+            "assistant" => ChatMessage::assistant(content, reasoning_content, tool_calls),
+            "tool" => ChatMessage::tool(content),
+            _ => ChatMessage::user(content),
+        };
+        messages.push(msg);
+    }
+    if messages.is_empty() {
+        bail!("messages array must not be empty");
+    }
+    Ok(messages)
+}
+
+fn parse_thinking_options(body: &Value) -> ChatFormatOptions {
+    let enable_thinking = body
+        .get("chat_template_kwargs")
+        .and_then(|kw| kw.get("enable_thinking"))
+        .and_then(Value::as_bool)
+        .or_else(|| body.get("enable_thinking").and_then(Value::as_bool))
+        .unwrap_or(true);
+
+    let effort_str = body
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            body.get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("medium");
+
+    let reasoning_effort = match effort_str {
+        "low" => ReasoningEffort::Low,
+        "xhigh" | "high" => ReasoningEffort::XHigh,
+        _ => ReasoningEffort::Medium,
+    };
+
+    ChatFormatOptions {
+        thinking: if enable_thinking {
+            ThinkingMode::Enabled
+        } else {
+            ThinkingMode::Disabled
+        },
+        reasoning_effort,
+        generation_prompt: GenerationPrompt::Include,
+        thinking_history: ThinkingHistory::Preserve,
+    }
+}
+
+fn parse_sampling(body: &Value, default_temp: f32, default_top_k: i32, default_top_p: f32) -> SamplingParams {
+    let temperature = body
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .map_or(default_temp, |v| {
+            #[expect(clippy::as_conversions, clippy::cast_possible_truncation, reason = "JSON f64 parameter to f32 sampling scalar")]
+            let f = v as f32;
+            f
+        });
+    let top_p = body
+        .get("top_p")
+        .and_then(Value::as_f64)
+        .map_or(default_top_p, |v| {
+            #[expect(clippy::as_conversions, clippy::cast_possible_truncation, reason = "JSON f64 parameter to f32 sampling scalar")]
+            let f = v as f32;
+            f
+        });
+    let top_k = body
+        .get("top_k")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(default_top_k);
+    let max_tokens = body
+        .get("max_completion_tokens")
+        .or_else(|| body.get("max_tokens"))
+        .or_else(|| body.get("max_output_tokens"))
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(1024);
+    let seed = body
+        .get("seed")
+        .and_then(Value::as_u64)
+        .unwrap_or(42);
+    SamplingParams {
+        temperature,
+        top_k,
+        top_p,
+        seed,
+        max_tokens,
+    }
+}
+
+fn format_openai_tool_call(index: usize, call: &ParsedToolCall, call_id: &str) -> Value {
+    let args_str = serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".to_string());
+    json!({
+        "index": index,
+        "id": call_id,
+        "type": "function",
+        "function": {
+            "name": call.name,
+            "arguments": args_str
+        }
+    })
+}
+
+fn timings_json(t: RequestTimings) -> Value {
+    json!({
+        "prompt_n": t.prompt_n,
+        "prompt_ms": t.prompt_ms,
+        "prompt_per_second": t.prompt_per_second(),
+        "predicted_n": t.predicted_n,
+        "predicted_ms": t.predicted_ms,
+        "predicted_per_second": t.predicted_per_second(),
+        "cache_n": t.cache_n,
+    })
+}
+
+fn finish_reason_str(reason: FinishReason, has_tool_calls: bool) -> &'static str {
+    if has_tool_calls {
+        "tool_calls"
+    } else {
+        match reason {
+            FinishReason::Stop => "stop",
+            FinishReason::Length => "length",
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Handles both SSE streaming and non-streaming JSON paths for /v1/chat/completions"
+)]
+fn handle_chat_completions(
+    stream: &mut TcpStream,
+    raw_body: &[u8],
+    state: &ServerState,
+) -> Result<()> {
+    let body: Value = match serde_json::from_slice(raw_body) {
+        Ok(v) => v,
+        Err(err) => {
+            return write_json(
+                stream,
+                "400 Bad Request",
+                &json!({"error": {"message": format!("Invalid JSON: {err}"), "type": "invalid_request_error"}}),
+            );
+        }
+    };
+
+    let raw_msgs = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let messages = match parse_chat_messages(raw_msgs) {
+        Ok(m) => m,
+        Err(err) => {
+            return write_json(
+                stream,
+                "400 Bad Request",
+                &json!({"error": {"message": err.to_string(), "type": "invalid_request_error"}}),
+            );
+        }
+    };
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let opts = parse_thinking_options(&body);
+    let cfg = state.engine.config();
+    let sampling = parse_sampling(&body, cfg.default_temp, cfg.default_top_k, cfg.default_top_p);
+    let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+
+    let tok = state.engine.tokenizer();
+    let prompt_tokens = match tok.encode_chat(&messages, &tools, opts) {
+        Ok(t) => t,
+        Err(err) => {
+            return write_json(
+                stream,
+                "400 Bad Request",
+                &json!({"error": {"message": err.to_string(), "type": "invalid_request_error"}}),
+            );
+        }
+    };
+    let total_prompt_tokens = prompt_tokens.len();
+
+    let rx = match state.engine.submit(prompt_tokens, sampling) {
+        Ok(r) => r,
+        Err(err) => {
+            return write_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({"error": {"message": err.to_string(), "type": "server_error"}}),
+            );
+        }
+    };
+
+    let req_id = state.next_id("chatcmpl");
+    let created = unix_timestamp();
+    let mut decoder = tok.stream_decoder(DecodeMode::SkipSpecial);
+    let mut parser = if opts.thinking == ThinkingMode::Enabled {
+        StreamOutputParser::new_in_thinking()
+    } else {
+        StreamOutputParser::new_in_content()
+    };
+
+    if is_stream {
+        write_sse_headers(stream)?;
+        // Initial role chunk
+        write_sse_data(
+            stream,
+            &json!({
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": state.model_id,
+                "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
+            }),
+        )?;
+
+        let mut tool_idx = 0usize;
+        let mut final_reason = FinishReason::Stop;
+        let mut final_timings = RequestTimings::default();
+
+        for ev in rx {
+            match ev {
+                EngineEvent::PrefillDone { .. } => {}
+                EngineEvent::Token(tid) => {
+                    let piece = decoder.push_token(tid);
+                    for sev in parser.push_text(&piece) {
+                        emit_chat_stream_delta(stream, &req_id, created, &state.model_id, sev, &mut tool_idx, state)?;
+                    }
+                }
+                EngineEvent::Done {
+                    finish_reason,
+                    timings,
+                } => {
+                    let tail = decoder.finish();
+                    for sev in parser.push_text(&tail) {
+                        emit_chat_stream_delta(stream, &req_id, created, &state.model_id, sev, &mut tool_idx, state)?;
+                    }
+                    for sev in parser.finish() {
+                        emit_chat_stream_delta(stream, &req_id, created, &state.model_id, sev, &mut tool_idx, state)?;
+                    }
+                    final_reason = finish_reason;
+                    final_timings = timings;
+                    break;
+                }
+                EngineEvent::Error(msg) => {
+                    let _ = write_sse_data(stream, &json!({"error": {"message": msg}}));
+                    break;
+                }
+            }
+        }
+
+        let fr = finish_reason_str(final_reason, tool_idx > 0);
+        write_sse_data(
+            stream,
+            &json!({
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": state.model_id,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": fr}],
+                "usage": {
+                    "prompt_tokens": total_prompt_tokens,
+                    "completion_tokens": final_timings.predicted_n,
+                    "total_tokens": total_prompt_tokens + final_timings.predicted_n,
+                    "prompt_tokens_details": {"cached_tokens": final_timings.cache_n}
+                },
+                "timings": timings_json(final_timings)
+            }),
+        )?;
+        stream.write_all(b"data: [DONE]\n\n")?;
+        stream.flush()?;
+        Ok(())
+    } else {
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        let mut final_reason = FinishReason::Stop;
+        let mut final_timings = RequestTimings::default();
+
+        for ev in rx {
+            match ev {
+                EngineEvent::PrefillDone { .. } => {}
+                EngineEvent::Token(tid) => {
+                    let piece = decoder.push_token(tid);
+                    for sev in parser.push_text(&piece) {
+                        collect_stream_event(sev, &mut reasoning, &mut content, &mut tool_calls);
+                    }
+                }
+                EngineEvent::Done {
+                    finish_reason,
+                    timings,
+                } => {
+                    let tail = decoder.finish();
+                    for sev in parser.push_text(&tail) {
+                        collect_stream_event(sev, &mut reasoning, &mut content, &mut tool_calls);
+                    }
+                    for sev in parser.finish() {
+                        collect_stream_event(sev, &mut reasoning, &mut content, &mut tool_calls);
+                    }
+                    final_reason = finish_reason;
+                    final_timings = timings;
+                    break;
+                }
+                EngineEvent::Error(msg) => {
+                    return write_json(
+                        stream,
+                        "500 Internal Server Error",
+                        &json!({"error": {"message": msg, "type": "server_error"}}),
+                    );
+                }
+            }
+        }
+
+        let fr = finish_reason_str(final_reason, !tool_calls.is_empty());
+        let mut msg_obj = Map::new();
+        msg_obj.insert("role".to_string(), json!("assistant"));
+        msg_obj.insert("content".to_string(), json!(content));
+        if !reasoning.is_empty() {
+            msg_obj.insert("reasoning_content".to_string(), json!(reasoning));
+        }
+        if !tool_calls.is_empty() {
+            let formatted: Vec<Value> = tool_calls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format_openai_tool_call(i, c, &state.next_id("call")))
+                .collect();
+            msg_obj.insert("tool_calls".to_string(), Value::Array(formatted));
+        }
+
+        write_json(
+            stream,
+            "200 OK",
+            &json!({
+                "id": req_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": state.model_id,
+                "choices": [{
+                    "index": 0,
+                    "message": Value::Object(msg_obj),
+                    "finish_reason": fr
+                }],
+                "usage": {
+                    "prompt_tokens": total_prompt_tokens,
+                    "completion_tokens": final_timings.predicted_n,
+                    "total_tokens": total_prompt_tokens + final_timings.predicted_n,
+                    "prompt_tokens_details": {"cached_tokens": final_timings.cache_n}
+                },
+                "timings": timings_json(final_timings)
+            }),
+        )
+    }
+}
+
+fn emit_chat_stream_delta(
+    stream: &mut TcpStream,
+    req_id: &str,
+    created: u64,
+    model_id: &str,
+    sev: StreamEvent,
+    tool_idx: &mut usize,
+    state: &ServerState,
+) -> Result<()> {
+    let delta = match sev {
+        StreamEvent::ReasoningDelta(s) => json!({"reasoning_content": s}),
+        StreamEvent::ContentDelta(s) => json!({"content": s}),
+        StreamEvent::ToolCall(tc) => {
+            let call_id = state.next_id("call");
+            let formatted = format_openai_tool_call(*tool_idx, &tc, &call_id);
+            *tool_idx += 1;
+            json!({"tool_calls": [formatted]})
+        }
+    };
+    write_sse_data(
+        stream,
+        &json!({
+            "id": req_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_id,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+        }),
+    )
+}
+
+fn collect_stream_event(
+    sev: StreamEvent,
+    reasoning: &mut String,
+    content: &mut String,
+    tool_calls: &mut Vec<ParsedToolCall>,
+) {
+    match sev {
+        StreamEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+        StreamEvent::ContentDelta(s) => content.push_str(&s),
+        StreamEvent::ToolCall(tc) => tool_calls.push(tc),
+    }
+}
+
+fn parse_responses_input(body: &Value) -> Result<Vec<ChatMessage>> {
+    let mut messages = Vec::new();
+    if let Some(instr) = body.get("instructions").and_then(Value::as_str)
+        && !instr.is_empty()
+    {
+        messages.push(ChatMessage::system(instr));
+    }
+
+    match body.get("input") {
+        Some(Value::String(s)) => messages.push(ChatMessage::user(s.clone())),
+        Some(Value::Array(items)) => {
+            for item in items {
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("message");
+                match item_type {
+                    "function_call_output" => {
+                        let out = item.get("output").and_then(Value::as_str).unwrap_or("");
+                        messages.push(ChatMessage::tool(out));
+                    }
+                    "function_call" => {
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        let args = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
+                            .unwrap_or_default();
+                        let tc = ToolCall {
+                            name: name.to_string(),
+                            arguments: args,
+                        };
+                        if let Some(last) = messages.last_mut()
+                            && last.role == ChatRole::Assistant
+                        {
+                            last.tool_calls.push(tc);
+                        } else {
+                            messages.push(ChatMessage::assistant("", None, vec![tc]));
+                        }
+                    }
+                    _ => {
+                        let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+                        let text = item.get("content").map_or_else(String::new, extract_text_content);
+                        match role {
+                            "system" | "developer" => messages.push(ChatMessage::system(text)),
+                            "assistant" => messages.push(ChatMessage::assistant(text, None, Vec::new())),
+                            "tool" => messages.push(ChatMessage::tool(text)),
+                            _ => messages.push(ChatMessage::user(text)),
+                        }
+                    }
+                }
+            }
+        }
+        _ => bail!("input field is required for /v1/responses"),
+    }
+
+    if messages.is_empty() {
+        bail!("no messages constructed from /v1/responses input");
+    }
+    Ok(messages)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Handles streaming SSE lifecycle and non-streaming JSON for OpenAI /v1/responses"
+)]
+fn handle_responses(
+    stream: &mut TcpStream,
+    raw_body: &[u8],
+    state: &ServerState,
+) -> Result<()> {
+    let body: Value = match serde_json::from_slice(raw_body) {
+        Ok(v) => v,
+        Err(err) => {
+            return write_json(
+                stream,
+                "400 Bad Request",
+                &json!({"error": {"message": format!("Invalid JSON: {err}"), "type": "invalid_request_error"}}),
+            );
+        }
+    };
+
+    let messages = match parse_responses_input(&body) {
+        Ok(m) => m,
+        Err(err) => {
+            return write_json(
+                stream,
+                "400 Bad Request",
+                &json!({"error": {"message": err.to_string(), "type": "invalid_request_error"}}),
+            );
+        }
+    };
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let opts = parse_thinking_options(&body);
+    let cfg = state.engine.config();
+    let sampling = parse_sampling(&body, cfg.default_temp, cfg.default_top_k, cfg.default_top_p);
+    let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+
+    let tok = state.engine.tokenizer();
+    let prompt_tokens = match tok.encode_chat(&messages, &tools, opts) {
+        Ok(t) => t,
+        Err(err) => {
+            return write_json(
+                stream,
+                "400 Bad Request",
+                &json!({"error": {"message": err.to_string(), "type": "invalid_request_error"}}),
+            );
+        }
+    };
+    let total_prompt_tokens = prompt_tokens.len();
+
+    let rx = match state.engine.submit(prompt_tokens, sampling) {
+        Ok(r) => r,
+        Err(err) => {
+            return write_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({"error": {"message": err.to_string(), "type": "server_error"}}),
+            );
+        }
+    };
+
+    let resp_id = state.next_id("resp");
+    let created = unix_timestamp();
+    let mut decoder = tok.stream_decoder(DecodeMode::SkipSpecial);
+    let mut parser = if opts.thinking == ThinkingMode::Enabled {
+        StreamOutputParser::new_in_thinking()
+    } else {
+        StreamOutputParser::new_in_content()
+    };
+
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    let mut final_timings = RequestTimings::default();
+
+    if is_stream {
+        write_sse_headers(stream)?;
+        let base_resp = json!({
+            "id": resp_id,
+            "object": "response",
+            "created_at": created,
+            "status": "in_progress",
+            "model": state.model_id,
+            "output": []
+        });
+        write_sse_event(stream, "response.created", &json!({"type": "response.created", "response": base_resp}))?;
+        write_sse_event(stream, "response.in_progress", &json!({"type": "response.in_progress", "response": base_resp}))?;
+
+        let msg_item_id = state.next_id("msg");
+        let mut msg_opened = false;
+
+        for ev in rx {
+            match ev {
+                EngineEvent::PrefillDone { .. } => {}
+                EngineEvent::Token(tid) => {
+                    let piece = decoder.push_token(tid);
+                    for sev in parser.push_text(&piece) {
+                        match sev {
+                            StreamEvent::ReasoningDelta(s) => {
+                                reasoning.push_str(&s);
+                                write_sse_event(
+                                    stream,
+                                    "response.reasoning_summary_text.delta",
+                                    &json!({"type": "response.reasoning_summary_text.delta", "delta": s}),
+                                )?;
+                            }
+                            StreamEvent::ContentDelta(s) => {
+                                if !msg_opened {
+                                    msg_opened = true;
+                                    write_sse_event(
+                                        stream,
+                                        "response.output_item.added",
+                                        &json!({"type": "response.output_item.added", "item": {"id": msg_item_id, "type": "message", "role": "assistant", "status": "in_progress", "content": []}}),
+                                    )?;
+                                }
+                                content.push_str(&s);
+                                write_sse_event(
+                                    stream,
+                                    "response.output_text.delta",
+                                    &json!({"type": "response.output_text.delta", "item_id": msg_item_id, "delta": s}),
+                                )?;
+                            }
+                            StreamEvent::ToolCall(tc) => {
+                                let call_id = state.next_id("call");
+                                let args_str = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string());
+                                write_sse_event(
+                                    stream,
+                                    "response.function_call_arguments.done",
+                                    &json!({"type": "response.function_call_arguments.done", "call_id": call_id, "name": tc.name, "arguments": args_str}),
+                                )?;
+                                tool_calls.push(tc);
+                            }
+                        }
+                    }
+                }
+                EngineEvent::Done { timings, .. } => {
+                    let tail = decoder.finish();
+                    for sev in parser.push_text(&tail) {
+                        collect_stream_event(sev, &mut reasoning, &mut content, &mut tool_calls);
+                    }
+                    for sev in parser.finish() {
+                        collect_stream_event(sev, &mut reasoning, &mut content, &mut tool_calls);
+                    }
+                    final_timings = timings;
+                    break;
+                }
+                EngineEvent::Error(msg) => {
+                    write_sse_event(stream, "error", &json!({"type": "error", "message": msg}))?;
+                    break;
+                }
+            }
+        }
+
+        if msg_opened {
+            write_sse_event(
+                stream,
+                "response.output_text.done",
+                &json!({"type": "response.output_text.done", "item_id": msg_item_id, "text": content}),
+            )?;
+        }
+
+        let completed = build_responses_object(
+            &resp_id,
+            created,
+            &state.model_id,
+            &reasoning,
+            &content,
+            &tool_calls,
+            total_prompt_tokens,
+            final_timings,
+            state,
+        );
+        write_sse_event(
+            stream,
+            "response.completed",
+            &json!({"type": "response.completed", "response": completed}),
+        )?;
+        stream.write_all(b"data: [DONE]\n\n")?;
+        stream.flush()?;
+        Ok(())
+    } else {
+        for ev in rx {
+            match ev {
+                EngineEvent::PrefillDone { .. } => {}
+                EngineEvent::Token(tid) => {
+                    let piece = decoder.push_token(tid);
+                    for sev in parser.push_text(&piece) {
+                        collect_stream_event(sev, &mut reasoning, &mut content, &mut tool_calls);
+                    }
+                }
+                EngineEvent::Done { timings, .. } => {
+                    let tail = decoder.finish();
+                    for sev in parser.push_text(&tail) {
+                        collect_stream_event(sev, &mut reasoning, &mut content, &mut tool_calls);
+                    }
+                    for sev in parser.finish() {
+                        collect_stream_event(sev, &mut reasoning, &mut content, &mut tool_calls);
+                    }
+                    final_timings = timings;
+                    break;
+                }
+                EngineEvent::Error(msg) => {
+                    return write_json(
+                        stream,
+                        "500 Internal Server Error",
+                        &json!({"error": {"message": msg, "type": "server_error"}}),
+                    );
+                }
+            }
+        }
+
+        let resp_obj = build_responses_object(
+            &resp_id,
+            created,
+            &state.model_id,
+            &reasoning,
+            &content,
+            &tool_calls,
+            total_prompt_tokens,
+            final_timings,
+            state,
+        );
+        write_json(stream, "200 OK", &resp_obj)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Assembles OpenAI /v1/responses completion JSON from parsed output and usage metrics"
+)]
+fn build_responses_object(
+    resp_id: &str,
+    created: u64,
+    model_id: &str,
+    reasoning: &str,
+    content: &str,
+    tool_calls: &[ParsedToolCall],
+    total_prompt_tokens: usize,
+    timings: RequestTimings,
+    state: &ServerState,
+) -> Value {
+    let mut output = Vec::new();
+    if !reasoning.is_empty() {
+        output.push(json!({
+            "id": state.next_id("rs"),
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": reasoning}]
+        }));
+    }
+    if !content.is_empty() || tool_calls.is_empty() {
+        output.push(json!({
+            "id": state.next_id("msg"),
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": content}]
+        }));
+    }
+    for tc in tool_calls {
+        let args_str = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string());
+        output.push(json!({
+            "id": state.next_id("fc"),
+            "type": "function_call",
+            "call_id": state.next_id("call"),
+            "name": tc.name,
+            "arguments": args_str,
+            "status": "completed"
+        }));
+    }
+    json!({
+        "id": resp_id,
+        "object": "response",
+        "created_at": created,
+        "status": "completed",
+        "model": model_id,
+        "output": output,
+        "output_text": content,
+        "usage": {
+            "input_tokens": total_prompt_tokens,
+            "output_tokens": timings.predicted_n,
+            "total_tokens": total_prompt_tokens + timings.predicted_n,
+            "input_tokens_details": {"cached_tokens": timings.cache_n}
+        },
+        "timings": timings_json(timings)
+    })
+}

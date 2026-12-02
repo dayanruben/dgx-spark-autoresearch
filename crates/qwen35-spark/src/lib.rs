@@ -1,5 +1,8 @@
-//! Pure-Rust GGUF v3 zero-copy loader and exact Qwen3.5 BPE tokenizer, `ChatML`
-//! prompt formatter, and streaming output parser for NVIDIA DGX Spark (GB10).
+//! Native SM 12.1 (`sm_121a`) Qwen3.5 inference engine and `OpenAI` HTTP/SSE server
+//! for NVIDIA DGX Spark (GB10).
 
+pub mod cuda;
+pub mod engine;
 pub mod gguf;
+pub mod server;
 pub mod tokenizer;

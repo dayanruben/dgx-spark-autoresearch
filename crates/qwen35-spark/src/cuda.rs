@@ -737,6 +737,51 @@ impl<T: Copy> Q35Buf<T> {
         };
         check_cuda(code, "qwen35_cuda_memcpy_d2d")
     }
+
+    /// Asynchronously copy `count` elements from `src[src_offset..]` to `self[dst_offset..]`.
+    ///
+    /// # Errors
+    /// Returns an error if either slice range exceeds buffer capacity or the CUDA copy fails.
+    pub fn copy_range_from_device(
+        &mut self,
+        dst_offset: usize,
+        src: &Self,
+        src_offset: usize,
+        count: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let dst_end = dst_offset
+            .checked_add(count)
+            .ok_or_else(|| anyhow::anyhow!("D2D dst range overflow"))?;
+        let src_end = src_offset
+            .checked_add(count)
+            .ok_or_else(|| anyhow::anyhow!("D2D src range overflow"))?;
+        if dst_end > self.len || src_end > src.len {
+            bail!(
+                "D2D range copy overflow: dst=[{dst_offset}..{dst_end})/{}, src=[{src_offset}..{src_end})/{}",
+                self.len,
+                src.len
+            );
+        }
+        let bytes = count * std::mem::size_of::<T>();
+        if bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: `dst_offset < dst_end <= self.len`, so destination pointer stays in-bounds.
+        let dst_ptr = unsafe { self.ptr.add(dst_offset) };
+        // SAFETY: `src_offset < src_end <= src.len`, so source pointer stays in-bounds.
+        let src_ptr = unsafe { src.ptr.add(src_offset) };
+        // SAFETY: Both pointer ranges are verified valid for `bytes` bytes.
+        let code = unsafe {
+            ffi::qwen35_cuda_memcpy_d2d(
+                dst_ptr.cast::<c_void>(),
+                src_ptr.cast::<c_void>(),
+                bytes,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "qwen35_cuda_memcpy_d2d_range")
+    }
 }
 
 impl<T: Copy> Drop for Q35Buf<T> {
@@ -1620,4 +1665,335 @@ pub fn sample_top_k_p_f32(
         )
     };
     check_cuda(code, "qwen35_sample_top_k_p_f32")
+}
+
+// ---------------------------------------------------------------------------
+// Batched-Row Offset Helpers (for C=2..4 multi-slot decode without unsafe in engine)
+// ---------------------------------------------------------------------------
+
+/// Single-row (`m = 1`) causal `Conv1D` + `SiLU` reading `x[row * c..]` and writing `out[row * c..]`.
+///
+/// # Errors
+/// Returns an error if offsets exceed buffer capacity or the CUDA launch fails.
+pub fn causal_conv1d_silu_row_f32(
+    x: &Q35Buf<f32>,
+    weight: &Q35Buf<f32>,
+    conv_state: &mut Q35Buf<f32>,
+    out: &mut Q35Buf<f32>,
+    row: usize,
+    c: usize,
+    stream: &Q35Stream,
+) -> Result<()> {
+    let off = row * c;
+    if off + c > x.len() || weight.len() < c * 4 || conv_state.len() < 3 * c || off + c > out.len() {
+        bail!("causal_conv1d_silu_row_f32 buffer too small");
+    }
+    let c_i = to_i32(c, "c")?;
+    // SAFETY: `off + c <= x.len()` verified above.
+    let x_ptr = unsafe { x.as_ptr().add(off) };
+    // SAFETY: `off + c <= out.len()` verified above.
+    let out_ptr = unsafe { out.as_mut_ptr().add(off) };
+    // SAFETY: All pointer ranges verified in-bounds above.
+    let code = unsafe {
+        ffi::qwen35_causal_conv1d_silu_f32(
+            x_ptr,
+            weight.as_ptr(),
+            conv_state.as_mut_ptr(),
+            out_ptr,
+            1,
+            c_i,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "qwen35_causal_conv1d_silu_row_f32")
+}
+
+/// Single-row (`m = 1`) Gated `DeltaNet` recurrence for batch index `row` inside packed buffers.
+///
+/// # Errors
+/// Returns an error if offsets exceed buffer capacity or the CUDA launch fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Row-indexed GDN step requires packed QKV, gate, beta, per-slot state, output, and dims"
+)]
+pub fn gated_delta_net_packed_row_f32(
+    conv_qkv: &Q35Buf<f32>,
+    gate: &Q35Buf<f32>,
+    beta: &Q35Buf<f32>,
+    state: &mut Q35Buf<f32>,
+    out: &mut Q35Buf<f32>,
+    row: usize,
+    key_heads: usize,
+    value_heads: usize,
+    head_dim: usize,
+    stream: &Q35Stream,
+) -> Result<()> {
+    let qk_dim = key_heads * head_dim;
+    let v_dim = value_heads * head_dim;
+    let conv_dim = 2 * qk_dim + v_dim;
+    let qkv_off = row * conv_dim;
+    let gb_off = row * value_heads;
+    let out_off = row * v_dim;
+    if qkv_off + conv_dim > conv_qkv.len()
+        || gb_off + value_heads > gate.len()
+        || gb_off + value_heads > beta.len()
+        || state.len() < value_heads * head_dim * head_dim
+        || out_off + v_dim > out.len()
+    {
+        bail!("gated_delta_net_packed_row_f32 buffer too small");
+    }
+    let key_heads_i = to_i32(key_heads, "key_heads")?;
+    let val_heads_i = to_i32(value_heads, "value_heads")?;
+    let hd_i = to_i32(head_dim, "head_dim")?;
+    let stride_i = to_i32(conv_dim, "conv_dim")?;
+    // SAFETY: `qkv_off + conv_dim <= conv_qkv.len()` verified above.
+    let q_ptr = unsafe { conv_qkv.as_ptr().add(qkv_off) };
+    // SAFETY: `qkv_off + qk_dim < conv_qkv.len()` verified above.
+    let k_ptr = unsafe { q_ptr.add(qk_dim) };
+    // SAFETY: `qkv_off + 2 * qk_dim < conv_qkv.len()` verified above.
+    let v_ptr = unsafe { q_ptr.add(2 * qk_dim) };
+    // SAFETY: `gb_off + value_heads <= gate.len()` verified above.
+    let g_ptr = unsafe { gate.as_ptr().add(gb_off) };
+    // SAFETY: `gb_off + value_heads <= beta.len()` verified above.
+    let b_ptr = unsafe { beta.as_ptr().add(gb_off) };
+    // SAFETY: `out_off + v_dim <= out.len()` verified above.
+    let out_ptr = unsafe { out.as_mut_ptr().add(out_off) };
+    // SAFETY: All pointer ranges verified in-bounds above.
+    let code = unsafe {
+        ffi::qwen35_gated_delta_net_f32(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            g_ptr,
+            b_ptr,
+            state.as_mut_ptr(),
+            out_ptr,
+            1,
+            key_heads_i,
+            val_heads_i,
+            hd_i,
+            stride_i,
+            stride_i,
+            stride_i,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "qwen35_gated_delta_net_packed_row_f32")
+}
+
+/// Single-row (`m = 1`) full-attention Q/gate split + `RMSNorm` + `RoPE` + KV write for batch row `row`.
+///
+/// # Errors
+/// Returns an error if offsets exceed buffer capacity or the CUDA launch fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Row-indexed attention prep writes one batch row into a specific slot KV cache"
+)]
+pub fn split_q_gate_norm_rope_row_f32(
+    q_gate_in: &Q35Buf<f32>,
+    k_in: &Q35Buf<f32>,
+    v_in: &Q35Buf<f32>,
+    q_norm_w: &Q35Buf<f32>,
+    k_norm_w: &Q35Buf<f32>,
+    q_out: &mut Q35Buf<f32>,
+    gate_out: &mut Q35Buf<f32>,
+    k_cache_f16: &mut Q35Buf<u16>,
+    v_cache_f16: &mut Q35Buf<u16>,
+    row: usize,
+    params: FullAttnRopeParams,
+    stream: &Q35Stream,
+) -> Result<()> {
+    let q_dim = params.n_q_heads * params.head_dim;
+    let kv_dim = params.n_kv_heads * params.head_dim;
+    let cache_elems = params.n_kv_heads * params.max_ctx * params.head_dim;
+    let interleaved_off = row * q_dim * 2;
+    let head_off = row * q_dim;
+    let kv_off = row * kv_dim;
+    if interleaved_off + q_dim * 2 > q_gate_in.len()
+        || kv_off + kv_dim > k_in.len()
+        || kv_off + kv_dim > v_in.len()
+        || q_norm_w.len() < params.head_dim
+        || k_norm_w.len() < params.head_dim
+        || head_off + q_dim > q_out.len()
+        || head_off + q_dim > gate_out.len()
+        || k_cache_f16.len() < cache_elems
+        || v_cache_f16.len() < cache_elems
+    {
+        bail!("split_q_gate_norm_rope_row_f32 buffer too small");
+    }
+    let nq_i = to_i32(params.n_q_heads, "n_q_heads")?;
+    let nkv_i = to_i32(params.n_kv_heads, "n_kv_heads")?;
+    let hd_i = to_i32(params.head_dim, "head_dim")?;
+    let rot_i = to_i32(params.n_rot, "n_rot")?;
+    let ctx_i = to_i32(params.max_ctx, "max_ctx")?;
+    // SAFETY: `interleaved_off + q_dim * 2 <= q_gate_in.len()`.
+    let interleaved_ptr = unsafe { q_gate_in.as_ptr().add(interleaved_off) };
+    // SAFETY: `kv_off + kv_dim <= k_in.len()`.
+    let k_ptr = unsafe { k_in.as_ptr().add(kv_off) };
+    // SAFETY: `kv_off + kv_dim <= v_in.len()`.
+    let v_ptr = unsafe { v_in.as_ptr().add(kv_off) };
+    // SAFETY: `head_off + q_dim <= q_out.len()`.
+    let query_out_ptr = unsafe { q_out.as_mut_ptr().add(head_off) };
+    // SAFETY: `head_off + q_dim <= gate_out.len()`.
+    let gate_out_ptr = unsafe { gate_out.as_mut_ptr().add(head_off) };
+    // SAFETY: All pointer ranges verified in-bounds above.
+    let code = unsafe {
+        ffi::qwen35_split_q_gate_norm_rope_f32(
+            interleaved_ptr,
+            k_ptr,
+            v_ptr,
+            q_norm_w.as_ptr(),
+            k_norm_w.as_ptr(),
+            query_out_ptr,
+            gate_out_ptr,
+            k_cache_f16.as_mut_ptr(),
+            v_cache_f16.as_mut_ptr(),
+            std::ptr::null(),
+            params.start_pos_host,
+            1,
+            nq_i,
+            nkv_i,
+            hd_i,
+            rot_i,
+            ctx_i,
+            params.eps,
+            params.freq_base,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "qwen35_split_q_gate_norm_rope_row_f32")
+}
+
+/// Single-row (`m = 1`) full GQA decode attention for batch row `row` against a specific slot's KV cache.
+///
+/// # Errors
+/// Returns an error if offsets exceed buffer capacity or the CUDA launch fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Row-indexed GQA decode requires batched Q/gate/out, per-slot KV cache, seq_len, and geometry"
+)]
+pub fn gqa_attn_decode_row_f32(
+    q: &Q35Buf<f32>,
+    gate: &Q35Buf<f32>,
+    k_cache_f16: &Q35Buf<u16>,
+    v_cache_f16: &Q35Buf<u16>,
+    out: &mut Q35Buf<f32>,
+    row: usize,
+    seq_len_host: i32,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    scale: f32,
+    stream: &Q35Stream,
+) -> Result<()> {
+    let q_dim = n_q_heads * head_dim;
+    let q_off = row * q_dim;
+    let cache_elems = n_kv_heads * max_ctx * head_dim;
+    if q_off + q_dim > q.len()
+        || q_off + q_dim > gate.len()
+        || q_off + q_dim > out.len()
+        || k_cache_f16.len() < cache_elems
+        || v_cache_f16.len() < cache_elems
+    {
+        bail!("gqa_attn_decode_row_f32 buffer too small");
+    }
+    let nq_i = to_i32(n_q_heads, "n_q_heads")?;
+    let nkv_i = to_i32(n_kv_heads, "n_kv_heads")?;
+    let hd_i = to_i32(head_dim, "head_dim")?;
+    let ctx_i = to_i32(max_ctx, "max_ctx")?;
+    // SAFETY: `q_off + q_dim <= q.len()`.
+    let q_ptr = unsafe { q.as_ptr().add(q_off) };
+    // SAFETY: `q_off + q_dim <= gate.len()`.
+    let g_ptr = unsafe { gate.as_ptr().add(q_off) };
+    // SAFETY: `q_off + q_dim <= out.len()`.
+    let out_ptr = unsafe { out.as_mut_ptr().add(q_off) };
+    // SAFETY: All pointer ranges verified in-bounds above.
+    let code = unsafe {
+        ffi::qwen35_gqa_attn_decode_f32(
+            q_ptr,
+            g_ptr,
+            k_cache_f16.as_ptr(),
+            v_cache_f16.as_ptr(),
+            out_ptr,
+            std::ptr::null(),
+            seq_len_host,
+            nq_i,
+            nkv_i,
+            hd_i,
+            ctx_i,
+            scale,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "qwen35_gqa_attn_decode_row_f32")
+}
+
+/// Row-indexed argmax over `logits[row * vocab_size .. (row + 1) * vocab_size] -> out_token[row]`.
+///
+/// # Errors
+/// Returns an error if offsets exceed buffer capacity or the CUDA launch fails.
+pub fn argmax_row_f32(
+    logits: &Q35Buf<f32>,
+    out_tokens: &mut Q35Buf<i32>,
+    row: usize,
+    vocab_size: usize,
+    stream: &Q35Stream,
+) -> Result<()> {
+    let off = row * vocab_size;
+    if off + vocab_size > logits.len() || row >= out_tokens.len() {
+        bail!("argmax_row_f32 buffer too small");
+    }
+    let v_i = to_i32(vocab_size, "vocab_size")?;
+    // SAFETY: `off + vocab_size <= logits.len()`.
+    let l_ptr = unsafe { logits.as_ptr().add(off) };
+    // SAFETY: `row < out_tokens.len()`.
+    let o_ptr = unsafe { out_tokens.as_mut_ptr().add(row) };
+    // SAFETY: Both pointer ranges verified in-bounds above.
+    let code = unsafe { ffi::qwen35_argmax_f32(l_ptr, o_ptr, v_i, stream.raw()) };
+    check_cuda(code, "qwen35_argmax_row_f32")
+}
+
+/// Row-indexed temperature + top-k + top-p sampling over `logits[row * vocab_size ..] -> out_tokens[row]`.
+///
+/// # Errors
+/// Returns an error if offsets exceed buffer capacity or the CUDA launch fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Row-indexed sampling takes logits, output token array, row, vocab size, temp, top_k, top_p, seed, stream"
+)]
+pub fn sample_top_k_p_row_f32(
+    logits: &Q35Buf<f32>,
+    out_tokens: &mut Q35Buf<i32>,
+    row: usize,
+    vocab_size: usize,
+    temperature: f32,
+    top_k: i32,
+    top_p: f32,
+    seed: u64,
+    stream: &Q35Stream,
+) -> Result<()> {
+    let off = row * vocab_size;
+    if off + vocab_size > logits.len() || row >= out_tokens.len() {
+        bail!("sample_top_k_p_row_f32 buffer too small");
+    }
+    let v_i = to_i32(vocab_size, "vocab_size")?;
+    // SAFETY: `off + vocab_size <= logits.len()`.
+    let l_ptr = unsafe { logits.as_ptr().add(off) };
+    // SAFETY: `row < out_tokens.len()`.
+    let o_ptr = unsafe { out_tokens.as_mut_ptr().add(row) };
+    // SAFETY: Both pointer ranges verified in-bounds above.
+    let code = unsafe {
+        ffi::qwen35_sample_top_k_p_f32(
+            l_ptr,
+            o_ptr,
+            v_i,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "qwen35_sample_top_k_p_row_f32")
 }
