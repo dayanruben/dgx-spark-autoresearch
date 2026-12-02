@@ -106,7 +106,7 @@ impl From<EngineArg> for EngineMode {
 #[derive(Debug, Parser)]
 #[command(
     name = "ds",
-    about = "DeepSeek-V4.1-Flash-1017 inference CLI (NVIDIA DGX Station GB300 SM103)",
+    about = "Inference CLI for NVIDIA DGX Spark GB10 (SM121)",
     version
 )]
 struct Cli {
@@ -511,7 +511,7 @@ fn boot_local_server(
     let startup = StartupSequence::start(
         title,
         format!(
-            "DGX Station GB300 SM103 · mode={mode:?} · port={}",
+            "DGX Spark GB10 SM121 · mode={mode:?} · port={}",
             bound_addr.port()
         ),
     );
@@ -1467,7 +1467,7 @@ fn connect_or_boot(
         }
     };
 
-    let _ = startup.finish(Some("In-process engine ready on GB300 SM103"));
+    let _ = startup.finish(Some("In-process engine ready on GB10 SM121"));
     Ok(Backend::Local {
         engine,
         tokenizer,

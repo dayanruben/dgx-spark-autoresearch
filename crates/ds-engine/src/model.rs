@@ -2501,13 +2501,13 @@ impl Gb300ModelRunner {
         on_phase: &mut dyn FnMut(&str),
     ) -> Result<Self> {
         let t0 = Instant::now();
-        on_phase("Initializing GB300 SM103 (ATS NVLink-C2C)");
+        on_phase("Initializing NVIDIA GB10 SM121 (DGX Spark unified memory)");
         let device = Gb300Device::init()?;
         let (free_b, total_b) = device.mem_info()?;
         let free_gib = free_b as f64 / (1024.0 * 1024.0 * 1024.0);
         if free_gib < 215.0 {
             bail!(
-                "Full DeepSeek-V4.1-Flash-1017 requires >=215 GiB free HBM3e on GB300, but only {:.2}/{:.2} GiB is free (another process such as vllm-current.service is holding HBM). Use `--engine probe` or free GB300 HBM first.",
+                "Full DeepSeek-V4.1-Flash-1017 requires >=215 GiB free GPU memory, but only {:.2}/{:.2} GiB is free on GB10. Use `--engine probe` or a Spark-sized model such as Qwen3.8-3.6-27B-blend.",
                 free_gib,
                 total_b as f64 / (1024.0 * 1024.0 * 1024.0)
             );
@@ -9946,6 +9946,14 @@ mod tests {
         }
         drop(f);
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if std::process::Command::new("everystate")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
         let out = std::process::Command::new("everystate")
             .args([
                 "conform",

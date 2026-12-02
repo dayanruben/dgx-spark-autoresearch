@@ -1038,16 +1038,18 @@ fn read_proc_open_fds() -> Option<usize> {
 }
 
 /// Read `MemFree` (in bytes) for a Linux NUMA node directly from sysfs (`/sys/devices/system/node/nodeN/meminfo`).
-/// Requires zero CUDA API calls so it remains responsive even if the GPU stream is stalled.
+/// On single-node unified-memory DGX Spark GB10 (where `node1` does not exist), falls back to
+/// `/proc/meminfo` `MemAvailable` so GPU/host memory telemetry stays populated with zero CUDA calls.
 pub fn read_numa_node_memfree_bytes(node: usize) -> Option<u64> {
     let path = format!("/sys/devices/system/node/node{node}/meminfo");
-    let text = std::fs::read_to_string(path).ok()?;
-    for line in text.lines() {
-        if let Some(idx) = line.find("MemFree:") {
-            let rest = &line[idx + "MemFree:".len()..];
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb.saturating_mul(1024));
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in text.lines() {
+            if let Some(idx) = line.find("MemFree:") {
+                let rest = &line[idx + "MemFree:".len()..];
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb.saturating_mul(1024));
+            }
         }
     }
-    None
+    ds_config::read_proc_meminfo_bytes().map(|(avail, _)| avail)
 }

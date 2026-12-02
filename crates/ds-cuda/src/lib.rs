@@ -1264,7 +1264,7 @@ pub fn check_cuda(code: i32, op: &str) -> Result<()> {
     bail!("CUDA error in {op}: code={code} ({msg})");
 }
 
-/// Handle proving we have safely bound the SM 10.3 NVIDIA GB300 (isolated from RTX PRO 2000).
+/// Handle proving we have safely bound the SM 12.1 NVIDIA GB10 (DGX Spark).
 #[derive(Debug, Clone, Copy)]
 pub struct Gb300Device {
     pub device_id: i32,
@@ -1273,7 +1273,7 @@ pub struct Gb300Device {
 }
 
 impl Gb300Device {
-    /// Initialize and exclusively select the NVIDIA GB300 (SM 10.3).
+    /// Initialize and exclusively select the NVIDIA GB10 (SM 12.1).
     pub fn init() -> Result<Self> {
         let mut dev = -1i32;
         let mut free_b = 0usize;
@@ -1281,8 +1281,8 @@ impl Gb300Device {
         let code = unsafe { ffi::ds_cuda_init_gb300(&raw mut dev, &raw mut free_b, &raw mut total_b) };
         if code == -2 {
             bail!(
-                "NVIDIA GB300 (SM 10.3) not found! Set CUDA_VISIBLE_DEVICES={} or CUDA_DEVICE_MODALITY=ATS",
-                ds_config::GB300_UUID
+                "NVIDIA GB10 (SM 12.1) not found! Set CUDA_VISIBLE_DEVICES={}",
+                ds_config::GB10_UUID
             );
         }
         check_cuda(code, "ds_cuda_init_gb300")?;
@@ -1946,10 +1946,16 @@ pub fn precompute_yarn_cos_sin(
 mod tests {
     use super::*;
     use half::bf16;
+    use std::sync::Mutex;
+
+    /// Serialize GPU unit tests that share process-global CUDA scratch workspaces
+    /// (`g_dspark_am_*`, `g_mb_ws`, `g_hc_partials`) across streams.
+    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn gb300_rmsnorm_rope_sinkhorn_and_mxfp4_hbm_vs_uva() {
-        let dev = Gb300Device::init().expect("init GB300 SM103");
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = Gb300Device::init().expect("init GB10 SM121");
         let stream = dev.create_stream().expect("stream");
 
         // 1. PinnedArena (NVLink-C2C UVA Allocator) + RMSNorm verification
@@ -2361,7 +2367,8 @@ mod tests {
 
     #[test]
     fn gb300_deterministic_moe_m1_and_indexer_topk_above_512() {
-        let _dev = Gb300Device::init().expect("GB300 SM103 ATS init");
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dev = Gb300Device::init().expect("GB10 SM121 init");
         let stream = CudaStream::new().unwrap();
 
         // 1. M=1 routed MoE W2 deterministic accumulation (6 experts, caller-owned partial buffer).
@@ -2670,7 +2677,8 @@ mod tests {
 
     #[test]
     fn test_dspark_markov_pruned_argmax_bit_exact() {
-        let dev = Gb300Device::init().expect("GB300 init");
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = Gb300Device::init().expect("GB10 init");
         let stream = dev.create_stream().expect("stream");
         let vocab = 16_384usize;
         let rank = 256usize;
@@ -2778,6 +2786,7 @@ mod tests {
 
     #[test]
     fn test_argmax_and_dspark_markov_invalid_logits_and_chained_oob_safety() {
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const INVALID_TOKEN_ID: u32 = u32::MAX;
         let dev = Gb300Device::init().expect("GB300 init");
         let stream = dev.create_stream().expect("stream");
@@ -2954,7 +2963,8 @@ mod tests {
 
     #[test]
     fn test_uva_ats_and_two_level_indexer_candidates_exact() {
-        let dev = Gb300Device::init().expect("GB300 init");
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = Gb300Device::init().expect("GB10 init");
         let stream = dev.create_stream().expect("stream");
 
         // 1. Verify demand-paged ATS Grace memory (UvaAtsBuf) works seamlessly with SM103 GPU
@@ -3200,6 +3210,7 @@ mod tests {
 
     #[test]
     fn test_sample_top_p_f32_exact_and_nan_safe() {
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const INVALID_TOKEN_ID: u32 = u32::MAX;
         let dev = Gb300Device::init().expect("GB300 init");
         let stream = dev.create_stream().expect("stream");
@@ -3274,6 +3285,7 @@ mod tests {
 
     #[test]
     fn test_dspark_reject_sample_f32_preserves_target_distribution() {
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Verify exact Leviathan/Chen rejection sampling over a 3-token support where
         // target p = [0.60, 0.30, 0.10] and skewed draft q = [0.20, 0.50, 0.30].
         // Regardless of q's mismatch, the emitted token at position 0 MUST match target p!

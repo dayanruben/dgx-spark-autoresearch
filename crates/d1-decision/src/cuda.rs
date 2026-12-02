@@ -1,14 +1,16 @@
-//! Safe Rust bindings for native SM 12.0 (`sm_120a`) RTX PRO 2000 Blackwell CUDA kernels.
+//! Safe Rust bindings for native SM 12.1 (`sm_121a`) NVIDIA GB10 (DGX Spark) CUDA kernels.
 
 use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 
 use anyhow::{Result, bail};
 
-/// Verified UUID of this host's NVIDIA RTX PRO 2000 Blackwell (SM 12.0, 16 GiB).
-pub const RTX2000_UUID: &str = "GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00";
-/// Verified UUID of this host's NVIDIA GB300 — NEVER allowed in the d1-decision process.
-pub const GB300_UUID: &str = "GPU-266a22fe-380a-3200-afa4-40faf996ff4a";
+/// Verified UUID of this host's NVIDIA GB10 (DGX Spark Blackwell, SM 12.1, unified LPDDR5X).
+pub const GB10_UUID: &str = "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225";
+/// Legacy alias for [`GB10_UUID`].
+pub const RTX2000_UUID: &str = GB10_UUID;
+/// Legacy alias for [`GB10_UUID`].
+pub const GB300_UUID: &str = GB10_UUID;
 
 pub mod ffi {
     use std::ffi::c_void;
@@ -192,25 +194,25 @@ pub fn check_cuda(code: i32, op: &str) -> Result<()> {
     bail!("CUDA error in {op}: code={code} ({msg})");
 }
 
-/// Enforce RTX PRO 2000 Blackwell process isolation BEFORE CUDA initialization.
-/// Rejects conflicting GB300 UUID or ATS modality; otherwise pins `CUDA_VISIBLE_DEVICES`
-/// exclusively to `RTX2000_UUID` so this process can never touch GB300.
+/// Enforce NVIDIA GB10 (DGX Spark) device visibility BEFORE CUDA initialization.
+/// Rejects conflicting GPU UUIDs; removes legacy `CUDA_DEVICE_MODALITY` and pins
+/// `CUDA_VISIBLE_DEVICES` to `GB10_UUID`.
 pub fn enforce_rtx2000_env() -> Result<()> {
     if let Ok(vis) = std::env::var("CUDA_VISIBLE_DEVICES")
-        && vis.contains(GB300_UUID) {
-            bail!(
-                "refusing to start d1-decision with GB300 in CUDA_VISIBLE_DEVICES ({vis});                  d1-decision runs exclusively on RTX PRO 2000 ({RTX2000_UUID})"
-            );
-        }
-    if let Ok(mod_val) = std::env::var("CUDA_DEVICE_MODALITY")
-        && mod_val.eq_ignore_ascii_case("ATS") {
-            bail!(
-                "refusing to start d1-decision with CUDA_DEVICE_MODALITY=ATS;                  never mix GB300 ATS with RTX PRO 2000 HMM"
-            );
-        }
+        && !vis.trim().is_empty()
+        && vis.trim() != GB10_UUID
+        && vis.trim() != "0"
+    {
+        bail!(
+            "refusing to start d1-decision with CUDA_VISIBLE_DEVICES={vis:?}; expected NVIDIA GB10 ({GB10_UUID})"
+        );
+    }
     // SAFETY: called once at startup before any threads or CUDA contexts exist.
     unsafe {
-        std::env::set_var("CUDA_VISIBLE_DEVICES", RTX2000_UUID);
+        if std::env::var_os("CUDA_DEVICE_MODALITY").is_some() {
+            std::env::remove_var("CUDA_DEVICE_MODALITY");
+        }
+        std::env::set_var("CUDA_VISIBLE_DEVICES", GB10_UUID);
     }
     Ok(())
 }
@@ -230,7 +232,7 @@ impl Rtx2000Device {
         let code = unsafe { ffi::d1_cuda_init_rtx2000(&raw mut dev, &raw mut free_b, &raw mut total_b) };
         if code == -2 {
             bail!(
-                "NVIDIA RTX PRO 2000 Blackwell (SM 12.0, UUID {RTX2000_UUID}) not visible as sole CUDA device"
+                "NVIDIA GB10 (SM 12.1, UUID {GB10_UUID}) not visible as sole CUDA device"
             );
         }
         check_cuda(code, "d1_cuda_init_rtx2000")?;

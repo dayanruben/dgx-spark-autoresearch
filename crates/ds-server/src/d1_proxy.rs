@@ -30,7 +30,7 @@ const SIDECAR_HOST: &str = "127.0.0.1";
 const D1_PORT: u16 = 18003;
 const EMBED_PORT: u16 = 18004;
 const IDLE_TIMEOUT_SECS: u64 = 900; // 15 minutes
-const RTX2000_UUID: &str = "GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00";
+const SIDECAR_GPU_UUID: &str = "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidecarKind {
@@ -140,7 +140,7 @@ impl RtxSidecarMux {
                 &IDLE_TIMEOUT_SECS.to_string(),
             ])
             .env_remove("CUDA_DEVICE_MODALITY")
-            .env("CUDA_VISIBLE_DEVICES", RTX2000_UUID)
+            .env("CUDA_VISIBLE_DEVICES", SIDECAR_GPU_UUID)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -389,6 +389,14 @@ mod tests {
             }
             drop(f);
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            if std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
             let out = std::process::Command::new("everystate")
                 .args([
                     "conform",

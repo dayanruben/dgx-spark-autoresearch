@@ -39,7 +39,7 @@ enum ModeArg {
 #[derive(Debug, Parser)]
 #[command(
     name = "ds-bench",
-    about = "5-minute-capped GB300 SM103 + OpenAI Responses API benchmark"
+    about = "5-minute-capped GB10 SM121 (DGX Spark) + OpenAI Responses API benchmark"
 )]
 struct Args {
     /// Hard wall-clock cap in seconds for ds-bench (must be 1..=300; default: 300s = 5 minutes).
@@ -709,54 +709,73 @@ fn collect_revision_info() -> RevisionInfo {
     }
 }
 
-/// Passive read-only NVML query via `nvidia-smi` (zero CUDA context, zero GPU allocation).
+/// Passive read-only GPU/unified-memory query (zero CUDA context, zero GPU allocation).
+/// Queries `nvidia-smi` first and falls back to `/proc/meminfo` on unified-memory DGX Spark
+/// GB10 where `nvidia-smi` reports `memory.free/used/total = [N/A]`.
 fn query_gb300_hbm_passive() -> HardwareState {
     let out = Command::new("timeout")
         .args([
             "2",
             "nvidia-smi",
             "--id",
-            ds_config::GB300_UUID,
+            ds_config::GB10_UUID,
             "--query-gpu=memory.free,memory.used,memory.total",
             "--format=csv,noheader,nounits",
         ])
         .output()
         .ok();
 
+    let mut raw_opt: Option<String> = None;
     if let Some(out) = out
-        && out.status.success() {
-            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let nums: Vec<f64> = raw
-                .split(',')
-                .filter_map(|p| p.trim().parse::<f64>().ok())
-                .collect();
-            if nums.len() >= 3 {
-                return HardwareState {
-                    compute_gpu_uuid: ds_config::GB300_UUID,
-                    gb300_free_gib: Some(nums[0] / 1024.0),
-                    gb300_used_gib: Some(nums[1] / 1024.0),
-                    gb300_total_gib: Some(nums[2] / 1024.0),
-                    gpu_state_source: "nvidia-smi (passive, no CUDA init)".into(),
-                    nvidia_smi_raw: Some(raw),
-                };
-            }
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let nums: Vec<f64> = raw
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f64>().ok())
+            .collect();
+        if nums.len() >= 3 {
             return HardwareState {
-                compute_gpu_uuid: ds_config::GB300_UUID,
-                gb300_free_gib: None,
-                gb300_used_gib: None,
-                gb300_total_gib: None,
-                gpu_state_source: "nvidia-smi (unparseable output)".into(),
-                nvidia_smi_raw: if raw.is_empty() { None } else { Some(raw) },
+                compute_gpu_uuid: ds_config::GB10_UUID,
+                gb300_free_gib: Some(nums[0] / 1024.0),
+                gb300_used_gib: Some(nums[1] / 1024.0),
+                gb300_total_gib: Some(nums[2] / 1024.0),
+                gpu_state_source: "nvidia-smi (passive, no CUDA init)".into(),
+                nvidia_smi_raw: Some(raw),
             };
         }
+        if !raw.is_empty() {
+            raw_opt = Some(raw);
+        }
+    }
+
+    if let Some((avail_b, total_b)) = ds_config::read_proc_meminfo_bytes() {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let free_gib = avail_b as f64 / gib;
+        let total_gib = total_b as f64 / gib;
+        let used_gib = (total_gib - free_gib).max(0.0);
+        return HardwareState {
+            compute_gpu_uuid: ds_config::GB10_UUID,
+            gb300_free_gib: Some(free_gib),
+            gb300_used_gib: Some(used_gib),
+            gb300_total_gib: Some(total_gib),
+            gpu_state_source: "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])"
+                .into(),
+            nvidia_smi_raw: raw_opt,
+        };
+    }
 
     HardwareState {
-        compute_gpu_uuid: ds_config::GB300_UUID,
+        compute_gpu_uuid: ds_config::GB10_UUID,
         gb300_free_gib: None,
         gb300_used_gib: None,
         gb300_total_gib: None,
-        gpu_state_source: "not measured (nvidia-smi unavailable)".into(),
-        nvidia_smi_raw: None,
+        gpu_state_source: if raw_opt.is_some() {
+            "nvidia-smi (unparseable output) and /proc/meminfo unavailable".into()
+        } else {
+            "not measured (nvidia-smi and /proc/meminfo unavailable)".into()
+        },
+        nvidia_smi_raw: raw_opt,
     }
 }
 
@@ -1820,11 +1839,11 @@ fn run_main() -> Result<u8> {
     } else {
         let (free_gib, total_gib, ks) = bench_sm103_kernels(deadline)?;
         let hw = HardwareState {
-            compute_gpu_uuid: ds_config::GB300_UUID,
+            compute_gpu_uuid: ds_config::GB10_UUID,
             gb300_free_gib: Some(free_gib),
             gb300_used_gib: Some((total_gib - free_gib).max(0.0)),
             gb300_total_gib: Some(total_gib),
-            gpu_state_source: "cudaMemGetInfo (GB300 ATS)".into(),
+            gpu_state_source: "cudaMemGetInfo (GB10 SM121 unified)".into(),
             nvidia_smi_raw: None,
         };
         (hw, ks)

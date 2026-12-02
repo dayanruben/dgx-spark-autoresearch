@@ -661,6 +661,14 @@ mod tests {
         drop(f);
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if std::process::Command::new("everystate")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
         let out = std::process::Command::new("everystate")
             .args([
                 "conform",

@@ -17,7 +17,7 @@ use d1_decision::server::{
 use tracing::info;
 
 #[derive(Debug, Parser)]
-#[command(name = "ds-d1", about = "LiquidAI/d1-3B decision endpoint on RTX PRO 2000 Blackwell")]
+#[command(name = "ds-d1", about = "LiquidAI/d1-3B decision endpoint on NVIDIA GB10 (DGX Spark)")]
 struct Args {
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -58,12 +58,12 @@ fn main() -> Result<()> {
         info!("starting ds-d1 in mock mode (CPU only)");
         Arc::new(MockDecisionBackend)
     } else {
-        info!("loading LiquidAI/d1-3B BF16 text backbone onto RTX PRO 2000 Blackwell...");
+        info!("loading LiquidAI/d1-3B BF16 text backbone onto NVIDIA GB10 (DGX Spark)...");
         let engine = Rtx2000Engine::load_from_dir(&model_dir)?;
         info!(
             load_s = format!("{:.2}", engine.load_seconds),
             vram_used_mib = format!("{:.1}", engine.vram_used_mib),
-            "LiquidAI/d1-3B loaded on RTX PRO 2000 Blackwell (SM 12.0)"
+            "LiquidAI/d1-3B loaded on NVIDIA GB10 (SM 12.1)"
         );
         Arc::new(engine)
     };

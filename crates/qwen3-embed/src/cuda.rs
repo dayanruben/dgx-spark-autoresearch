@@ -1,11 +1,12 @@
-//! Safe RTX PRO 2000 Blackwell (`SM120a`) CUDA + cuBLAS wrappers for `ds-embed`.
+//! Safe NVIDIA GB10 (`SM121a`, DGX Spark) CUDA + cuBLAS wrappers for `ds-embed`.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
 
 use anyhow::{Result, bail};
 
-pub const RTX2000_UUID: &str = "GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00";
+pub const GB10_UUID: &str = "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225";
+pub const RTX2000_UUID: &str = GB10_UUID;
 
 #[expect(non_camel_case_types)]
 pub type embed_stream_t = *mut c_void;
@@ -98,17 +99,18 @@ pub fn check(code: i32, op: &str) -> Result<()> {
     }
 }
 
-/// Enforce RTX PRO 2000 Blackwell isolation before CUDA init (never mix GB300 ATS!).
+/// Enforce NVIDIA GB10 (DGX Spark) device binding before CUDA init.
 pub fn enforce_rtx2000_guard() -> Result<()> {
     if let Ok(vis) = std::env::var("CUDA_VISIBLE_DEVICES") {
-        if vis != RTX2000_UUID {
+        let trimmed = vis.trim();
+        if !trimmed.is_empty() && trimmed != GB10_UUID && trimmed != "0" {
             bail!(
-                "ds-embed requires CUDA_VISIBLE_DEVICES={RTX2000_UUID}, got {vis:?} (refusing to touch GB300)"
+                "ds-embed requires CUDA_VISIBLE_DEVICES={GB10_UUID}, got {vis:?}"
             );
         }
     } else {
         unsafe {
-            std::env::set_var("CUDA_VISIBLE_DEVICES", RTX2000_UUID);
+            std::env::set_var("CUDA_VISIBLE_DEVICES", GB10_UUID);
         }
     }
     if std::env::var_os("CUDA_DEVICE_MODALITY").is_some() {

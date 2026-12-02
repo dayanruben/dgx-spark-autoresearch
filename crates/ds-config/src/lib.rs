@@ -1,5 +1,6 @@
-//! Exact model configuration and DGX Station GB300 hardware constants for
-//! `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+//! Exact model configuration and NVIDIA DGX Spark GB10 hardware constants for
+//! workspace inference providers (`DeepSeek-V4.1-Flash-1017`, `Qwen3.8-3.6-27B-blend`,
+//! `LiquidAI/d1-3B`, and `Qwen3-Embedding-8B`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,34 +19,122 @@ If hf is unavailable: uvx hf download deepseek-ai/DeepSeek-V4.1-Flash-1017\n\
 Link the downloaded directory directly at ./models/deepseek-4.1-flash-1017.\n\
 Preserve valid existing links.";
 
-/// Verified UUID of this host's NVIDIA GB300 (Blackwell Ultra, SM 10.3, ATS-coherent).
-pub const GB300_UUID: &str = "GPU-266a22fe-380a-3200-afa4-40faf996ff4a";
+/// Verified UUID of this host's NVIDIA GB10 (DGX Spark Blackwell, SM 12.1, unified LPDDR5X).
+pub const GB10_UUID: &str = "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225";
 
-/// Verified UUID of this host's display GPU (RTX PRO 2000 Blackwell) — NEVER use for inference.
-pub const RTX_DISPLAY_UUID: &str = "GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00";
+/// Legacy alias for [`GB10_UUID`] kept for existing `ds-*` crate call sites.
+pub const GB300_UUID: &str = GB10_UUID;
 
-/// Hardware constants for this exact DGX Station GB300.
+/// Legacy alias for [`GB10_UUID`] (DGX Spark has a single integrated GB10 GPU).
+pub const RTX_DISPLAY_UUID: &str = GB10_UUID;
+
+/// Hardware constants for this exact NVIDIA DGX Spark GB10.
 pub mod hw {
-    /// Major SM version of the GB300 compute die (Blackwell Ultra, `sm_103a`).
-    pub const SM_MAJOR: i32 = 10;
-    /// Minor SM version of the GB300 compute die (Blackwell Ultra, `sm_103a`).
-    pub const SM_MINOR: i32 = 3;
-    /// Total GB300 high-bandwidth memory in MiB (approximately 250.7 GiB).
-    pub const GB300_HBM_MIB: usize = 256_703;
-    /// Total GB300 high-bandwidth memory in bytes, derived from [`GB300_HBM_MIB`].
+    /// Major SM version of the GB10 compute die (Blackwell, `sm_121a`).
+    pub const SM_MAJOR: i32 = 12;
+    /// Minor SM version of the GB10 compute die (Blackwell, `sm_121a`).
+    pub const SM_MINOR: i32 = 1;
+    /// Number of streaming multiprocessors on NVIDIA GB10.
+    pub const SM_COUNT: usize = 48;
+    /// L2 cache capacity on NVIDIA GB10 in bytes (24 MiB).
+    pub const L2_CACHE_BYTES: usize = 25_165_824;
+    /// Maximum opt-in dynamic shared memory per SM on GB10 in bytes (99 KiB).
+    pub const MAX_OPTIN_SMEM_BYTES: usize = 101_376;
+    /// Nominal unified LPDDR5X capacity on DGX Spark in GiB.
+    pub const UNIFIED_RAM_GIB: usize = 128;
+    /// OS-visible unified LPDDR5X memory on DGX Spark in MiB (~121.7 GiB).
+    pub const GB10_UNIFIED_MIB: usize = 124_614;
+    /// Legacy alias for [`GB10_UNIFIED_MIB`] (unified GPU/CPU memory on DGX Spark).
+    pub const GB300_HBM_MIB: usize = GB10_UNIFIED_MIB;
+    /// Total OS-visible unified GPU/CPU memory in bytes, derived from [`GB300_HBM_MIB`].
     pub const GB300_HBM_BYTES: usize = GB300_HBM_MIB * 1024 * 1024;
-    /// Grace Neoverse-V2 ARM cores available beside the GB300.
-    pub const GRACE_CPU_CORES: usize = 72;
-    /// Coherent Grace `LPDDR5x` RMA tier usable for weights/KV staging, in GiB.
-    pub const GRACE_RAM_GIB: usize = 488;
-    /// Default hot routed experts pinned in `HBM3e` per backbone layer (out of 384).
-    /// At `18,800,640 B` per expert this packs 330/384 (85.9%) routed experts into `HBM3e`
-    /// (~231.1 GiB) beside ~8.2 GiB dense, up to ~7.2 GiB DSpark-5 MTP experts, and ~4 GiB
-    /// scratch/cuBLASLt. MLA KV is **not** part of this budget: it lives in ATS-coherent Grace
-    /// UVA (`ds-engine` `ScratchBuffers::alloc`) at 3.12 GiB per 1,048,576-token request, with
-    /// only the first 8,192 tokens/slot GPU-first-touched into `HBM3e`. The split here is the
-    /// load-time plan only; runtime residency is dynamic via `expert_ptr_table` patching.
+    /// ARMv9 CPU cores on DGX Spark (10x Cortex-X925 + 10x Cortex-A725).
+    pub const GRACE_CPU_CORES: usize = 20;
+    /// Unified coherent LPDDR5X capacity in GiB.
+    pub const GRACE_RAM_GIB: usize = UNIFIED_RAM_GIB;
+    /// Default hot routed experts pinned per DeepSeek-V4.1 backbone layer (out of 384).
     pub const DEFAULT_HOT_EXPERTS_PER_LAYER: usize = 330;
+}
+
+/// Compile-time verified architecture constants for `Qwen3.8-3.6-27B-blend` (`Q5_K_M` GGUF v3)
+/// on NVIDIA DGX Spark GB10.
+pub mod qwen35 {
+    /// Model identifier served on OpenAI-compatible endpoints.
+    pub const MODEL_ID: &str = "Qwen3.8-3.6-27B-blend";
+    /// Default relative model symlink path to the GGUF checkpoint.
+    pub const DEFAULT_GGUF_PATH: &str = "models/qwen38-blend/Qwen3.8-3.6-27B-blend-Q5_K_M.gguf";
+    /// GGUF architecture string (`general.architecture`).
+    pub const ARCHITECTURE: &str = "qwen35";
+    /// Tokenizer vocabulary size (`tokenizer.ggml.tokens`).
+    pub const VOCAB_SIZE: usize = 248_320;
+    /// BPE merge table size (`tokenizer.ggml.merges`).
+    pub const NUM_MERGES: usize = 247_587;
+    /// Hidden embedding width (`qwen35.embedding_length`).
+    pub const HIDDEN_SIZE: usize = 5_120;
+    /// Dense SwiGLU FFN intermediate width (`qwen35.feed_forward_length`).
+    pub const FFN_INTERMEDIATE_SIZE: usize = 17_408;
+    /// Total GGUF transformer blocks (`qwen35.block_count`, 64 trunk + 1 MTP).
+    pub const NUM_TOTAL_BLOCKS: usize = 65;
+    /// Backbone trunk layers (48 Gated DeltaNet + 16 full GQA).
+    pub const NUM_TRUNK_LAYERS: usize = 64;
+    /// Multi-token-prediction layers (`qwen35.nextn_predict_layers`).
+    pub const NUM_MTP_LAYERS: usize = 1;
+    /// Full GQA attention cadence (`(layer + 1) % 4 == 0`, 16 layers total).
+    pub const FULL_ATTENTION_INTERVAL: usize = 4;
+    /// Number of query attention heads (`qwen35.attention.head_count`).
+    pub const NUM_ATTENTION_HEADS: usize = 24;
+    /// Number of key/value attention heads (`qwen35.attention.head_count_kv`).
+    pub const NUM_KEY_VALUE_HEADS: usize = 4;
+    /// Attention key/value head width (`qwen35.attention.key_length`).
+    pub const HEAD_DIM: usize = 256;
+    /// Partial NeoX RoPE rotated dimensions (`qwen35.rope.dimension_count`).
+    pub const ROPE_DIM: usize = 64;
+    /// RoPE frequency base (`qwen35.rope.freq_base`).
+    pub const ROPE_FREQ_BASE: f32 = 10_000_000.0;
+    /// RMSNorm epsilon (`qwen35.attention.layer_norm_rms_epsilon`).
+    pub const RMS_NORM_EPS: f32 = 1e-6;
+    /// Native context window length (`qwen35.context_length`).
+    pub const CONTEXT_LENGTH: usize = 262_144;
+    /// Gated DeltaNet depthwise causal conv1d kernel size (`qwen35.ssm.conv_kernel`).
+    pub const SSM_CONV_KERNEL: usize = 4;
+    /// Gated DeltaNet recurrent state size (`qwen35.ssm.state_size`).
+    pub const SSM_STATE_SIZE: usize = 128;
+    /// Gated DeltaNet K/Q head group count (`qwen35.ssm.group_count`).
+    pub const SSM_GROUP_COUNT: usize = 16;
+    /// Gated DeltaNet V-head / time-step rank (`qwen35.ssm.time_step_rank`).
+    pub const SSM_TIME_STEP_RANK: usize = 48;
+    /// Gated DeltaNet inner projection width (`qwen35.ssm.inner_size`).
+    pub const SSM_INNER_SIZE: usize = 6_144;
+    /// Begin-of-sequence token ID (`tokenizer.ggml.bos_token_id`).
+    pub const BOS_TOKEN_ID: u32 = 248_044;
+    /// Padding token ID (`tokenizer.ggml.padding_token_id`).
+    pub const PAD_TOKEN_ID: u32 = 248_044;
+    /// End-of-sequence token ID (`tokenizer.ggml.eos_token_id`, `<|im_end|>`).
+    pub const EOS_TOKEN_ID: u32 = 248_046;
+}
+
+/// Read `(MemAvailable, MemTotal)` in bytes from `/proc/meminfo`.
+///
+/// On unified-memory NVIDIA DGX Spark (GB10, `integrated=1`), `nvidia-smi` reports
+/// `memory.free/used/total = [N/A]`, so `/proc/meminfo` is the canonical passive host/GPU
+/// memory source.
+pub fn read_proc_meminfo_bytes() -> Option<(u64, u64)> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    let mut mem_total_kb: Option<u64> = None;
+    let mut mem_avail_kb: Option<u64> = None;
+    let mut mem_free_kb: Option<u64> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            mem_total_kb = rest.split_whitespace().next()?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            mem_avail_kb = rest.split_whitespace().next()?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("MemFree:") {
+            mem_free_kb = rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    let total = mem_total_kb?.saturating_mul(1024);
+    let avail = mem_avail_kb.or(mem_free_kb)?.saturating_mul(1024);
+    Some((avail, total))
 }
 
 /// Compile-time exact architecture constants for DeepSeek-V4.1-Flash-1017.
@@ -489,6 +578,27 @@ mod tests {
     impl Drop for Cleanup {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn spark_gb10_and_qwen35_constants_are_consistent() {
+        assert_eq!(GB10_UUID, "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225");
+        assert_eq!(GB300_UUID, GB10_UUID);
+        assert_eq!((hw::SM_MAJOR, hw::SM_MINOR), (12, 1));
+        assert_eq!(hw::SM_COUNT, 48);
+        assert_eq!(hw::L2_CACHE_BYTES, 24 * 1024 * 1024);
+        assert_eq!(hw::MAX_OPTIN_SMEM_BYTES, 99 * 1024);
+        assert_eq!(hw::GRACE_CPU_CORES, 20);
+        assert_eq!(qwen35::NUM_TRUNK_LAYERS + qwen35::NUM_MTP_LAYERS, qwen35::NUM_TOTAL_BLOCKS);
+        assert_eq!(qwen35::VOCAB_SIZE, 248_320);
+        assert_eq!(qwen35::HIDDEN_SIZE, 5_120);
+        assert_eq!(qwen35::FFN_INTERMEDIATE_SIZE, 17_408);
+        assert_eq!(qwen35::CONTEXT_LENGTH, 262_144);
+        #[cfg(target_os = "linux")]
+        {
+            let (avail, total) = read_proc_meminfo_bytes().expect("/proc/meminfo on Linux");
+            assert!(total > 0 && avail <= total, "invalid /proc/meminfo: avail={avail} total={total}");
         }
     }
 

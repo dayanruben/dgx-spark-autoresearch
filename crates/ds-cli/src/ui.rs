@@ -270,8 +270,8 @@ fn phase_chip(label: &str) -> Option<&'static str> {
         Some("48 shards (475G)")
     } else if label.starts_with("Building Engram") {
         Some("Engram")
-    } else if label.contains("GB300") {
-        Some("GB300 SM103")
+    } else if label.contains("GB10") || label.contains("GB300") {
+        Some("GB10 SM121")
     } else if label.contains("mock") {
         Some("mock backend")
     } else if label.contains("embeddings") {
