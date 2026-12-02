@@ -63,12 +63,20 @@ struct SnapshotConfig {
 
 #[derive(Deserialize)]
 struct TextConfig {
+    dtype: String,
     hidden_size: usize,
     intermediate_size: usize,
     vocab_size: usize,
     num_hidden_layers: usize,
     max_position_embeddings: usize,
     layer_types: Vec<String>,
+    linear_conv_kernel_dim: usize,
+    linear_key_head_dim: usize,
+    linear_value_head_dim: usize,
+    linear_num_key_heads: usize,
+    linear_num_value_heads: usize,
+    mamba_ssm_dtype: String,
+    rms_norm_eps: f32,
 }
 
 #[derive(Deserialize)]
@@ -100,11 +108,19 @@ impl Qwen38Checkpoint {
             config.model_type == "qwen3_5"
                 && config.quantization_config.quant_method == "modelopt"
                 && config.quantization_config.quant_algo == "MIXED_PRECISION"
+                && text.dtype == "bfloat16"
                 && text.hidden_size == qwen35::HIDDEN_SIZE
                 && text.intermediate_size == qwen35::FFN_INTERMEDIATE_SIZE
                 && text.vocab_size == qwen35::VOCAB_SIZE
                 && text.num_hidden_layers == qwen35::NUM_TRUNK_LAYERS
                 && text.max_position_embeddings == qwen35::CONTEXT_LENGTH
+                && text.linear_conv_kernel_dim == qwen35::SSM_CONV_KERNEL
+                && text.linear_key_head_dim == qwen35::SSM_STATE_SIZE
+                && text.linear_value_head_dim == qwen35::SSM_STATE_SIZE
+                && text.linear_num_key_heads == qwen35::SSM_GROUP_COUNT
+                && text.linear_num_value_heads == qwen35::SSM_TIME_STEP_RANK
+                && text.mamba_ssm_dtype == "float32"
+                && text.rms_norm_eps.to_bits() == qwen35::RMS_NORM_EPS.to_bits()
                 && text.layer_types.len() == text.num_hidden_layers
                 && text.layer_types.iter().enumerate().all(|(layer, kind)| {
                     let expected = if (layer + 1).is_multiple_of(qwen35::FULL_ATTENTION_INTERVAL) {
@@ -123,6 +139,9 @@ impl Qwen38Checkpoint {
         };
         for layer in 0..text.num_hidden_layers {
             checkpoint.attention_projections(layer)?;
+            if text.layer_types[layer] == "linear_attention" {
+                checkpoint.gdn_weights(layer)?;
+            }
             for (projection, n, k) in [
                 ("gate_proj", text.intermediate_size, text.hidden_size),
                 ("up_proj", text.intermediate_size, text.hidden_size),
@@ -196,6 +215,16 @@ impl Qwen38Checkpoint {
 
     pub(crate) fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         self.store.tensor_bytes(name)
+    }
+
+    pub(crate) fn bf16_tensor(&self, name: &str, shape: &[usize]) -> Result<&[u8]> {
+        let tensor = self.tensor_meta(name, DType::BF16)?;
+        ensure!(
+            tensor.shape == shape,
+            "{name} has shape {:?}, expected {shape:?}",
+            tensor.shape
+        );
+        self.tensor_bytes(name)
     }
 
     pub(crate) fn scalar(&self, name: &str) -> Result<f32> {

@@ -1,5 +1,58 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 NVIDIA Gated DeltaNet decode cycle
+
+The native layer validates the convolution and recurrent parameters across
+all 48 Gated DeltaNet layers. Each decode row advances its own BF16 convolution
+history and FP32 recurrent matrix. The convolution rounds each tap product
+to BF16 before FP32 accumulation. The recurrent implementation uses aligned
+16-byte state transactions and preserves vLLM's reduction order and the BF16
+rounding before gated RMS normalization. It uses streaming stores when the
+recurrent working set reaches the GB10's 24 MiB L2 capacity.
+[Pinned vLLM recurrent kernel](https://github.com/vllm-project/vllm/blob/8e58ac22a/csrc/libtorch_stable/gdn/fused_gdn_decode_kernel.cu)
+
+Both implementations used checkpoint `dbb8f445`, the fixed GB10, CUDA
+13.0.88, and about 117 GiB available before the run. The reference used the
+NVIDIA Sync image `0.30.1rc1.dev565+g8e58ac22a.d20261002`, Triton causal
+convolution, and the fused CUDA Gated DeltaNet decode operator. Each step
+processed one token per row. Twelve interleaved GPU-event samples measured
+the complete convolution and recurrent update in captured CUDA graphs.
+The larger working sets rotated through independent, warmed states totalling
+48–96 MiB of recurrent state per implementation.
+
+| Rows | One state group native / vLLM (µs) | Larger working set native / vLLM (µs) |
+| --- | --- | --- |
+| 1 | 9.19 / 8.21 | 31.26 / 32.93 |
+| 4 | 60.12 / 55.02 | 104.15 / 119.82 |
+| 9 | 203.90 / 228.39 | 233.45 / 263.59 |
+| 16 | 415.15 / 466.26 | 437.89 / 466.61 |
+
+For the larger working sets, latency fell 5.1–13.1% across all four row counts.
+One-group latency with one row varied across runs. The four-row one-group
+case was slower in both retained comparisons. At 16 rows the larger set
+processed 96 MiB of logical state reads and writes per step at about 230 GB/s.
+Hardware counters for measured DRAM traffic and stalls remained unavailable.
+
+The real-weight checks used eight sequential layer-0 tokens with independent
+input sequences across rows. All 1,474,560 BF16 gated outputs and 23,592,960
+final FP32 state values matched bit for bit. Convolved values and convolution
+histories also matched. The Rust tests exercised single-slot reset, eager
+execution and CUDA graph replay. Strict Clippy, 21 library tests and all
+three real-weight test executables passed. PTXAS reported 18 registers for the
+convolution and 40 for both recurrent variants, with zero spills.
+The SM121a static audit covered 263 kernels across 11 translation units
+in `cycle-20261202-200311.json`.
+
+`scripts/capture_qwen38_layer0.py` reproduced the pinned vLLM fixtures from
+the model. `scripts/bench_qwen38_gdn.py` reproduced the comparisons. Raw
+measurements are in
+`results/autoresearch-qwen38-layer0-20261202/qwen38-gdn-confirmed.json`
+and `qwen38-gdn-integrated.json` in the same directory. The benchmark receipt
+is `cycle-20261202-200131.json` and the Rust receipt is
+`cycle-20261202-195809.json`. The measurements cover the stateful attention
+operation. Complete native decoder and same-checkpoint serving results remain
+open.
+
 ## 2026-12-02 NVIDIA NVFP4 feed-forward cycle
 
 The native feed-forward block merges gate and up weights at upload. Decode
@@ -140,6 +193,8 @@ vLLM image ran `nvidia/Qwen3.8-27B-NVFP4` at revision `dbb8f445`, with
 `z-lab/Qwen3.8-27B-DFlash2` at `50307d4c` and up to eight draft tokens.
 The JetBrains blend and its inactive Junie launcher were moved into a rollback
 archive. The archived Q5_K_M file matched the SHA-256 recorded before testing.
+The operator then authorized archive cleanup. A live check confirmed
+`~/.local/share/retired-models` was absent and the NVIDIA checkpoint was present.
 [NVIDIA Sync Model Launcher](https://docs.nvidia.com/sync/latest/models.html)
 
 Every workload used the same three fixed-history coding turns, 9,122 input tokens

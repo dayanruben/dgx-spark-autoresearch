@@ -15,11 +15,12 @@ fn main() {
     let kernels = compile(&nvcc, &cuda_inc, &out_dir, "qwen35_kernels");
     let nvfp4 = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_nvfp4");
     let fp8 = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_fp8");
+    let gdn = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_gdn");
     let lib_path = out_dir.join("libqwen35_kernels.a");
     let ar_status = Command::new("ar")
         .arg("crs")
         .arg(&lib_path)
-        .args([kernels, nvfp4, fp8])
+        .args([kernels, nvfp4, fp8, gdn])
         .status()
         .expect("failed to invoke ar");
     assert!(

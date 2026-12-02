@@ -4,6 +4,7 @@
 pub mod cuda;
 pub mod engine;
 pub mod fp8;
+pub mod gdn;
 pub mod gguf;
 pub mod nvfp4;
 pub mod server;
