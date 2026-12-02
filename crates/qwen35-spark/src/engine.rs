@@ -20,13 +20,14 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::cuda::{
     FullAttnRopeParams, Q35Buf, Q35Device, Q35Graph, Q35Stream, argmax_row_f32,
-    causal_conv1d_silu_f32, causal_conv1d_silu_row_f32, embed_q5k_f32, gated_delta_net_packed_f32,
-    gated_delta_net_packed_row_f32, gated_rmsnorm_silu_f32, gated_rmsnorm_silu_q8_1_f32,
-    gdn_prep_packed_f32, gemm_q5k_f32, gemm_q6k_f32, gemv_q5k_gate_up_swiglu, gemv_q5k_q8_1,
-    gemv_q6k_q8_1, gqa_attn_decode_f32, gqa_attn_decode_row_f32, gqa_attn_prefill_f32, q8_1_bytes,
+    causal_conv1d_silu_f32, causal_conv1d_silu_row_f32, embed_q5k_f32, f32_to_bf16,
+    gated_delta_net_packed_f32, gated_delta_net_packed_row_f32, gated_rmsnorm_silu_f32,
+    gated_rmsnorm_silu_q8_1_f32, gdn_prep_packed_f32, gemm_q5k_bf16_in, gemm_q5k_f32,
+    gemm_q6k_bf16_in, gemm_q6k_f32, gemv_q5k_gate_up_swiglu, gemv_q5k_q8_1, gemv_q6k_q8_1,
+    gqa_attn_decode_f32, gqa_attn_decode_row_f32, gqa_attn_prefill_f32, q8_1_bytes,
     quantize_q8_1, release_upload_staging, residual_add_inplace_f32, residual_add_rmsnorm_q8_1_f32,
     rmsnorm_f32, rmsnorm_q8_1_f32, sample_top_k_p_row_f32, split_q_gate_norm_rope_f32,
-    split_q_gate_norm_rope_row_f32, swiglu_f32,
+    split_q_gate_norm_rope_row_f32, swiglu_to_bf16,
 };
 use crate::gguf::{GgmlType, GgufFile, Qwen35Config};
 use crate::tokenizer::Qwen35Tokenizer;
@@ -246,6 +247,31 @@ impl QuantWeight {
             GgmlType::Q5_K => gemm_q5k_f32(&self.buf, input, output, scratch, m, n, k, stream),
             GgmlType::Q6_K => gemm_q6k_f32(&self.buf, input, output, scratch, m, n, k, stream),
             other => bail!("unsupported quant type {other:?} in gemm_f32"),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "BF16-input GEMM takes BF16 activations, output, weight scratch, dims, and CUDA stream"
+    )]
+    fn gemm_bf16_in(
+        &self,
+        x_bf16: &Q35Buf<u16>,
+        output: &mut Q35Buf<f32>,
+        w_scratch: &mut Q35Buf<u8>,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        match self.qtype {
+            GgmlType::Q5_K => {
+                gemm_q5k_bf16_in(&self.buf, x_bf16, output, w_scratch, m, n, k, stream)
+            }
+            GgmlType::Q6_K => {
+                gemm_q6k_bf16_in(&self.buf, x_bf16, output, w_scratch, m, n, k, stream)
+            }
+            other => bail!("unsupported quant type {other:?} in gemm_bf16_in"),
         }
     }
 }
@@ -618,6 +644,7 @@ struct ScratchWorkspace {
     last_hidden: Q35Buf<f32>,
     q8_buf: Q35Buf<u8>,
     gemm_scratch: Q35Buf<u8>,
+    x_bf16: Q35Buf<u16>,
     // GDN intermediates
     qkv_buf: Q35Buf<f32>,
     conv_out: Q35Buf<f32>,
@@ -639,7 +666,6 @@ struct ScratchWorkspace {
     proj_out: Q35Buf<f32>,
     ffn_gate: Q35Buf<f32>,
     ffn_up: Q35Buf<f32>,
-    ffn_act: Q35Buf<f32>,
     logits: Q35Buf<f32>,
 }
 
@@ -652,7 +678,7 @@ impl ScratchWorkspace {
         let kv_dim = cfg.head_count_kv * cfg.key_length;
         let max_q8_k = ffn.max(d).max(cfg.ssm_inner_size).max(q_dim);
         let q8_bytes = q8_1_bytes(MAX_DECODE_BATCH, max_q8_k)?;
-        // 192 MiB comfortably holds x_bf16[2048, 17408] (68 MiB) + L2-resident 8 MiB w_bf16 tiles
+        // 192 MiB holds full dequantized BF16 weights up to FFN [17408, 5120] (170 MiB) in 1 call
         let gemm_scratch_bytes = 192 * 1024 * 1024;
 
         Ok(Self {
@@ -663,6 +689,7 @@ impl ScratchWorkspace {
             last_hidden: Q35Buf::<f32>::alloc(d)?,
             q8_buf: Q35Buf::<u8>::alloc(q8_bytes)?,
             gemm_scratch: Q35Buf::<u8>::alloc(gemm_scratch_bytes)?,
+            x_bf16: Q35Buf::<u16>::alloc(max_chunk * ffn)?,
             qkv_buf: Q35Buf::<f32>::alloc(max_chunk * conv_dim)?,
             conv_out: Q35Buf::<f32>::alloc(max_chunk * conv_dim)?,
             z_buf: Q35Buf::<f32>::alloc(max_chunk * cfg.ssm_inner_size)?,
@@ -681,7 +708,6 @@ impl ScratchWorkspace {
             proj_out: Q35Buf::<f32>::alloc(max_chunk * d)?,
             ffn_gate: Q35Buf::<f32>::alloc(max_chunk * ffn)?,
             ffn_up: Q35Buf::<f32>::alloc(max_chunk * ffn)?,
-            ffn_act: Q35Buf::<f32>::alloc(max_chunk * ffn)?,
             logits: Q35Buf::<f32>::alloc(MAX_DECODE_BATCH * cfg.vocab_size)?,
         })
     }
@@ -1006,8 +1032,9 @@ impl Qwen35Engine {
                             &self.stream,
                         )?;
                     } else {
-                        gdn.attn_qkv.gemm_f32(
-                            &self.scratch.norm_buf,
+                        f32_to_bf16(&self.scratch.norm_buf, &mut self.scratch.x_bf16, m * d, &self.stream)?;
+                        gdn.attn_qkv.gemm_bf16_in(
+                            &self.scratch.x_bf16,
                             &mut self.scratch.qkv_buf,
                             &mut self.scratch.gemm_scratch,
                             m,
@@ -1015,8 +1042,8 @@ impl Qwen35Engine {
                             d,
                             &self.stream,
                         )?;
-                        gdn.attn_gate.gemm_f32(
-                            &self.scratch.norm_buf,
+                        gdn.attn_gate.gemm_bf16_in(
+                            &self.scratch.x_bf16,
                             &mut self.scratch.z_buf,
                             &mut self.scratch.gemm_scratch,
                             m,
@@ -1024,8 +1051,8 @@ impl Qwen35Engine {
                             d,
                             &self.stream,
                         )?;
-                        gdn.ssm_alpha.gemm_f32(
-                            &self.scratch.norm_buf,
+                        gdn.ssm_alpha.gemm_bf16_in(
+                            &self.scratch.x_bf16,
                             &mut self.scratch.alpha_raw,
                             &mut self.scratch.gemm_scratch,
                             m,
@@ -1033,8 +1060,8 @@ impl Qwen35Engine {
                             d,
                             &self.stream,
                         )?;
-                        gdn.ssm_beta.gemm_f32(
-                            &self.scratch.norm_buf,
+                        gdn.ssm_beta.gemm_bf16_in(
+                            &self.scratch.x_bf16,
                             &mut self.scratch.beta_raw,
                             &mut self.scratch.gemm_scratch,
                             m,
@@ -1135,8 +1162,9 @@ impl Qwen35Engine {
                             &self.stream,
                         )?;
                     } else {
-                        fa.q_proj.gemm_f32(
-                            &self.scratch.norm_buf,
+                        f32_to_bf16(&self.scratch.norm_buf, &mut self.scratch.x_bf16, m * d, &self.stream)?;
+                        fa.q_proj.gemm_bf16_in(
+                            &self.scratch.x_bf16,
                             &mut self.scratch.q_gate_full,
                             &mut self.scratch.gemm_scratch,
                             m,
@@ -1144,8 +1172,8 @@ impl Qwen35Engine {
                             d,
                             &self.stream,
                         )?;
-                        fa.k_proj.gemm_f32(
-                            &self.scratch.norm_buf,
+                        fa.k_proj.gemm_bf16_in(
+                            &self.scratch.x_bf16,
                             &mut self.scratch.k_proj,
                             &mut self.scratch.gemm_scratch,
                             m,
@@ -1153,8 +1181,8 @@ impl Qwen35Engine {
                             d,
                             &self.stream,
                         )?;
-                        fa.v_proj.gemm_f32(
-                            &self.scratch.norm_buf,
+                        fa.v_proj.gemm_bf16_in(
+                            &self.scratch.x_bf16,
                             &mut self.scratch.v_proj,
                             &mut self.scratch.gemm_scratch,
                             m,
@@ -1255,8 +1283,9 @@ impl Qwen35Engine {
                     &self.stream,
                 )?;
             } else {
-                layer.ffn_gate.gemm_f32(
-                    &self.scratch.norm_buf,
+                f32_to_bf16(&self.scratch.norm_buf, &mut self.scratch.x_bf16, m * d, &self.stream)?;
+                layer.ffn_gate.gemm_bf16_in(
+                    &self.scratch.x_bf16,
                     &mut self.scratch.ffn_gate,
                     &mut self.scratch.gemm_scratch,
                     m,
@@ -1264,8 +1293,8 @@ impl Qwen35Engine {
                     d,
                     &self.stream,
                 )?;
-                layer.ffn_up.gemm_f32(
-                    &self.scratch.norm_buf,
+                layer.ffn_up.gemm_bf16_in(
+                    &self.scratch.x_bf16,
                     &mut self.scratch.ffn_up,
                     &mut self.scratch.gemm_scratch,
                     m,
@@ -1273,15 +1302,15 @@ impl Qwen35Engine {
                     d,
                     &self.stream,
                 )?;
-                swiglu_f32(
+                swiglu_to_bf16(
                     &self.scratch.ffn_gate,
                     &self.scratch.ffn_up,
-                    &mut self.scratch.ffn_act,
+                    &mut self.scratch.x_bf16,
                     m * ffn,
                     &self.stream,
                 )?;
-                layer.ffn_down.gemm_f32(
-                    &self.scratch.ffn_act,
+                layer.ffn_down.gemm_bf16_in(
+                    &self.scratch.x_bf16,
                     &mut self.scratch.proj_out,
                     &mut self.scratch.gemm_scratch,
                     m,

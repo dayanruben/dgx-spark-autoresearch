@@ -129,6 +129,37 @@ int qwen35_cublaslt_bf16_gemm_f32(
     int k,
     qwen35_stream_t stream);
 
+// Pre-converted BF16 activation GEMM helpers for prefill (reuse x_bf16 across projections).
+int qwen35_gemm_q5k_bf16_in(
+    const void* w_q5k,
+    const uint16_t* x_bf16,
+    float* y_f32,
+    void* w_scratch,
+    size_t w_scratch_bytes,
+    int m,
+    int n,
+    int k,
+    qwen35_stream_t stream);
+
+int qwen35_gemm_q6k_bf16_in(
+    const void* w_q6k,
+    const uint16_t* x_bf16,
+    float* y_f32,
+    void* w_scratch,
+    size_t w_scratch_bytes,
+    int m,
+    int n,
+    int k,
+    qwen35_stream_t stream);
+
+// Fused SwiGLU + BF16 conversion for FFN prefill: out_bf16[i] = bf16(silu(gate[i]) * up[i]).
+int qwen35_swiglu_to_bf16(
+    const float* gate,
+    const float* up,
+    uint16_t* out_bf16,
+    int n_elems,
+    qwen35_stream_t stream);
+
 // Unified Q5_K linear projection:
 //   - m <= 4: quantizes x -> Q8_1_F32 in scratch and launches SM121 __dp4a GEMV.
 //   - m >  4: converts x -> BF16, dequantizes W -> BF16 (tiled across N if needed) + cuBLASLt.
