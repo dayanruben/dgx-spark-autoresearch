@@ -4,7 +4,7 @@ Measured on NVIDIA DGX Spark GB10 (`GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225`,
 SM 12.1 / `sm_121a`, 128 GiB nominal / ~121.7 GiB OS-visible LPDDR5X) at
 Milestone 2E revision `e001edb` with Rust 1.100.0, CUDA 13.0.88, and the
 installed `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` checkpoint (`262,144` native
-context per slot). Reference baseline: `/home/slx-dgx/src/llama.cpp` revision
+context per slot). Reference baseline: `llama.cpp` (`llama-server`) revision
 `f3586e6` with `--spec-type draft-mtp --spec-draft-n-max 3`. All test and
 benchmark cycles ran within `<= 300s` via `./scripts/run_test_cycle.sh`.
 
@@ -67,11 +67,12 @@ Probabilistic coding-agent workload (`thinking=low`, `temperature=0.6`,
 Matched `temperature=1.0`, `reasoning_effort=low`, `max_tokens=2048`, `timeout=180`:
 
 - `ds serve` (`e001edb`): **8/12 (`66.7% ± 14.2%`)**, `0` errors / retries / truncations,
-  `3m 52s` LightEval wall (`249.76 s` cycle wall), `qwen35_decode_tps=33.35 tok/s`
+  `3m 52s` LightEval wall (`249.76 s` cycle wall), `8,451` output tokens
+  (`36.4 tok/s` agg, `9.1 tok/s/stream`), server `qwen35_decode_tps=33.35 tok/s`
   (`8.34 tok/s/stream`), `71.7%` MTP acceptance (`5,786/8,074`), `qwen35_boot_ms=4452.15`.
 - `llama-server` MTP (`f3586e6`): **9/12 (`75.0% ± 13.1%`)**, `0` errors / retries /
-  truncations, `1m 49s` LightEval wall (`120.43 s` cycle wall, `~54.4 tok/s` agg),
-  accuracy difference within `1σ`.
+  truncations, `1m 49s` LightEval wall (`120.43 s` cycle wall), `5,927` output
+  tokens (`54.4 tok/s` agg, `13.6 tok/s/stream`), accuracy difference within `1σ`.
 
 ## Limitations & Host State
 

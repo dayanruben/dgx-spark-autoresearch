@@ -14,7 +14,7 @@ model quality, or serving functionality.
 
 Measured head-to-head on this NVIDIA DGX Spark GB10 (`Qwen3.8-3.6-27B-blend-Q5_K_M.gguf`,
 stored Q5_K/Q6_K/F32 weights, FP16 KV cache, `262,144` native context per slot)
-against `/home/slx-dgx/src/llama.cpp` (`f3586e6`, `--spec-type draft-mtp --spec-draft-n-max 3`)
+against `llama.cpp` (`llama-server` `f3586e6`, `--spec-type draft-mtp --spec-draft-n-max 3`)
 on the in-memory Pi SDK + `just-bash` coding-agent benchmark (`benchmarks/pi-coding-bench`,
 `thinking=low`, `temperature=0.6`, `top_p=0.95`, `260 s` cap), the 3-turn shared-prefix
 coding benchmark (`scripts/bench_qwen_match.py`, ~9.1k prompt prefix, `max_tokens=96`),
@@ -35,7 +35,7 @@ and LightEval `MMLU-Pro` (`ds_mmlu_pro_200`, `C=4`, `0:12` slice):
 | **Coding Agent `C=4` Aggregate** | **19.25 tok/s** (`4 × 262k` ctx) | 13.75 tok/s (`4 × 65k` ctx) | **1.40× (+40.0%) faster** |
 | **Coding Agent `C=1` E2E** | 9.37–9.50 tok/s | **10.67 tok/s** (`6.96` no-MTP) | **1.35× vs no-MTP; 89% of MTP** |
 | **MMLU-Pro (`C=4`, `0:12` slice)** | 66.7% (`8/12 ± 14.2%`, `0` errors) | **75.0%** (`9/12 ± 13.1%`, `0` errors) | **Within 1σ** |
-| **MMLU-Pro `C=4` Throughput** | 33.35 tok/s agg (`8.34 tok/s/stream`) | **~54.4 tok/s** agg (`13.6 tok/s/stream`) | Batched `B=4` MTP (`71.7%` acc, `0` retries) |
+| **MMLU-Pro `C=4` Throughput** | 36.4 tok/s agg (`9.1 tok/s/stream`; `33.35` `/metrics`) | **54.4 tok/s** agg (`13.6 tok/s/stream`) | Batched `B=4` MTP (`71.7%` acc, `0` retries) |
 
 *Scope notes: Both `pi-coding-bench` runs exited on the `260 s` timeout before the hidden grader passed (`0/1` hidden export check); `ds serve` ran `4 × 262,144` full native context slots while `llama-server` ran `--parallel 4 -c 262144` (`65,536` tokens/slot) for `C=4`; greedy arithmetic (`17 * 23` → `391`) decodes at `30.09 tok/s` via `ds query`.*
 
@@ -53,8 +53,8 @@ and LightEval `MMLU-Pro` (`ds_mmlu_pro_200`, `C=4`, `0:12` slice):
 
 ## Scope
 
-- **Rust + native SM121 CUDA**, specialized for ARMv9 Grace/GB10 (`sm_121a`).
-  Portability is not a goal.
+- **Rust + native SM121 CUDA**, specialized for NVIDIA DGX Spark GB10 (20 ARMv9
+  Cortex-X925/A725 cores + Blackwell SM 12.1 / `sm_121a`). Portability is not a goal.
 - **Unified LPDDR5X memory discipline**: size GGUF weights, full-context FP16 KV
   slots, GDN/conv state, scratch buffers, and hybrid prefix snapshots explicitly
   within the host's ~121.7 GiB OS-visible memory budget using `/proc/meminfo`
@@ -154,7 +154,7 @@ and checkpoint metadata. Do not copy weights into the repository.
 | Provider / Model | Fixed symlink | Expected weights / contents |
 | --- | --- | --- |
 | Qwen3.8-3.6-27B-blend (experimental) | `models/qwen38-blend` | `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` |
-| DeepSeek-V4.1-Flash-1017 | `models/deepseek-4.1-flash-1017` | Upstream Station target (475.24 GiB > GB10 RAM) |
+| DeepSeek-V4.1-Flash-1017 | `models/deepseek-4.1-flash-1017` | 475.24 GiB checkpoint; exceeds GB10's 121.7 GiB unified memory (retained for schema/mock tests) |
 | LiquidAI/d1-3B | `models/d1-3b` | `32,768`-token decision sidecar checkpoint |
 | Qwen3-Embedding-8B | `models/qwen3-embedding-8b` | Embedding checkpoint |
 
@@ -228,10 +228,12 @@ keep every individual cycle capped at `<= 300s` via `./scripts/run_test_cycle.sh
 | `just bench-mmlu-full [url]` | Run full `200/200` stratified MMLU-Pro across 4× `<=300s` slices at `C = 4` |
 | `just bench-terminal [url]` | Run 12 Terminal-Bench trials (`3 × C=4` bounded batches `<=300s`) |
 
-`query`, `chat`, `exec`, and `pi` reuse a healthy server on `localhost:8002` by
-default. Use `--local` (alias `--self`) to force a private session-only engine
-or `--url` to require a specific endpoint (an unavailable explicit `--url` fails
-before any local allocation). `--url` and `--local` are mutually exclusive.
+`query`, `chat`, `exec`, and `pi` reuse a healthy `ds serve --engine qwen35`
+endpoint on `localhost:8002` by default. Pass `--engine qwen35` when using
+`--local` (alias `--self`) to force a private in-process DGX Spark GB10 engine,
+or use `--url` to require a specific endpoint (an unavailable explicit `--url`
+fails before any local allocation). `--url` and `--local` are mutually
+exclusive.
 
 ### HTTP interface
 
@@ -248,9 +250,9 @@ context (`clamp_max_tokens_to_window(requested, prompt_tokens, 262_144)`): an
 omitted `max_output_tokens` uses the full remaining window `262_144 - prompt_tokens`,
 larger explicit budgets clamp to that limit, and prompts meeting or exceeding
 `262,144` tokens fail explicitly with `400 Bad Request` (`context_length_exceeded`).
-On the `ds-engine` upstream path, `available_output_tokens` clamps to the same
-full window (`1,048,576 - prompt_tokens`). Mock has no KV buffers and is bounded
-only by its scripted output.
+The inherited `ds-engine` DeepSeek path uses `available_output_tokens`
+(`1,048,576 - prompt_tokens`), and `mock` has no KV buffers and is bounded only
+by its scripted output.
 
 ### Zero-to-Pi bootstrap
 
@@ -283,8 +285,8 @@ just test-conform
 | Spec | Subsystem verified |
 | --- | --- |
 | `specs/Qwen35MtpScheduler.tla` | Qwen3.5 hybrid multi-slot scheduler, `B=1` `blk.64` MTP rollback sync, `B=2..4` batched decode desync, prefix snapshot coherence |
-| `specs/Gb300Engine.tla` | Upstream GB300 ATS HBM/Grace KV overflow, cold-stage bank ring, async prefill/decode flush, Engram spin (+ liveness) |
-| `specs/ExpertHotSwap.tla` | Upstream dynamic HBM ↔ Grace UVA expert residency, pointer-patch-before-DMA, lazy spare UVA packing (+ liveness) |
+| `specs/Gb300Engine.tla` | Engine KV/staging buffer ring, async prefill/decode flush (+ liveness; inherited upstream spec retained in `verify_specs.sh`; DGX Spark is single-GPU unified-memory GB10) |
+| `specs/ExpertHotSwap.tla` | Dynamic expert table pointer-patch-before-DMA ordering (+ liveness; inherited upstream spec retained in `verify_specs.sh`; DGX Spark is single-GPU unified-memory GB10) |
 | `specs/SchedulerLane.tla` | Continuous-batching prefill/decode lane fairness, KV decode reservations, DSpark sync soundness |
 | `specs/IdleWarmup.tla` | Post-boot deferred CUDA Graph warmup queue, immediate incoming-request preemption, slot-0 reset (+ liveness) |
 | `specs/KvCachePool.tla` | `PagedKvAllocator`, O(1) `IntrusiveFreeList`, refcounted prefix sharing, LRU eviction & hash unindexing |
@@ -297,8 +299,8 @@ just test-conform
 | `specs/VisionCache.tla` | `VisionScratchArena` exclusivity and bounded LRU image cache refcounting |
 | `specs/StreamPrinter.tla` | CLI incremental `<think>` rail & answer rendering state machine |
 | `specs/DecisionEndpoint.tla` | `d1-decision` `/v1/decisions` admission & bounded concurrency (+ liveness) |
-| `specs/D1Sidecar.tla` | Lazy `ds-d1` sidecar spawn, strict GPU isolation, idle VRAM unload (+ liveness) |
-| `specs/RtxSidecarMux.tla` | Mutually-exclusive `ds-d1` ↔ `ds-embed` sidecar swap mux (+ liveness) |
+| `specs/D1Sidecar.tla` | Lazy `ds-d1` sidecar spawn, strict GPU isolation, idle VRAM unload (+ liveness; inherited upstream spec retained in `verify_specs.sh`; DGX Spark is single-GPU unified-memory GB10) |
+| `specs/RtxSidecarMux.tla` | Mutually-exclusive `ds-d1` ↔ `ds-embed` sidecar swap mux (+ liveness; inherited upstream spec retained in `verify_specs.sh`; DGX Spark is single-GPU unified-memory GB10) |
 
 *Scope note: TLA+ covers finite-state protocol and concurrency invariants;
 numerical kernel parity and full-scale model quality are gated separately by
@@ -313,7 +315,7 @@ LLM inference engineering, start in this order:
 2. **SM121a Blackwell kernels:** [crates/qwen35-spark/csrc/qwen35_kernels.cu](crates/qwen35-spark/csrc/qwen35_kernels.cu) (`Q5_K`/`Q6_K` `Q8_1` GEMV, fused Gate+Up+SwiGLU, `M_TILE=8` multi-row GEMV, `cuBLASLt` BF16 L2-tiled GEMM, `mma.sync` `HMMA` prefill GQA, packed GDN recurrence, 2-pass SMEM-filtered top-k) and `scripts/sm121_static_audit.ts`.
 3. **Engine, prefix cache & MTP speculative decoding:** [crates/qwen35-spark/src/engine.rs](crates/qwen35-spark/src/engine.rs) and [crates/qwen35-spark/src/cuda.rs](crates/qwen35-spark/src/cuda.rs) — CUDA Graph capture (`B=1` trunk, draft, 4-tok verify), batched `B=2..=4` 16-token MTP verification + exact GDN rollback, lazy-on-eviction `PrefixSnapshot`, and prefill checkpoints.
 4. **Prompt encoding & API server:** [crates/qwen35-spark/src/tokenizer.rs](crates/qwen35-spark/src/tokenizer.rs) (`preserve_order` tool-call serialization, zero-Jinja ChatML formatter, streaming `<think>`/`<tool_call>` parser) and [crates/qwen35-spark/src/server.rs](crates/qwen35-spark/src/server.rs).
-5. **Formal models & autoresearch receipts:** [specs/README.md](specs/README.md), [results/latest.md](results/latest.md), and [docs/knowledge/autoresearch-history.md](docs/knowledge/autoresearch-history.md).
+5. **Formal models & autoresearch receipts:** [specs/README.md](specs/README.md), [results/latest.md](results/latest.md), and [docs/knowledge/README.md](docs/knowledge/README.md).
 
 ## Autoresearch workflow
 
@@ -344,11 +346,11 @@ full-model inference results. Missing measurements are not passes or zeroes.
 | `crates/d1-decision` | Native `LiquidAI/d1-3B` `/v1/decisions` sidecar engine (`32,768`-token decision exception) |
 | `crates/qwen3-embed` | Native `Qwen3-Embedding-8B` `/v1/embeddings` engine |
 | `crates/ds-arena` | Allocation arenas and reusable buffers |
-| `crates/ds-config` | Fixed model configuration and GB10/upstream hardware constants |
+| `crates/ds-config` | Fixed DGX Spark GB10 hardware constants and model configurations |
 | `crates/ds-weights` | Safetensors loading and tiered weight residency |
 | `crates/ds-engram` | DeepSeek-specific CPU Engram lookup |
 | `crates/ds-cuda` | Shared CUDA device guards, arenas, and pinned memory |
-| `crates/ds-engine` | Upstream multi-slot scheduling, KV cache, structured output, and vision cache |
+| `crates/ds-engine` | Inherited DeepSeek engine, scheduler, KV cache, structured output, and vision cache |
 | `crates/ds-frontend` | Tokenization, prompt formatting, and streaming output parsing |
 | `crates/ds-server` | Shared OpenAI `/v1/responses` & `/v1/chat/completions` SSE FSM and server infrastructure |
 | `crates/ds-cli` | `ds` serve, query, chat, exec, and Pi commands |
