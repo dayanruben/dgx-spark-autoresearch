@@ -1,5 +1,57 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 autoresearch cycle
+
+The NVIDIA Sync deployment is the retained Qwen provider on the GB10. Its pinned
+vLLM image ran `nvidia/Qwen3.8-27B-NVFP4` at revision `dbb8f445`, with
+`z-lab/Qwen3.8-27B-DFlash2` at `50307d4c` and up to eight draft tokens.
+The JetBrains blend and its inactive Junie launcher were moved into a rollback
+archive. The archived Q5_K_M file matched the SHA-256 recorded before testing.
+[NVIDIA Sync Model Launcher](https://docs.nvidia.com/sync/latest/models.html)
+
+Every workload used the same three fixed-history coding turns, 9,122 input tokens
+on turn one, greedy sampling with seed 42, and up to 96 output tokens per turn.
+C=1 and C=4 used distinct prefixes. Both GGUF engines used the identical Q5_K_M
+checkpoint with MTP, FP16 KV and four 262,144-token slots. The NVIDIA recipe
+used its own NVFP4 checkpoint, FP8 KV and DFlash2, with eight admitted sequences,
+a 262,144-token request limit and 1,348,169 tokens of reported shared KV capacity.
+Its vLLM version was `0.30.1rc1.dev565+g8e58ac22a.d20261002`.
+
+| Deployment | C=1 end-to-end tok/s | C=4 aggregate end-to-end tok/s | C=4 per-stream tok/s | C=1 first-turn TTFT | C=1 warm TTFT p50 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NVIDIA Sync vLLM, NVFP4 | **14.30** | **27.67** | **6.82–7.13** | **6.78 s** | 1.41 s |
+| Native `ds serve` `ca954e9`, JetBrains Q5_K_M | 9.47 | 19.33 | 4.79–5.01 | 11.24 s | 0.61 s |
+| llama.cpp `f3586e6`, JetBrains Q5_K_M | 10.62 | 12.81 | 3.21–3.47 | 10.80 s | **0.49 s** |
+
+The NVIDIA deployment produced 51% more end-to-end tokens per second at C=1
+and 43% more at C=4 than the native GGUF engine. The native engine was 51%
+faster than llama.cpp on the matched four-stream GGUF workload. For C=4, the
+median first-turn SSE chunk-gap p95 was 158 ms on NVIDIA, 381 ms on native, and
+1,037 ms on llama.cpp. A chunk can contain multiple speculative tokens.
+
+The NVIDIA recipe ran in an isolated loopback container. It reached health
+385 seconds after launch, after a bounded readiness cycle expired during
+first-use compilation and graph capture. Each workload ran in its own cycle.
+`/v1/models` listed the expected model and context limit. Streaming
+`/v1/responses` returned `391` with a completed event, and a Chat Completions tool
+call returned the same value as an integer argument. The benchmark container
+was removed afterward and the GPU reported zero compute processes. The saved
+Sync deployment's status verification returned `cannot_verify`.
+
+The native experiment restricted MTP prefill catch-up and accepted-draft cache
+refresh to the K/V writes consumed by future drafts. All 15 response hashes
+matched the baseline. End-to-end throughput changed from 9.47 to 9.50 tok/s
+at C=1 and from 19.33 to 19.36 tok/s at C=4. The change was discarded because
+the single-run deltas below 0.4% did not demonstrate a repeatable gain. The
+Nsight trace contained no CUDA kernel timings. The native engine's NVIDIA NVFP4
+execution and the 500,000-token generative qualification remain open.
+
+The benchmark client accepts `--model` and records digests of the matched
+request and streamed output. Local run receipts and metrics are in
+`results/autoresearch-20261202/`. The previous milestone is retained below.
+
+## Milestone 2E
+
 Measured on NVIDIA DGX Spark GB10 (`GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225`,
 SM 12.1 / `sm_121a`, 128 GiB nominal / ~121.7 GiB OS-visible LPDDR5X) at
 Milestone 2E revision `e001edb` with Rust 1.100.0, CUDA 13.0.88, and the
