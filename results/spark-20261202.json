@@ -1,0 +1,2796 @@
+{
+  "date": "2026-12-02",
+  "host": "spark-slx",
+  "hardware": {
+    "gpu": "NVIDIA GB10",
+    "architecture": "sm_121a",
+    "gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+    "os_visible_unified_ram_gib": 121.69,
+    "rust": "1.100.0",
+    "cuda": "13.0.88",
+    "qwen_blend_service_after": "inactive",
+    "vllm_current_service_after": "inactive",
+    "compute_processes_after": []
+  },
+  "checkpoint": {
+    "name": "Qwen3.8-3.6-27B-blend-Q5_K_M.gguf",
+    "symlink": "models/qwen38-blend",
+    "bytes": 19535701984,
+    "sha256": "d095b2807e5b120b57caf6a6c4bfeddf17f3ebf605279a64fe3a0fcb98722ba0",
+    "native_weight_types": [
+      "Q5_K",
+      "Q6_K",
+      "F32"
+    ],
+    "native_context_tokens": 262144
+  },
+  "native": {
+    "benchmarked_revision": "80f357798ae1d08e7a88362fd99212db1846109c",
+    "final_code_revision": "3d05e3b75ed70a6c9e858534af4706e596fc9b4a",
+    "ds_sha256_identical_before_and_after_final_lint_only_change": "a3d4ed49d543ec7aa4d061b8df7663a1924687bac6aab29d57f5b46f1c208147",
+    "allocated_slots": 4,
+    "allocated_tokens_per_slot_including_generation": 262144,
+    "kv_format": "FP16",
+    "kv_bytes_per_full_context_slot": 17179869184,
+    "prefix_snapshot_budget_bytes": 4294967296,
+    "scratch_budget_bytes": 2147483648,
+    "runtime_headroom_budget_bytes": 8589934592,
+    "full_context_output_validation": "not run",
+    "broad_reference_quality_validation": "not run"
+  },
+  "reference": {
+    "llama_cpp_revision": "f3586e66bc916d672773d4a6505513ba91a3595c",
+    "total_context_tokens": 131072,
+    "mtp_max_draft_tokens": 3
+  },
+  "validations": {
+    "workspace_tests_passed": 114,
+    "ds_cuda_tests_passed": 8,
+    "existing_formal_configurations_passed": 22,
+    "expected_broken_mutations_detected": 26,
+    "qwen_strict_clippy": "pass",
+    "sm121_static_audit": {
+      "translation_units": 8,
+      "entry_kernels": 243,
+      "total_entry_kernels_with_spills": 8,
+      "qwen_entry_kernels": 34,
+      "qwen_entry_kernels_with_spills": 0,
+      "lineinfo_sass_differences": 0,
+      "dynamic_stall_and_bandwidth_counters": "not measured in these cycles"
+    },
+    "live_api": {
+      "model_ids": [
+        "Qwen3.8-3.6-27B-blend",
+        "current"
+      ],
+      "responses_math": "391",
+      "responses_sse_events": [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.delta",
+        "response.output_text.delta",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.completed"
+      ],
+      "prime_64_output": "```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    if n == 2:\n        return True\n    if n % 2 == 0:\n        return False\n    for i in range(3, int(n**0.5) +",
+      "reasoning_sse": "response.completed",
+      "tool_roundtrip": {
+        "arguments": {
+          "path": "src/main.py"
+        },
+        "response": "CEDAR-7830"
+      },
+      "over_context": 400
+    },
+    "live_retrieval": {
+      "expected": "CYPRESS-8429-GOLD",
+      "observed": "CYPRESS-8429-GOLD",
+      "match": true,
+      "elapsed_s": 51.54531555100402,
+      "usage": {
+        "input_tokens": 17478,
+        "output_tokens": 10,
+        "total_tokens": 17488,
+        "input_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "prompt_n": 17478,
+        "prompt_ms": 50325.482522,
+        "prompt_per_second": 347.2992035865611,
+        "predicted_n": 10,
+        "predicted_ms": 1202.055715,
+        "predicted_per_second": 8.31908194870984,
+        "cache_n": 0
+      }
+    }
+  },
+  "matched_benchmarks": [
+    {
+      "label": "mtp",
+      "concurrency": 1,
+      "turns_per_stream": 3,
+      "max_output_tokens_per_turn": 96,
+      "temperature": 0,
+      "elapsed_s": 20.72234011900582,
+      "aggregate_end_to_end_tps": 10.327018993560795,
+      "mem_available_before_bytes": 93319643136,
+      "mem_available_after_bytes": 91883089920,
+      "streams": [
+        {
+          "stream": 0,
+          "turns": [
+            {
+              "elapsed_s": 15.152096016005089,
+              "ttft_ms": 11106.93872000411,
+              "sse_chunk_gap_ms_mean": 42.57904808419928,
+              "sse_chunk_gap_ms_p50": 0.036527999327518046,
+              "sse_chunk_gap_ms_p95": 125.8442370017292,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 0,
+              "server_timings": {
+                "cache_n": 0,
+                "prompt_n": 9122,
+                "prompt_ms": 11074.529,
+                "prompt_per_token_ms": 1.2140461521596142,
+                "prompt_per_second": 823.6919150241062,
+                "predicted_n": 96,
+                "predicted_ms": 4044.404,
+                "predicted_per_token_ms": 42.57267368421053,
+                "predicted_per_second": 23.489245881469802,
+                "draft_n": 94,
+                "draft_n_accepted": 63
+              },
+              "end_to_end_tps": 6.335757105722908,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 3.718080013997678,
+              "ttft_ms": 478.7675730040064,
+              "sse_chunk_gap_ms_mean": 36.22773798836766,
+              "sse_chunk_gap_ms_p50": 0.035296001442475244,
+              "sse_chunk_gap_ms_p95": 125.9309730012319,
+              "output_tokens": 88,
+              "input_tokens": 9188,
+              "cached_tokens": 9118,
+              "server_timings": {
+                "cache_n": 9118,
+                "prompt_n": 70,
+                "prompt_ms": 470.974,
+                "prompt_per_token_ms": 6.7282,
+                "prompt_per_second": 148.62816206414792,
+                "predicted_n": 88,
+                "predicted_ms": 3239.138,
+                "predicted_per_token_ms": 37.23147126436781,
+                "predicted_per_second": 26.858997671602754,
+                "draft_n": 78,
+                "draft_n_accepted": 61
+              },
+              "end_to_end_tps": 23.668129698312338,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 1.8505574489972787,
+              "ttft_ms": 478.0695410008775,
+              "sse_chunk_gap_ms_mean": 49.01282471421707,
+              "sse_chunk_gap_ms_p50": 0.04269599958206527,
+              "sse_chunk_gap_ms_p95": 125.13905300147599,
+              "output_tokens": 30,
+              "input_tokens": 9256,
+              "cached_tokens": 9184,
+              "server_timings": {
+                "cache_n": 9184,
+                "prompt_n": 72,
+                "prompt_ms": 470.248,
+                "prompt_per_token_ms": 6.5312222222222225,
+                "prompt_per_second": 153.1106990354026,
+                "predicted_n": 30,
+                "predicted_ms": 1372.456,
+                "predicted_per_token_ms": 47.32606896551724,
+                "predicted_per_second": 21.130003439090217,
+                "draft_n": 33,
+                "draft_n_accepted": 18
+              },
+              "end_to_end_tps": 16.21133135653554,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 214,
+          "elapsed_s": 20.721748183001182,
+          "end_to_end_tps": 10.327313994460763
+        }
+      ],
+      "health_ready_ms": 4264,
+      "git_sha": "37810f4040f5d8829f6c0ae4c5d1646a9d6ddf80"
+    },
+    {
+      "label": "none",
+      "concurrency": 1,
+      "turns_per_stream": 3,
+      "max_output_tokens_per_turn": 96,
+      "temperature": 0,
+      "elapsed_s": 30.61626415199862,
+      "aggregate_end_to_end_tps": 6.957086564922893,
+      "mem_available_before_bytes": 95163174912,
+      "mem_available_after_bytes": 93986770944,
+      "streams": [
+        {
+          "stream": 0,
+          "turns": [
+            {
+              "elapsed_s": 19.06948070100043,
+              "ttft_ms": 10226.004247000674,
+              "sse_chunk_gap_ms_mean": 93.08842330524624,
+              "sse_chunk_gap_ms_p50": 92.95845500309952,
+              "sse_chunk_gap_ms_p95": 93.90784700372024,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 0,
+              "server_timings": {
+                "cache_n": 0,
+                "prompt_n": 9122,
+                "prompt_ms": 10193.855,
+                "prompt_per_token_ms": 1.1175021925016444,
+                "prompt_per_second": 894.8528304552107,
+                "predicted_n": 96,
+                "predicted_ms": 8843.593,
+                "predicted_per_token_ms": 93.09045263157896,
+                "predicted_per_second": 10.742240173196572
+              },
+              "end_to_end_tps": 5.034222038094809,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 8.416901306001819,
+              "ttft_ms": 419.27708099683514,
+              "sse_chunk_gap_ms_mean": 92.99123417654567,
+              "sse_chunk_gap_ms_p50": 92.97552799398545,
+              "sse_chunk_gap_ms_p95": 93.70295199914835,
+              "output_tokens": 87,
+              "input_tokens": 9188,
+              "cached_tokens": 9118,
+              "server_timings": {
+                "cache_n": 9118,
+                "prompt_n": 70,
+                "prompt_ms": 412.374,
+                "prompt_per_token_ms": 5.891057142857143,
+                "prompt_per_second": 169.74882024569928,
+                "predicted_n": 87,
+                "predicted_ms": 7997.093,
+                "predicted_per_token_ms": 92.98945348837209,
+                "predicted_per_second": 10.753907701210927
+              },
+              "end_to_end_tps": 10.33634550733809,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 3.1287108969991095,
+              "ttft_ms": 426.93282699474366,
+              "sse_chunk_gap_ms_mean": 93.18548335717684,
+              "sse_chunk_gap_ms_p50": 93.0084160027036,
+              "sse_chunk_gap_ms_p95": 93.79507999983616,
+              "output_tokens": 30,
+              "input_tokens": 9256,
+              "cached_tokens": 9184,
+              "server_timings": {
+                "cache_n": 9184,
+                "prompt_n": 72,
+                "prompt_ms": 415.27,
+                "prompt_per_token_ms": 5.7676388888888885,
+                "prompt_per_second": 173.38117369422304,
+                "predicted_n": 30,
+                "predicted_ms": 2701.635,
+                "predicted_per_token_ms": 93.1598275862069,
+                "predicted_per_second": 10.734240561733913
+              },
+              "end_to_end_tps": 9.588613645567055,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 213,
+          "elapsed_s": 30.615877304000605,
+          "end_to_end_tps": 6.957174471435678
+        }
+      ],
+      "health_ready_ms": 4854,
+      "git_sha": "37810f4040f5d8829f6c0ae4c5d1646a9d6ddf80"
+    },
+    {
+      "label": "none",
+      "concurrency": 4,
+      "turns_per_stream": 3,
+      "max_output_tokens_per_turn": 96,
+      "temperature": 0,
+      "elapsed_s": 93.81126960599795,
+      "aggregate_end_to_end_tps": 9.156682385898321,
+      "mem_available_before_bytes": 95177773056,
+      "mem_available_after_bytes": 94327943168,
+      "streams": [
+        {
+          "stream": 0,
+          "turns": [
+            {
+              "elapsed_s": 46.17585893700016,
+              "ttft_ms": 37404.001617003814,
+              "sse_chunk_gap_ms_mean": 92.33395292631988,
+              "sse_chunk_gap_ms_p50": 92.1464589991956,
+              "sse_chunk_gap_ms_p95": 93.10293899761746,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "cache_n": 9083,
+                "prompt_n": 39,
+                "prompt_ms": 282.676,
+                "prompt_per_token_ms": 7.248102564102564,
+                "prompt_per_second": 137.9671425943483,
+                "predicted_n": 96,
+                "predicted_ms": 8771.247,
+                "predicted_per_token_ms": 92.32891578947368,
+                "predicted_per_second": 10.830843094488163
+              },
+              "end_to_end_tps": 2.0790084301621157,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 34.16344957300316,
+              "ttft_ms": 26099.910388002172,
+              "sse_chunk_gap_ms_mean": 93.74640250581946,
+              "sse_chunk_gap_ms_p50": 92.34425199974794,
+              "sse_chunk_gap_ms_p95": 101.95586799818557,
+              "output_tokens": 87,
+              "input_tokens": 9188,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "cache_n": 9083,
+                "prompt_n": 105,
+                "prompt_ms": 437.174,
+                "prompt_per_token_ms": 4.163561904761904,
+                "prompt_per_second": 240.1789676421745,
+                "predicted_n": 87,
+                "predicted_ms": 8062.46,
+                "predicted_per_token_ms": 93.74953488372093,
+                "predicted_per_second": 10.666719586825858
+              },
+              "end_to_end_tps": 2.5465812465480546,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 13.47037343300326,
+              "ttft_ms": 10693.046854001295,
+              "sse_chunk_gap_ms_mean": 92.54742255168445,
+              "sse_chunk_gap_ms_p50": 92.32238100230461,
+              "sse_chunk_gap_ms_p95": 93.48196400242159,
+              "output_tokens": 31,
+              "input_tokens": 9256,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "cache_n": 9083,
+                "prompt_n": 173,
+                "prompt_ms": 542.351,
+                "prompt_per_token_ms": 3.134976878612717,
+                "prompt_per_second": 318.98161891468806,
+                "predicted_n": 31,
+                "predicted_ms": 2777.287,
+                "predicted_per_token_ms": 92.57623333333332,
+                "predicted_per_second": 10.801908481190457
+              },
+              "end_to_end_tps": 2.301346740992945,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 214,
+          "elapsed_s": 93.81040917399514,
+          "end_to_end_tps": 2.281196744415461
+        },
+        {
+          "stream": 1,
+          "turns": [
+            {
+              "elapsed_s": 37.120589697995456,
+              "ttft_ms": 28349.660163999943,
+              "sse_chunk_gap_ms_mean": 92.32394692632002,
+              "sse_chunk_gap_ms_p50": 92.1616109990282,
+              "sse_chunk_gap_ms_p95": 93.07296999759274,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "cache_n": 9083,
+                "prompt_n": 39,
+                "prompt_ms": 281.268,
+                "prompt_per_token_ms": 7.211999999999999,
+                "prompt_per_second": 138.65779256794232,
+                "predicted_n": 96,
+                "predicted_ms": 8770.77,
+                "predicted_per_token_ms": 92.3238947368421,
+                "predicted_per_second": 10.831432131956488
+              },
+              "end_to_end_tps": 2.586165812047541,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 34.71730121400469,
+              "ttft_ms": 26581.709666003007,
+              "sse_chunk_gap_ms_mean": 93.52468669766135,
+              "sse_chunk_gap_ms_p50": 92.31749950049561,
+              "sse_chunk_gap_ms_p95": 98.28967499925056,
+              "output_tokens": 88,
+              "input_tokens": 9188,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "cache_n": 9083,
+                "prompt_n": 105,
+                "prompt_ms": 459.413,
+                "prompt_per_token_ms": 4.375361904761905,
+                "prompt_per_second": 228.55252245800617,
+                "predicted_n": 88,
+                "predicted_ms": 8135.286,
+                "predicted_per_token_ms": 93.50903448275862,
+                "predicted_per_second": 10.694153837984306
+              },
+              "end_to_end_tps": 2.5347592388460622,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 18.65115706299548,
+              "ttft_ms": 15782.06938799849,
+              "sse_chunk_gap_ms_mean": 92.55922339992442,
+              "sse_chunk_gap_ms_p50": 92.30785299587296,
+              "sse_chunk_gap_ms_p95": 93.07682900544023,
+              "output_tokens": 32,
+              "input_tokens": 9256,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "cache_n": 9083,
+                "prompt_n": 173,
+                "prompt_ms": 540.983,
+                "prompt_per_token_ms": 3.127069364161849,
+                "prompt_per_second": 319.7882373383267,
+                "predicted_n": 32,
+                "predicted_ms": 2868.943,
+                "predicted_per_token_ms": 92.54654838709678,
+                "predicted_per_second": 10.805373268133943
+              },
+              "end_to_end_tps": 1.715711250080515,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 216,
+          "elapsed_s": 90.48978779900062,
+          "end_to_end_tps": 2.3870096864387333
+        },
+        {
+          "stream": 2,
+          "turns": [
+            {
+              "elapsed_s": 28.06735955899785,
+              "ttft_ms": 19309.307891999197,
+              "sse_chunk_gap_ms_mean": 92.18849586315245,
+              "sse_chunk_gap_ms_p50": 91.97816999949282,
+              "sse_chunk_gap_ms_p95": 93.12997699453263,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "cache_n": 9083,
+                "prompt_n": 39,
+                "prompt_ms": 282.6,
+                "prompt_per_token_ms": 7.246153846153847,
+                "prompt_per_second": 138.00424628450105,
+                "predicted_n": 96,
+                "predicted_ms": 8758.259,
+                "predicted_per_token_ms": 92.1922,
+                "predicted_per_second": 10.846904618828924
+              },
+              "end_to_end_tps": 3.4203431141503393,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 35.17506257900095,
+              "ttft_ms": 27074.661673002993,
+              "sse_chunk_gap_ms_mean": 94.18163310585763,
+              "sse_chunk_gap_ms_p50": 92.65025099739432,
+              "sse_chunk_gap_ms_p95": 102.70404299808433,
+              "output_tokens": 87,
+              "input_tokens": 9188,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "cache_n": 9083,
+                "prompt_n": 105,
+                "prompt_ms": 443.209,
+                "prompt_per_token_ms": 4.221038095238096,
+                "prompt_per_second": 236.90854653222294,
+                "predicted_n": 87,
+                "predicted_ms": 8100.017,
+                "predicted_per_token_ms": 94.18624418604651,
+                "predicted_per_second": 10.617261667475514
+              },
+              "end_to_end_tps": 2.4733431477087935,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 23.83602328500274,
+              "ttft_ms": 21134.371721003845,
+              "sse_chunk_gap_ms_mean": 93.16847028562084,
+              "sse_chunk_gap_ms_p50": 92.26282099552918,
+              "sse_chunk_gap_ms_p95": 94.41030000016326,
+              "output_tokens": 30,
+              "input_tokens": 9256,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "cache_n": 9083,
+                "prompt_n": 173,
+                "prompt_ms": 545.395,
+                "prompt_per_token_ms": 3.15257225433526,
+                "prompt_per_second": 317.20129447464683,
+                "predicted_n": 30,
+                "predicted_ms": 2701.598,
+                "predicted_per_token_ms": 93.15855172413794,
+                "predicted_per_second": 10.734387573576823
+              },
+              "end_to_end_tps": 1.2585992068096166,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 213,
+          "elapsed_s": 87.07909095899959,
+          "end_to_end_tps": 2.4460521768686028
+        },
+        {
+          "stream": 3,
+          "turns": [
+            {
+              "elapsed_s": 19.026003847997345,
+              "ttft_ms": 10265.84907299548,
+              "sse_chunk_gap_ms_mean": 92.21117700002843,
+              "sse_chunk_gap_ms_p50": 91.99445699778153,
+              "sse_chunk_gap_ms_p95": 93.19320900249295,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 0,
+              "server_timings": {
+                "cache_n": 0,
+                "prompt_n": 9122,
+                "prompt_ms": 10173.469,
+                "prompt_per_token_ms": 1.1152673755755316,
+                "prompt_per_second": 896.6459719885125,
+                "predicted_n": 96,
+                "predicted_ms": 8760.038,
+                "predicted_per_token_ms": 92.21092631578948,
+                "predicted_per_second": 10.844701815220436
+              },
+              "end_to_end_tps": 5.045725879536435,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 35.67250182299904,
+              "ttft_ms": 27586.962135996146,
+              "sse_chunk_gap_ms_mean": 92.92650693025153,
+              "sse_chunk_gap_ms_p50": 92.84928299530293,
+              "sse_chunk_gap_ms_p95": 93.7182030029362,
+              "output_tokens": 88,
+              "input_tokens": 9188,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "cache_n": 9083,
+                "prompt_n": 105,
+                "prompt_ms": 438.924,
+                "prompt_per_token_ms": 4.180228571428572,
+                "prompt_per_second": 239.22136861962437,
+                "predicted_n": 88,
+                "predicted_ms": 8085.026,
+                "predicted_per_token_ms": 92.93133333333333,
+                "predicted_per_second": 10.760633299138433
+              },
+              "end_to_end_tps": 2.466886130853429,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 29.13240520000545,
+              "ttft_ms": 26185.808722002548,
+              "sse_chunk_gap_ms_mean": 95.03833393343182,
+              "sse_chunk_gap_ms_p50": 92.56124400053523,
+              "sse_chunk_gap_ms_p95": 104.00010800367454,
+              "output_tokens": 32,
+              "input_tokens": 9256,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "cache_n": 9083,
+                "prompt_n": 173,
+                "prompt_ms": 547.248,
+                "prompt_per_token_ms": 3.16328323699422,
+                "prompt_per_second": 316.1272403005584,
+                "predicted_n": 32,
+                "predicted_ms": 2946.216,
+                "predicted_per_token_ms": 95.03922580645161,
+                "predicted_per_second": 10.521971233609484
+              },
+              "end_to_end_tps": 1.0984331633556303,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 216,
+          "elapsed_s": 83.8314393509936,
+          "end_to_end_tps": 2.5765989665956974
+        }
+      ],
+      "health_ready_ms": 3580,
+      "git_sha": "37810f4040f5d8829f6c0ae4c5d1646a9d6ddf80"
+    },
+    {
+      "label": "none-parallel4",
+      "concurrency": 4,
+      "turns_per_stream": 3,
+      "max_output_tokens_per_turn": 96,
+      "temperature": 0,
+      "elapsed_s": 72.84988805800094,
+      "aggregate_end_to_end_tps": 11.750189640902096,
+      "mem_available_before_bytes": 94438313984,
+      "mem_available_after_bytes": 90292494336,
+      "streams": [
+        {
+          "stream": 0,
+          "turns": [
+            {
+              "elapsed_s": 53.426202509996074,
+              "ttft_ms": 28172.252980999474,
+              "sse_chunk_gap_ms_mean": 265.82967015787483,
+              "sse_chunk_gap_ms_p50": 113.48715299391188,
+              "sse_chunk_gap_ms_p95": 1503.5299839946674,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 0,
+              "server_timings": {
+                "cache_n": 0,
+                "prompt_n": 9122,
+                "prompt_ms": 19463.751,
+                "prompt_per_token_ms": 2.1337153036614778,
+                "prompt_per_second": 468.6660859975037,
+                "predicted_n": 96,
+                "predicted_ms": 25253.813,
+                "predicted_per_token_ms": 265.8296105263158,
+                "predicted_per_second": 3.7618081673448684
+              },
+              "end_to_end_tps": 1.796871113608315,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 12.866633953002747,
+              "ttft_ms": 1274.9273989975336,
+              "sse_chunk_gap_ms_mean": 131.95386073256972,
+              "sse_chunk_gap_ms_p50": 113.65758450119756,
+              "sse_chunk_gap_ms_p95": 272.38017799390946,
+              "output_tokens": 88,
+              "input_tokens": 9188,
+              "cached_tokens": 9118,
+              "server_timings": {
+                "cache_n": 9118,
+                "prompt_n": 70,
+                "prompt_ms": 1076.099,
+                "prompt_per_token_ms": 15.372842857142857,
+                "prompt_per_second": 65.04977701865721,
+                "predicted_n": 88,
+                "predicted_ms": 11591.652,
+                "predicted_per_token_ms": 133.23737931034483,
+                "predicted_per_second": 7.50540130086721
+              },
+              "end_to_end_tps": 6.839395627592485,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 5.742363903998921,
+              "ttft_ms": 1274.8194209998474,
+              "sse_chunk_gap_ms_mean": 155.60379264284816,
+              "sse_chunk_gap_ms_p50": 114.11996949755121,
+              "sse_chunk_gap_ms_p95": 277.07093100616476,
+              "output_tokens": 30,
+              "input_tokens": 9256,
+              "cached_tokens": 9184,
+              "server_timings": {
+                "cache_n": 9184,
+                "prompt_n": 72,
+                "prompt_ms": 1075.94,
+                "prompt_per_token_ms": 14.943611111111112,
+                "prompt_per_second": 66.91822964105805,
+                "predicted_n": 30,
+                "predicted_ms": 4467.607,
+                "predicted_per_token_ms": 154.05541379310344,
+                "predicted_per_second": 6.491170776659629
+              },
+              "end_to_end_tps": 5.224329300883965,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 214,
+          "elapsed_s": 72.03589281500172,
+          "end_to_end_tps": 2.9707412740698866
+        },
+        {
+          "stream": 1,
+          "turns": [
+            {
+              "elapsed_s": 54.81517696499941,
+              "ttft_ms": 40468.17102500063,
+              "sse_chunk_gap_ms_mean": 151.0182973052571,
+              "sse_chunk_gap_ms_p50": 113.50512000353774,
+              "sse_chunk_gap_ms_p95": 276.94350400270196,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 0,
+              "server_timings": {
+                "cache_n": 0,
+                "prompt_n": 9122,
+                "prompt_ms": 22155.21,
+                "prompt_per_token_ms": 2.428766717825038,
+                "prompt_per_second": 411.7315972179907,
+                "predicted_n": 96,
+                "predicted_ms": 14346.793,
+                "predicted_per_token_ms": 151.01887368421052,
+                "predicted_per_second": 6.621688902878853
+              },
+              "end_to_end_tps": 1.7513397806103577,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 12.868343448004453,
+              "ttft_ms": 1262.3225200004526,
+              "sse_chunk_gap_ms_mean": 133.6041017557998,
+              "sse_chunk_gap_ms_p50": 113.5694410004362,
+              "sse_chunk_gap_ms_p95": 271.86803400400095,
+              "output_tokens": 88,
+              "input_tokens": 9188,
+              "cached_tokens": 9118,
+              "server_timings": {
+                "cache_n": 9118,
+                "prompt_n": 70,
+                "prompt_ms": 1064.626,
+                "prompt_per_token_ms": 15.208942857142857,
+                "prompt_per_second": 65.75078947912225,
+                "predicted_n": 88,
+                "predicted_ms": 11605.948,
+                "predicted_per_token_ms": 133.4017011494253,
+                "predicted_per_second": 7.496156281244755
+              },
+              "end_to_end_tps": 6.838487048124794,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 4.974118730002374,
+              "ttft_ms": 1173.2220449994202,
+              "sse_chunk_gap_ms_mean": 127.52182000007576,
+              "sse_chunk_gap_ms_p50": 113.70912100392161,
+              "sse_chunk_gap_ms_p95": 246.06589099857956,
+              "output_tokens": 31,
+              "input_tokens": 9256,
+              "cached_tokens": 9184,
+              "server_timings": {
+                "cache_n": 9184,
+                "prompt_n": 72,
+                "prompt_ms": 974.22,
+                "prompt_per_token_ms": 13.530833333333334,
+                "prompt_per_second": 73.90527806860872,
+                "predicted_n": 31,
+                "predicted_ms": 3800.594,
+                "predicted_per_token_ms": 126.68646666666667,
+                "predicted_per_second": 7.893502962957895
+              },
+              "end_to_end_tps": 6.232259759506224,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 215,
+          "elapsed_s": 72.65815731900511,
+          "end_to_end_tps": 2.95906210580106
+        },
+        {
+          "stream": 2,
+          "turns": [
+            {
+              "elapsed_s": 52.528428409998014,
+              "ttft_ms": 18312.20241799747,
+              "sse_chunk_gap_ms_mean": 360.169670147374,
+              "sse_chunk_gap_ms_p50": 113.64712000067811,
+              "sse_chunk_gap_ms_p95": 2459.3767350015696,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 0,
+              "server_timings": {
+                "cache_n": 0,
+                "prompt_n": 9122,
+                "prompt_ms": 18215.707,
+                "prompt_per_token_ms": 1.996898377548783,
+                "prompt_per_second": 500.77660998829197,
+                "predicted_n": 96,
+                "predicted_ms": 34216.111,
+                "predicted_per_token_ms": 360.1695894736842,
+                "predicted_per_second": 2.776469833173034
+              },
+              "end_to_end_tps": 1.827581804859934,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 12.868168332002824,
+              "ttft_ms": 896.0237960054656,
+              "sse_chunk_gap_ms_mean": 137.89145961624834,
+              "sse_chunk_gap_ms_p50": 113.64224900171394,
+              "sse_chunk_gap_ms_p95": 334.88536199729424,
+              "output_tokens": 88,
+              "input_tokens": 9188,
+              "cached_tokens": 9118,
+              "server_timings": {
+                "cache_n": 9118,
+                "prompt_n": 70,
+                "prompt_ms": 786.02,
+                "prompt_per_token_ms": 11.228857142857143,
+                "prompt_per_second": 89.05625811048064,
+                "predicted_n": 88,
+                "predicted_ms": 11972.03,
+                "predicted_per_token_ms": 137.60954022988506,
+                "predicted_per_second": 7.266938021371479
+              },
+              "end_to_end_tps": 6.838580109427549,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 6.195060916004877,
+              "ttft_ms": 894.3388730040169,
+              "sse_chunk_gap_ms_mean": 185.22219864280487,
+              "sse_chunk_gap_ms_p50": 115.40641749888891,
+              "sse_chunk_gap_ms_p95": 365.7589159993222,
+              "output_tokens": 30,
+              "input_tokens": 9256,
+              "cached_tokens": 9184,
+              "server_timings": {
+                "cache_n": 9184,
+                "prompt_n": 72,
+                "prompt_ms": 784.653,
+                "prompt_per_token_ms": 10.897958333333333,
+                "prompt_per_second": 91.76030678529236,
+                "predicted_n": 30,
+                "predicted_ms": 5299.518,
+                "predicted_per_token_ms": 182.742,
+                "predicted_per_second": 5.472195773275985
+              },
+              "end_to_end_tps": 4.8425673946958785,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 214,
+          "elapsed_s": 71.59220749799715,
+          "end_to_end_tps": 2.9891521365085274
+        },
+        {
+          "stream": 3,
+          "turns": [
+            {
+              "elapsed_s": 56.077161357003206,
+              "ttft_ms": 43207.68419300293,
+              "sse_chunk_gap_ms_mean": 135.46681208421145,
+              "sse_chunk_gap_ms_p50": 113.53630400117254,
+              "sse_chunk_gap_ms_p95": 336.0227860030136,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 0,
+              "server_timings": {
+                "cache_n": 0,
+                "prompt_n": 9122,
+                "prompt_ms": 12643.064,
+                "prompt_per_token_ms": 1.385996930497698,
+                "prompt_per_second": 721.5023193744806,
+                "predicted_n": 96,
+                "predicted_ms": 12869.395,
+                "predicted_per_token_ms": 135.4673157894737,
+                "predicted_per_second": 7.381854391756566
+              },
+              "end_to_end_tps": 1.7119268821193823,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 12.535705497997697,
+              "ttft_ms": 906.4313329945435,
+              "sse_chunk_gap_ms_mean": 132.50140801178264,
+              "sse_chunk_gap_ms_p50": 113.57019299612148,
+              "sse_chunk_gap_ms_p95": 268.48865899955854,
+              "output_tokens": 87,
+              "input_tokens": 9188,
+              "cached_tokens": 9118,
+              "server_timings": {
+                "cache_n": 9118,
+                "prompt_n": 70,
+                "prompt_ms": 797.675,
+                "prompt_per_token_ms": 11.395357142857142,
+                "prompt_per_second": 87.75503807941831,
+                "predicted_n": 87,
+                "predicted_ms": 11628.89,
+                "predicted_per_token_ms": 135.21965116279068,
+                "predicted_per_second": 7.395374795014829
+              },
+              "end_to_end_tps": 6.940175805334318,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 4.233315411001968,
+              "ttft_ms": 1040.1552920011454,
+              "sse_chunk_gap_ms_mean": 110.6979013212757,
+              "sse_chunk_gap_ms_p50": 112.97173699858831,
+              "sse_chunk_gap_ms_p95": 114.59187400032533,
+              "output_tokens": 30,
+              "input_tokens": 9256,
+              "cached_tokens": 9184,
+              "server_timings": {
+                "cache_n": 9184,
+                "prompt_n": 72,
+                "prompt_ms": 796.808,
+                "prompt_per_token_ms": 11.066777777777778,
+                "prompt_per_second": 90.36053854880974,
+                "predicted_n": 30,
+                "predicted_ms": 3193.516,
+                "predicted_per_token_ms": 110.12124137931035,
+                "predicted_per_second": 9.080900173977522
+              },
+              "end_to_end_tps": 7.0866441753980745,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 213,
+          "elapsed_s": 72.84679933800362,
+          "end_to_end_tps": 2.9239445237902104
+        }
+      ],
+      "health_ready_ms": 3503,
+      "git_sha": "37810f4040f5d8829f6c0ae4c5d1646a9d6ddf80"
+    },
+    {
+      "label": "qwen",
+      "concurrency": 1,
+      "turns_per_stream": 3,
+      "max_output_tokens_per_turn": 96,
+      "temperature": 0,
+      "elapsed_s": 47.15422327499982,
+      "aggregate_end_to_end_tps": 4.686748813804967,
+      "mem_available_before_bytes": 34109288448,
+      "mem_available_after_bytes": 31635517440,
+      "streams": [
+        {
+          "stream": 0,
+          "turns": [
+            {
+              "elapsed_s": 32.00354698600131,
+              "ttft_ms": 21774.71097400121,
+              "sse_chunk_gap_ms_mean": 107.67123178949605,
+              "sse_chunk_gap_ms_p50": 107.53475299861748,
+              "sse_chunk_gap_ms_p95": 108.23715300648473,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 0,
+              "server_timings": {
+                "prompt_n": 9122,
+                "prompt_ms": 21756.828635,
+                "prompt_per_second": 419.2706645363528,
+                "predicted_n": 96,
+                "predicted_ms": 10228.632204,
+                "predicted_per_second": 9.385419094691695,
+                "cache_n": 0
+              },
+              "end_to_end_tps": 2.999667506917012,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 11.066516700004286,
+              "ttft_ms": 775.6508099992061,
+              "sse_chunk_gap_ms_mean": 108.32411589477775,
+              "sse_chunk_gap_ms_p50": 107.68228900269605,
+              "sse_chunk_gap_ms_p95": 109.48718500003451,
+              "output_tokens": 96,
+              "input_tokens": 9188,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 105,
+                "prompt_ms": 718.594352,
+                "prompt_per_second": 146.11859905072006,
+                "predicted_n": 96,
+                "predicted_ms": 10291.014867,
+                "predicted_per_second": 9.328526023982471,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 8.674816349390484,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 4.082922804998816,
+              "ttft_ms": 953.5801180027192,
+              "sse_chunk_gap_ms_mean": 107.91613764273019,
+              "sse_chunk_gap_ms_p50": 107.70938499990734,
+              "sse_chunk_gap_ms_p95": 108.62433700094698,
+              "output_tokens": 29,
+              "input_tokens": 9256,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 173,
+                "prompt_ms": 909.748464,
+                "prompt_per_second": 190.1624535196797,
+                "predicted_n": 29,
+                "predicted_ms": 3129.414591,
+                "predicted_per_second": 9.266908923925318,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 7.102754909912731,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 221,
+          "elapsed_s": 47.15360154699738,
+          "end_to_end_tps": 4.68681060935997
+        }
+      ],
+      "health_ready_ms": 4997,
+      "git_sha": "80f357798ae1d08e7a88362fd99212db1846109c"
+    },
+    {
+      "label": "qwen",
+      "concurrency": 4,
+      "turns_per_stream": 3,
+      "max_output_tokens_per_turn": 96,
+      "temperature": 0,
+      "elapsed_s": 63.86484072999883,
+      "aggregate_end_to_end_tps": 13.262383344551958,
+      "mem_available_before_bytes": 33099833344,
+      "mem_available_after_bytes": 30225240064,
+      "streams": [
+        {
+          "stream": 0,
+          "turns": [
+            {
+              "elapsed_s": 39.30424183399737,
+              "ttft_ms": 22957.13481400162,
+              "sse_chunk_gap_ms_mean": 172.07386959995156,
+              "sse_chunk_gap_ms_p50": 157.69453699613223,
+              "sse_chunk_gap_ms_p95": 159.02900099899853,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 39,
+                "prompt_ms": 607.5004819999999,
+                "prompt_per_second": 64.19747992891305,
+                "predicted_n": 96,
+                "predicted_ms": 16347.277964,
+                "predicted_per_second": 5.872537324648871,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 2.4424844627574513,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 17.13436050299788,
+              "ttft_ms": 1748.0481250022422,
+              "sse_chunk_gap_ms_mean": 166.79354361622245,
+              "sse_chunk_gap_ms_p50": 158.21290600069915,
+              "sse_chunk_gap_ms_p95": 159.97319400048582,
+              "output_tokens": 87,
+              "input_tokens": 9188,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 105,
+                "prompt_ms": 691.8732170000001,
+                "prompt_per_second": 151.76190871397756,
+                "predicted_n": 87,
+                "predicted_ms": 15386.57689,
+                "predicted_per_second": 5.6542790915725245,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 5.07751660674924,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 7.424458745001175,
+              "ttft_ms": 1778.147684999567,
+              "sse_chunk_gap_ms_mean": 190.92178103440753,
+              "sse_chunk_gap_ms_p50": 158.77541800000472,
+              "sse_chunk_gap_ms_p95": 165.66660299577052,
+              "output_tokens": 30,
+              "input_tokens": 9256,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 173,
+                "prompt_ms": 831.869321,
+                "prompt_per_second": 207.96535661639095,
+                "predicted_n": 30,
+                "predicted_ms": 5646.461556,
+                "predicted_per_second": 5.313061941973487,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 4.040698592365234,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 213,
+          "elapsed_s": 63.86369207399548,
+          "end_to_end_tps": 3.335228407296092
+        },
+        {
+          "stream": 1,
+          "turns": [
+            {
+              "elapsed_s": 38.37416774599842,
+              "ttft_ms": 21632.33498399495,
+              "sse_chunk_gap_ms_mean": 176.22869467373485,
+              "sse_chunk_gap_ms_p50": 157.69159300543834,
+              "sse_chunk_gap_ms_p95": 158.96729000087362,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 0,
+              "server_timings": {
+                "prompt_n": 9122,
+                "prompt_ms": 21543.050586,
+                "prompt_per_second": 423.4312110805717,
+                "predicted_n": 96,
+                "predicted_ms": 16741.450682,
+                "predicted_per_second": 5.734270095435448,
+                "cache_n": 0
+              },
+              "end_to_end_tps": 2.501682919494995,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 16.971748987001774,
+              "ttft_ms": 733.4662319990457,
+              "sse_chunk_gap_ms_mean": 186.97067154654326,
+              "sse_chunk_gap_ms_p50": 158.1664900004398,
+              "sse_chunk_gap_ms_p95": 159.84535399911692,
+              "output_tokens": 87,
+              "input_tokens": 9188,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 105,
+                "prompt_ms": 695.369042,
+                "prompt_per_second": 150.9989568963296,
+                "predicted_n": 87,
+                "predicted_ms": 16238.372915,
+                "predicted_per_second": 5.357679642868333,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 5.1261658457611565,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 8.140102174998901,
+              "ttft_ms": 882.4290739939897,
+              "sse_chunk_gap_ms_mean": 253.5065978214074,
+              "sse_chunk_gap_ms_p50": 158.55302599811694,
+              "sse_chunk_gap_ms_p95": 161.48924300068757,
+              "output_tokens": 29,
+              "input_tokens": 9256,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 173,
+                "prompt_ms": 832.7915780000001,
+                "prompt_per_second": 207.73504988543482,
+                "predicted_n": 29,
+                "predicted_ms": 7257.684285,
+                "predicted_per_second": 3.9957648832888024,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 3.562608844035046,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 212,
+          "elapsed_s": 63.48677015599969,
+          "end_to_end_tps": 3.3392783957834618
+        },
+        {
+          "stream": 2,
+          "turns": [
+            {
+              "elapsed_s": 39.370074116995966,
+              "ttft_ms": 23561.028799995256,
+              "sse_chunk_gap_ms_mean": 166.40986548422677,
+              "sse_chunk_gap_ms_p50": 157.6626660025795,
+              "sse_chunk_gap_ms_p95": 158.96874500322156,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 39,
+                "prompt_ms": 605.285922,
+                "prompt_per_second": 64.43235929085428,
+                "predicted_n": 96,
+                "predicted_ms": 15809.009541,
+                "predicted_per_second": 6.072486688747201,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 2.4384002863372065,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 17.12247771699913,
+              "ttft_ms": 2374.1071869953885,
+              "sse_chunk_gap_ms_mean": 158.73476797677603,
+              "sse_chunk_gap_ms_p50": 158.1524899993383,
+              "sse_chunk_gap_ms_p95": 159.59776999807218,
+              "output_tokens": 87,
+              "input_tokens": 9188,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 105,
+                "prompt_ms": 693.244593,
+                "prompt_per_second": 151.4616934055193,
+                "predicted_n": 87,
+                "predicted_ms": 14748.451986,
+                "predicted_per_second": 5.898924177438076,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 5.081040339951895,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 7.094034083005681,
+              "ttft_ms": 2554.0490290004527,
+              "sse_chunk_gap_ms_mean": 158.51220574081202,
+              "sse_chunk_gap_ms_p50": 158.31417099980172,
+              "sse_chunk_gap_ms_p95": 159.8462979964097,
+              "output_tokens": 28,
+              "input_tokens": 9256,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 173,
+                "prompt_ms": 831.479129,
+                "prompt_per_second": 208.06294946700942,
+                "predicted_n": 28,
+                "predicted_ms": 4539.726238,
+                "predicted_per_second": 6.167772797756974,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 3.946978499451562,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 211,
+          "elapsed_s": 63.587084349004726,
+          "end_to_end_tps": 3.3182839276275544
+        },
+        {
+          "stream": 3,
+          "turns": [
+            {
+              "elapsed_s": 39.26381757100171,
+              "ttft_ms": 22347.43644399714,
+              "sse_chunk_gap_ms_mean": 178.0664639052702,
+              "sse_chunk_gap_ms_p50": 157.66119399631862,
+              "sse_chunk_gap_ms_p95": 159.04554499866208,
+              "output_tokens": 96,
+              "input_tokens": 9122,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 39,
+                "prompt_ms": 605.573298,
+                "prompt_per_second": 64.40178278798547,
+                "predicted_n": 96,
+                "predicted_ms": 16916.487527,
+                "predicted_per_second": 5.674936942245055,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 2.4449991350535614,
+              "finish_reason": "length"
+            },
+            {
+              "elapsed_s": 17.123258150000765,
+              "ttft_ms": 1094.864051003242,
+              "sse_chunk_gap_ms_mean": 174.84011441859386,
+              "sse_chunk_gap_ms_p50": 158.186378001119,
+              "sse_chunk_gap_ms_p95": 159.87557799962815,
+              "output_tokens": 87,
+              "input_tokens": 9188,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 105,
+                "prompt_ms": 696.61693,
+                "prompt_per_second": 150.7284642077246,
+                "predicted_n": 87,
+                "predicted_ms": 16028.635395,
+                "predicted_per_second": 5.427785825556862,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 5.080808759517307,
+              "finish_reason": "stop"
+            },
+            {
+              "elapsed_s": 7.149033418994804,
+              "ttft_ms": 996.0678439965704,
+              "sse_chunk_gap_ms_mean": 220.0994164813892,
+              "sse_chunk_gap_ms_p50": 158.4985389999929,
+              "sse_chunk_gap_ms_p95": 160.51773900107946,
+              "output_tokens": 28,
+              "input_tokens": 9256,
+              "cached_tokens": 9083,
+              "server_timings": {
+                "prompt_n": 173,
+                "prompt_ms": 832.410921,
+                "prompt_per_second": 207.83004599719806,
+                "predicted_n": 28,
+                "predicted_ms": 6153.155175,
+                "predicted_per_second": 4.550510949855901,
+                "cache_n": 9083
+              },
+              "end_to_end_tps": 3.9166133879867866,
+              "finish_reason": "stop"
+            }
+          ],
+          "output_tokens": 211,
+          "elapsed_s": 63.53658584399818,
+          "end_to_end_tps": 3.3209212801907513
+        }
+      ],
+      "health_ready_ms": 5203,
+      "git_sha": "80f357798ae1d08e7a88362fd99212db1846109c"
+    }
+  ],
+  "bounded_runner_receipts": {
+    "release_workspace_build": {
+      "schema_version": 2,
+      "timestamp": "20261202-015951",
+      "timestamp_unix": 1796187594,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 3,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 115.81459,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "3d05e3b75ed70a6c9e858534af4706e596fc9b4a",
+        "git_short_sha": "3d05e3b",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:cargo",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 115.81459,
+        "gb300_used_gib": 5.872952,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "qwen_clippy_strict": {
+      "schema_version": 2,
+      "timestamp": "20261202-015955",
+      "timestamp_unix": 1796187596,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 1,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 115.842842,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "3d05e3b75ed70a6c9e858534af4706e596fc9b4a",
+        "git_short_sha": "3d05e3b",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:cargo",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 115.842842,
+        "gb300_used_gib": 5.8447,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "workspace_unit_and_formal": {
+      "schema_version": 2,
+      "timestamp": "20261202-015706",
+      "timestamp_unix": 1796187438,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 12,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 115.455437,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "80f357798ae1d08e7a88362fd99212db1846109c",
+        "git_short_sha": "80f3577",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:just",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 115.455437,
+        "gb300_used_gib": 6.232105,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "ds_cuda_kernel_tests": {
+      "schema_version": 2,
+      "timestamp": "20261202-015719",
+      "timestamp_unix": 1796187440,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 1,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 115.600887,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "80f357798ae1d08e7a88362fd99212db1846109c",
+        "git_short_sha": "80f3577",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:just",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 115.600887,
+        "gb300_used_gib": 6.086655,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "sm121_static_audit": {
+      "schema_version": 2,
+      "timestamp": "20261202-015721",
+      "timestamp_unix": 1796187452,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 11,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 115.176067,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "80f357798ae1d08e7a88362fd99212db1846109c",
+        "git_short_sha": "80f3577",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:bun",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 115.176067,
+        "gb300_used_gib": 6.511475,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "live_api_and_remote_query": {
+      "schema_version": 2,
+      "timestamp": "20261202-015535",
+      "timestamp_unix": 1796187364,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 29,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 116.350346,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "80f357798ae1d08e7a88362fd99212db1846109c",
+        "git_short_sha": "80f3577",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:bash",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 116.350346,
+        "gb300_used_gib": 5.337196,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "live_long_context_retrieval": {
+      "schema_version": 2,
+      "timestamp": "20261202-015605",
+      "timestamp_unix": 1796187423,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 58,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 116.375347,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "80f357798ae1d08e7a88362fd99212db1846109c",
+        "git_short_sha": "80f3577",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:bash",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 116.375347,
+        "gb300_used_gib": 5.312195,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "native_c1": {
+      "schema_version": 2,
+      "timestamp": "20261202-015733",
+      "timestamp_unix": 1796187506,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 53,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 115.561001,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "80f357798ae1d08e7a88362fd99212db1846109c",
+        "git_short_sha": "80f3577",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:bash",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 115.561001,
+        "gb300_used_gib": 6.126541,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "native_c4": {
+      "schema_version": 2,
+      "timestamp": "20261202-015827",
+      "timestamp_unix": 1796187577,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 70,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 116.462837,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "80f357798ae1d08e7a88362fd99212db1846109c",
+        "git_short_sha": "80f3577",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:bash",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 116.462837,
+        "gb300_used_gib": 5.224705,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "reference_none_c1": {
+      "schema_version": 2,
+      "timestamp": "20261202-014321",
+      "timestamp_unix": 1796186638,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 37,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 115.789444,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "37810f4040f5d8829f6c0ae4c5d1646a9d6ddf80",
+        "git_short_sha": "37810f4",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:bash",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 115.789444,
+        "gb300_used_gib": 5.898098,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "reference_none_c4": {
+      "schema_version": 2,
+      "timestamp": "20261202-014359",
+      "timestamp_unix": 1796186737,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 98,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 115.704472,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "37810f4040f5d8829f6c0ae4c5d1646a9d6ddf80",
+        "git_short_sha": "37810f4",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:bash",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 115.704472,
+        "gb300_used_gib": 5.98307,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "reference_mtp_c1": {
+      "schema_version": 2,
+      "timestamp": "20261202-014538",
+      "timestamp_unix": 1796186764,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 26,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 115.581673,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "37810f4040f5d8829f6c0ae4c5d1646a9d6ddf80",
+        "git_short_sha": "37810f4",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:bash",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 115.581673,
+        "gb300_used_gib": 6.105869,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "reference_none_parallel4_c4": {
+      "schema_version": 2,
+      "timestamp": "20261202-014605",
+      "timestamp_unix": 1796186842,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 77,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 115.61338,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "37810f4040f5d8829f6c0ae4c5d1646a9d6ddf80",
+        "git_short_sha": "37810f4",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:bash",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 115.61338,
+        "gb300_used_gib": 6.074162,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    },
+    "local_query_and_device_url_guards": {
+      "schema_version": 2,
+      "timestamp": "20261202-020151",
+      "timestamp_unix": 1796187716,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 5,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": false,
+      "exit_code": 0,
+      "failure": null,
+      "gb300_free_gib": 116.220524,
+      "gb300_total_gib": 121.687542,
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "3d05e3b75ed70a6c9e858534af4706e596fc9b4a",
+        "git_short_sha": "3d05e3b",
+        "git_dirty": false,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": null
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "pass",
+          "detail": null
+        }
+      },
+      "workload": {
+        "name": "command:bash",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "compute_gpu_uuid": "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225",
+        "gb300_free_gib": 116.220524,
+        "gb300_used_gib": 5.467018,
+        "gb300_total_gib": 121.687542,
+        "gpu_state_source": "/proc/meminfo (GB10 unified memory; nvidia-smi reports [N/A])",
+        "nvidia_smi_raw": "[N/A], [N/A], [N/A]"
+      },
+      "service_state": {
+        "vllm_current_active": "inactive",
+        "live_services_modified": false,
+        "note": "Read-only observation; no live services stopped, restarted, or queried."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM121 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    }
+  },
+  "benchmark_script_sha256": "0b2a097c9314a6f42f95dfeac5363c58d6991e8874dd7cc9eac3759e571bbf5c"
+}
