@@ -1356,10 +1356,15 @@ impl StreamPrinter {
     }
 
     pub(crate) fn print_header(&self, subtitle: &str) {
+        self.print_model_header("DeepSeek-V4.1-Flash", subtitle);
+    }
+
+    pub(crate) fn print_model_header(&self, model: &str, subtitle: &str) {
+        let model: String = model.chars().filter(|c| !c.is_control()).collect();
         let mut out = io::stdout();
         let _ = writeln!(
             out,
-            "{}{}◆ DeepSeek-V4.1-Flash{} {}· {}{}",
+            "{}{}◆ {model}{} {}· {}{}",
             SetForegroundColor(CtColor::Cyan),
             SetAttribute(Attribute::Bold),
             ResetColor,

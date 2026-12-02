@@ -898,7 +898,7 @@ impl Qwen35Engine {
     }
 
     /// Run a forward pass for `tokens` into `slot_idx` (prefill path, supports any `m >= 1`).
-    /// When `compute_last_logits` is true, computes logits for the final token into `scratch.logits[0..vocab]`.
+    /// The final prompt chunk produces logits for its last token.
     #[expect(
         clippy::too_many_lines,
         reason = "Unrolled 64-layer GDN + Full GQA + FFN prefill forward pass"
@@ -907,7 +907,7 @@ impl Qwen35Engine {
         &mut self,
         slot_idx: usize,
         tokens: &[u32],
-        compute_last_logits: bool,
+        prompt_len: usize,
     ) -> Result<()> {
         let m = tokens.len();
         ensure!(m > 0, "prefill chunk cannot be empty");
@@ -1318,7 +1318,7 @@ impl Qwen35Engine {
         slot.pos += m;
         slot.tokens.extend_from_slice(tokens);
 
-        if compute_last_logits {
+        if start_pos + m == prompt_len {
             self.scratch.last_hidden.copy_range_from_device(
                 0,
                 &self.scratch.hidden,
@@ -2083,8 +2083,7 @@ impl Qwen35Engine {
             {
                 end = sb;
             }
-            let is_last = end == prompt.len();
-            self.forward_prefill_chunk(slot_idx, &prompt[cursor..end], is_last)?;
+            self.forward_prefill_chunk(slot_idx, &prompt[cursor..end], prompt.len())?;
             cursor = end;
             if Some(cursor) == sys_boundary {
                 self.save_snapshot_from_slot(slot_idx)?;

@@ -102,10 +102,6 @@ fn run_serve(args: &[String]) -> Result<()> {
     )
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "CLI argument parsing and synchronous query execution for qwen35-spark query"
-)]
 fn run_query(args: &[String]) -> Result<()> {
     let mut max_tokens: usize = 256;
     let mut temperature: f32 = 0.0;

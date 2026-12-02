@@ -1720,7 +1720,7 @@ fn run_turn_remote(
     };
 
     let mut printer = StreamPrinter::new(show_thinking);
-    printer.print_header(base_url);
+    let mut printed_header = false;
 
     let mut answer_acc = String::new();
     let mut prompt_tokens = 0usize;
@@ -1748,6 +1748,15 @@ fn run_turn_remote(
             let Ok(v) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            if !printed_header {
+                match v.pointer("/response/model").and_then(Value::as_str) {
+                    None | Some("current" | "deepseek-ai/DeepSeek-V4.1-Flash-1017") => {
+                        printer.print_header(base_url);
+                    }
+                    Some(model) => printer.print_model_header(model, base_url),
+                }
+                printed_header = true;
+            }
             let ev_type = if cur_event.is_empty() {
                 v.get("type").and_then(|t| t.as_str()).unwrap_or("")
             } else {

@@ -365,13 +365,6 @@ fn parse_chat_messages(raw_msgs: &[Value]) -> Result<Vec<ChatMessage>> {
 }
 
 fn parse_thinking_options(body: &Value) -> ChatFormatOptions {
-    let enable_thinking = body
-        .get("chat_template_kwargs")
-        .and_then(|kw| kw.get("enable_thinking"))
-        .and_then(Value::as_bool)
-        .or_else(|| body.get("enable_thinking").and_then(Value::as_bool))
-        .unwrap_or(true);
-
     let effort_str = body
         .get("reasoning_effort")
         .and_then(Value::as_str)
@@ -381,6 +374,12 @@ fn parse_thinking_options(body: &Value) -> ChatFormatOptions {
                 .and_then(Value::as_str)
         })
         .unwrap_or("medium");
+    let enable_thinking = body
+        .get("chat_template_kwargs")
+        .and_then(|kw| kw.get("enable_thinking"))
+        .and_then(Value::as_bool)
+        .or_else(|| body.get("enable_thinking").and_then(Value::as_bool))
+        .unwrap_or(effort_str != "none");
 
     let reasoning_effort = match effort_str {
         "low" => ReasoningEffort::Low,
@@ -467,8 +466,8 @@ fn timings_json(t: RequestTimings) -> Value {
     })
 }
 
-fn finish_reason_str(reason: FinishReason, has_tool_calls: bool) -> &'static str {
-    if has_tool_calls {
+fn finish_reason_str(reason: FinishReason, tool_count: usize) -> &'static str {
+    if tool_count != 0 {
         "tool_calls"
     } else {
         match reason {
@@ -615,7 +614,7 @@ fn handle_chat_completions(
             }
         }
 
-        let fr = finish_reason_str(final_reason, tool_idx > 0);
+        let fr = finish_reason_str(final_reason, tool_idx);
         write_sse_data(
             stream,
             &json!({
@@ -677,7 +676,7 @@ fn handle_chat_completions(
             }
         }
 
-        let fr = finish_reason_str(final_reason, !tool_calls.is_empty());
+        let fr = finish_reason_str(final_reason, tool_calls.len());
         let mut msg_obj = Map::new();
         msg_obj.insert("role".to_string(), json!("assistant"));
         msg_obj.insert("content".to_string(), json!(content));
@@ -1035,6 +1034,26 @@ fn write_response_effects(stream: &mut TcpStream, effects: Vec<SseEffect>) -> Re
                 sequence_number,
                 mut body,
             } => {
+                let event_type = match event_type {
+                    "response.reasoning_text.delta" => "response.reasoning_summary_text.delta",
+                    "response.reasoning_text.done" => "response.reasoning_summary_text.done",
+                    other => other,
+                };
+                if matches!(
+                    event_type,
+                    "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done"
+                ) && let Some(index) = body.as_object_mut().and_then(|obj| obj.remove("content_index"))
+                {
+                    body["summary_index"] = index;
+                }
+                if let Some(item) = body.get_mut("item") {
+                    summarize_reasoning(item);
+                }
+                if let Some(items) = body.pointer_mut("/response/output").and_then(Value::as_array_mut) {
+                    for item in items {
+                        summarize_reasoning(item);
+                    }
+                }
                 body["type"] = json!(event_type);
                 body["sequence_number"] = json!(sequence_number);
                 write_sse_event(stream, event_type, &body)?;
@@ -1046,6 +1065,19 @@ fn write_response_effects(stream: &mut TcpStream, effects: Vec<SseEffect>) -> Re
         }
     }
     Ok(())
+}
+
+fn summarize_reasoning(item: &mut Value) {
+    if item["type"] == "reasoning" {
+        let mut summary = item["content"].take();
+        if let Some(parts) = summary.as_array_mut() {
+            for part in parts {
+                part["type"] = json!("summary_text");
+            }
+            item["summary"] = summary;
+            item["content"] = json!([]);
+        }
+    }
 }
 
 #[expect(
@@ -1107,4 +1139,22 @@ fn build_responses_object(
         },
         "timings": timings_json(timings)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ThinkingMode, parse_thinking_options};
+    use serde_json::json;
+
+    #[test]
+    fn qwen_responses_respects_reasoning_effort_none() {
+        assert_eq!(
+            parse_thinking_options(&json!({"reasoning": {"effort": "none"}})).thinking,
+            ThinkingMode::Disabled,
+        );
+        assert_eq!(
+            parse_thinking_options(&json!({"reasoning": {"effort": "medium"}})).thinking,
+            ThinkingMode::Enabled,
+        );
+    }
 }
