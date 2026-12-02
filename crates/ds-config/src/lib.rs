@@ -48,7 +48,7 @@ pub mod hw {
     pub const GB300_HBM_MIB: usize = GB10_UNIFIED_MIB;
     /// Total OS-visible unified GPU/CPU memory in bytes, derived from [`GB300_HBM_MIB`].
     pub const GB300_HBM_BYTES: usize = GB300_HBM_MIB * 1024 * 1024;
-    /// ARMv9 CPU cores on DGX Spark (10x Cortex-X925 + 10x Cortex-A725).
+    /// `ARMv9` CPU cores on DGX Spark (10x Cortex-X925 + 10x Cortex-A725).
     pub const GRACE_CPU_CORES: usize = 20;
     /// Unified coherent LPDDR5X capacity in GiB.
     pub const GRACE_RAM_GIB: usize = UNIFIED_RAM_GIB;
@@ -59,7 +59,7 @@ pub mod hw {
 /// Compile-time verified architecture constants for `Qwen3.8-3.6-27B-blend` (`Q5_K_M` GGUF v3)
 /// on NVIDIA DGX Spark GB10.
 pub mod qwen35 {
-    /// Model identifier served on OpenAI-compatible endpoints.
+    /// Model identifier served on `OpenAI`-compatible endpoints.
     pub const MODEL_ID: &str = "Qwen3.8-3.6-27B-blend";
     /// Default relative model symlink path to the GGUF checkpoint.
     pub const DEFAULT_GGUF_PATH: &str = "models/qwen38-blend/Qwen3.8-3.6-27B-blend-Q5_K_M.gguf";
@@ -73,11 +73,11 @@ pub mod qwen35 {
     pub const NUM_MERGES: usize = 247_587;
     /// Hidden embedding width (`qwen35.embedding_length`).
     pub const HIDDEN_SIZE: usize = 5_120;
-    /// Dense SwiGLU FFN intermediate width (`qwen35.feed_forward_length`).
+    /// Dense `SwiGLU` FFN intermediate width (`qwen35.feed_forward_length`).
     pub const FFN_INTERMEDIATE_SIZE: usize = 17_408;
     /// Total GGUF transformer blocks (`qwen35.block_count`, 64 trunk + 1 MTP).
     pub const NUM_TOTAL_BLOCKS: usize = 65;
-    /// Backbone trunk layers (48 Gated DeltaNet + 16 full GQA).
+    /// Backbone trunk layers (48 Gated `DeltaNet` + 16 full GQA).
     pub const NUM_TRUNK_LAYERS: usize = 64;
     /// Multi-token-prediction layers (`qwen35.nextn_predict_layers`).
     pub const NUM_MTP_LAYERS: usize = 1;
@@ -89,23 +89,23 @@ pub mod qwen35 {
     pub const NUM_KEY_VALUE_HEADS: usize = 4;
     /// Attention key/value head width (`qwen35.attention.key_length`).
     pub const HEAD_DIM: usize = 256;
-    /// Partial NeoX RoPE rotated dimensions (`qwen35.rope.dimension_count`).
+    /// Partial `NeoX` `RoPE` rotated dimensions (`qwen35.rope.dimension_count`).
     pub const ROPE_DIM: usize = 64;
-    /// RoPE frequency base (`qwen35.rope.freq_base`).
+    /// `RoPE` frequency base (`qwen35.rope.freq_base`).
     pub const ROPE_FREQ_BASE: f32 = 10_000_000.0;
-    /// RMSNorm epsilon (`qwen35.attention.layer_norm_rms_epsilon`).
+    /// `RMSNorm` epsilon (`qwen35.attention.layer_norm_rms_epsilon`).
     pub const RMS_NORM_EPS: f32 = 1e-6;
     /// Native context window length (`qwen35.context_length`).
     pub const CONTEXT_LENGTH: usize = 262_144;
-    /// Gated DeltaNet depthwise causal conv1d kernel size (`qwen35.ssm.conv_kernel`).
+    /// Gated `DeltaNet` depthwise causal conv1d kernel size (`qwen35.ssm.conv_kernel`).
     pub const SSM_CONV_KERNEL: usize = 4;
-    /// Gated DeltaNet recurrent state size (`qwen35.ssm.state_size`).
+    /// Gated `DeltaNet` recurrent state size (`qwen35.ssm.state_size`).
     pub const SSM_STATE_SIZE: usize = 128;
-    /// Gated DeltaNet K/Q head group count (`qwen35.ssm.group_count`).
+    /// Gated `DeltaNet` K/Q head group count (`qwen35.ssm.group_count`).
     pub const SSM_GROUP_COUNT: usize = 16;
-    /// Gated DeltaNet V-head / time-step rank (`qwen35.ssm.time_step_rank`).
+    /// Gated `DeltaNet` V-head / time-step rank (`qwen35.ssm.time_step_rank`).
     pub const SSM_TIME_STEP_RANK: usize = 48;
-    /// Gated DeltaNet inner projection width (`qwen35.ssm.inner_size`).
+    /// Gated `DeltaNet` inner projection width (`qwen35.ssm.inner_size`).
     pub const SSM_INNER_SIZE: usize = 6_144;
     /// Begin-of-sequence token ID (`tokenizer.ggml.bos_token_id`).
     pub const BOS_TOKEN_ID: u32 = 248_044;

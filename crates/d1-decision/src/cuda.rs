@@ -244,12 +244,16 @@ pub fn enforce_rtx2000_env() -> Result<()> {
             "refusing to start d1-decision with CUDA_VISIBLE_DEVICES={vis:?}; expected NVIDIA GB10 ({GB10_UUID})"
         );
     }
+    if std::env::var_os("CUDA_DEVICE_MODALITY").is_some() {
+        // SAFETY: called once at startup before any threads or CUDA contexts exist, so the
+        // process-wide environ block is never read or written concurrently.
+        unsafe {
+            std::env::remove_var("CUDA_DEVICE_MODALITY");
+        }
+    }
     // SAFETY: called once at startup before any threads or CUDA contexts exist, so the
     // process-wide environ block is never read or written concurrently.
     unsafe {
-        if std::env::var_os("CUDA_DEVICE_MODALITY").is_some() {
-            std::env::remove_var("CUDA_DEVICE_MODALITY");
-        }
         std::env::set_var("CUDA_VISIBLE_DEVICES", GB10_UUID);
     }
     Ok(())

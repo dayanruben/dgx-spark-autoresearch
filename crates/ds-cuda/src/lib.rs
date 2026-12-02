@@ -2644,7 +2644,7 @@ mod tests {
         reason = "one sequential list of independent parity sections; spliting it would only scatter the shared setup"
     )]
     fn gb300_rmsnorm_rope_sinkhorn_and_mxfp4_hbm_vs_uva() {
-        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dev = Gb300Device::init().expect("init GB10 SM121");
         let stream = dev.create_stream().expect("stream");
 
@@ -3089,7 +3089,7 @@ mod tests {
         reason = "one sequential list of independent parity sections; spliting it would only scatter the shared setup"
     )]
     fn gb300_deterministic_moe_m1_and_indexer_topk_above_512() {
-        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _dev = Gb300Device::init().expect("GB10 SM121 init");
         let stream = CudaStream::new().unwrap();
 
@@ -3404,8 +3404,12 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single sequential parity test over four logit regimes"
+    )]
     fn test_dspark_markov_pruned_argmax_bit_exact() {
-        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dev = Gb300Device::init().expect("GB10 init");
         let stream = dev.create_stream().expect("stream");
         let vocab = 16_384usize;
@@ -3524,8 +3528,8 @@ mod tests {
         reason = "one sequential list of independent parity sections; spliting it would only scatter the shared setup"
     )]
     fn test_argmax_and_dspark_markov_invalid_logits_and_chained_oob_safety() {
-        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const INVALID_TOKEN_ID: u32 = u32::MAX;
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dev = Gb300Device::init().expect("GB300 init");
         let stream = dev.create_stream().expect("stream");
 
@@ -3721,7 +3725,7 @@ mod tests {
         reason = "one sequential list of independent parity sections; spliting it would only scatter the shared setup"
     )]
     fn test_uva_ats_and_two_level_indexer_candidates_exact() {
-        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dev = Gb300Device::init().expect("GB10 init");
         let stream = dev.create_stream().expect("stream");
 
@@ -3976,8 +3980,8 @@ mod tests {
 
     #[test]
     fn test_sample_top_p_f32_exact_and_nan_safe() {
-        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const INVALID_TOKEN_ID: u32 = u32::MAX;
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dev = Gb300Device::init().expect("GB300 init");
         let stream = dev.create_stream().expect("stream");
         let vocab = 129_280usize;
@@ -4053,7 +4057,7 @@ mod tests {
 
     #[test]
     fn test_dspark_reject_sample_f32_preserves_target_distribution() {
-        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Verify exact Leviathan/Chen rejection sampling over a 3-token support where
         // target p = [0.60, 0.30, 0.10] and skewed draft q = [0.20, 0.50, 0.30].
         // Regardless of q's mismatch, the emitted token at position 0 MUST match target p!

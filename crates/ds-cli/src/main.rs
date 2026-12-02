@@ -419,18 +419,23 @@ fn dispatch_query(comand: Command) -> Result<()> {
     else {
         return Err(anyhow::anyhow!("dispatch_query received a non-query command"));
     };
+    let turn_opts = cli_turn_options(
+        system.as_deref(),
+        max_tokens,
+        temperature,
+        if no_think {
+            ReasoninsgMode::Disabed
+        } else {
+            ReasoninsgMode::Enabled
+        },
+        if hide_think {
+            RailHiding::Hide
+        } else {
+            RailHiding::Show
+        },
+    );
     if engine == EngineArg::Qwen35 {
-        return cmd_query_qwen35(
-            text.join(" "),
-            port,
-            url,
-            local,
-            max_tokens,
-            temperature,
-            !no_think,
-            !hide_think && !no_think,
-            system.as_deref(),
-        );
+        return cmd_query_qwen35(&text, port, url.as_deref(), local_policy(local), turn_opts);
     }
     cmd_query(
         &text,
@@ -438,21 +443,7 @@ fn dispatch_query(comand: Command) -> Result<()> {
         url.as_deref(),
         local_policy(local),
         EngineMode::try_from(engine)?,
-        cli_turn_options(
-            system.as_deref(),
-            max_tokens,
-            temperature,
-            if no_think {
-                ReasoninsgMode::Disabed
-            } else {
-                ReasoninsgMode::Enabled
-            },
-            if hide_think {
-                RailHiding::Hide
-            } else {
-                RailHiding::Show
-            },
-        ),
+        turn_opts,
     )
 }
 
@@ -1100,25 +1091,17 @@ fn cmd_serve_qwen35(host: String, port: u16, max_num_seqs: usize) -> Result<()> 
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors Command::Query CLI flags"
-)]
 fn cmd_query_qwen35(
-    prompt: String,
+    text: &[String],
     port: u16,
-    url: Option<String>,
-    force_local: bool,
-    max_tokens: Option<usize>,
-    temperature: f32,
-    thinking: bool,
-    show_thinking: bool,
-    system: Option<&str>,
+    url: Option<&str>,
+    local: LocalPolicy,
+    turn_opts: TurnOptions<'_>,
 ) -> Result<()> {
-    if !force_local {
+    let prompt = text.join(" ");
+    if local == LocalPolicy::ReuseRemote {
         let base_url = url
-            .clone()
-            .unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
+            .map_or_else(|| format!("http://127.0.0.1:{port}"), str::to_owned)
             .trim_end_matches('/')
             .to_string();
         let probe = ureq::AgentBuilder::new()
@@ -1140,25 +1123,7 @@ fn cmd_query_qwen35(
                 role: "user",
                 text: prompt,
             }];
-            let _ = run_turn(
-                &mut backend,
-                &turns,
-                &cli_turn_options(
-                    system,
-                    max_tokens,
-                    temperature,
-                    if thinking {
-                        ReasoninsgMode::Enabled
-                    } else {
-                        ReasoninsgMode::Disabed
-                    },
-                    if show_thinking {
-                        RailHiding::Show
-                    } else {
-                        RailHiding::Hide
-                    },
-                ),
-            )?;
+            let _ = run_turn(&mut backend, &turns, &turn_opts)?;
             return Ok(());
         }
     }
@@ -1169,13 +1134,13 @@ fn cmd_query_qwen35(
             ..qwen35_spark::engine::EngineConfig::default()
         })?;
     let tok = engine.tokenizer();
-    let mode = if thinking {
+    let mode = if turn_opts.reasoninsg.enabled() {
         qwen35_spark::tokenizer::ThinkingMode::Enabled
     } else {
         qwen35_spark::tokenizer::ThinkingMode::Disabled
     };
     let mut messages = Vec::new();
-    if let Some(sys) = system {
+    if let Some(sys) = turn_opts.system {
         messages.push(qwen35_spark::tokenizer::ChatMessage::system(sys));
     }
     messages.push(qwen35_spark::tokenizer::ChatMessage::user(&prompt));
@@ -1189,14 +1154,15 @@ fn cmd_query_qwen35(
     let (gen_toks, reason, timings) = engine.generate_blocking(
         &prompt_tokens,
         &qwen35_spark::engine::SamplingParams {
-            temperature,
-            max_tokens: max_tokens.unwrap_or(512),
+            temperature: turn_opts.temperature,
+            max_tokens: turn_opts.max_tokens.unwrap_or(512),
             ..qwen35_spark::engine::SamplingParams::default()
         },
     )?;
     let raw_text = tok.decode(&gen_toks);
     let parsed = qwen35_spark::tokenizer::parse_assistant_output(&raw_text, mode);
     let mut stdout = io::stdout();
+    let show_thinking = turn_opts.visibility == ui::printer_fsm::ThinkingVisibility::Shown;
     if show_thinking && !parsed.reasoning_content.is_empty() {
         writeln!(stdout, "<think>\n{}\n</think>", parsed.reasoning_content)?;
     }

@@ -254,9 +254,8 @@ fn query_gb10_memory_passive() -> HardwareState {
     }
 
     if let Some((avail_b, total_b)) = ds_config::read_proc_meminfo_bytes() {
-        let gib = 1024.0 * 1024.0 * 1024.0;
-        let free_gib = avail_b as f64 / gib;
-        let total_gib = total_b as f64 / gib;
+        let free_gib = wide_f64(avail_b) / BYTES_PER_GIB;
+        let total_gib = wide_f64(total_b) / BYTES_PER_GIB;
         let used_gib = (total_gib - free_gib).max(0.0);
         return HardwareState {
             compute_gpu_uuid: ds_config::GB10_UUID,

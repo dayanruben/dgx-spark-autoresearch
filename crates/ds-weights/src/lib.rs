@@ -142,7 +142,7 @@ pub struct TensorMeta {
     pub file_offset: usize,
     /// Payload length of this tensor in bytes.
     pub byte_len: usize,
-    /// Planned device or host placement for the DeepSeek residency algorithm.
+    /// Planned device or host placement for the `DeepSeek` residency algorithm.
     pub tier: MemoryTier,
 }
 
