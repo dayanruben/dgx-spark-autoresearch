@@ -1,4 +1,10 @@
+//! Build script for the native SM121 CUDA kernels (DGX Spark GB10).
+//!
+//! Compiles every `.cu` in `csrc/` with `nvcc -gencode=arch=compute_121a,code=sm_121a`
+//! (plus `-Xptxas=-v` written to `ptxas_sm121.log`), archives the objs into `libds_kernels.a`,
+//! and advertises the native search paths and linked libs to `rustc`.
 use std::env;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -30,7 +36,7 @@ fn main() {
     for f in &cu_files {
         let stem = PathBuf::from(f)
             .file_stem()
-            .unwrap()
+            .expect("a `.cu` source always has a file stem")
             .to_string_lossy()
             .to_string();
         let obj = out_dir.join(format!("{stem}.o"));
@@ -39,7 +45,7 @@ fn main() {
                 "-c",
                 f,
                 "-o",
-                obj.to_str().unwrap(),
+                obj.to_str().expect("output objs live in a UTF-8 path"),
                 "-gencode=arch=compute_121a,code=sm_121a",
                 "-DDS_TARGET_SM121=1",
                 "-O3",
@@ -51,16 +57,17 @@ fn main() {
                 "-I",
                 "csrc",
                 "-I",
-                cuda_inc.to_str().unwrap(),
+                cuda_inc.to_str().expect("the CUDA include dir is a UTF-8 path"),
             ])
             .output()
             .expect("failed to invoke nvcc");
         if !output.status.success() {
-            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            println!("{}", String::from_utf8_lossy(&output.stderr));
             panic!("nvcc failed compiling {f}");
         }
-        ptxas_report.push_str(&format!("=== {f} ===\n"));
-        ptxas_report.push_str(&String::from_utf8_lossy(&output.stderr));
+        let report = String::from_utf8_lossy(&output.stderr);
+        let _ = writeln!(&mut ptxas_report, "=== {f} ===");
+        let _ = write!(&mut ptxas_report, "{report}");
         objs.push(obj);
     }
     let _ = std::fs::write(out_dir.join("ptxas_sm121.log"), &ptxas_report);

@@ -330,6 +330,15 @@ fn sub_generation(
     admitted: AdmittedRequest,
 ) -> std::result::Result<(flume::Receiver<StreamEvent>, usize, bool), HttpResponse> {
     let prompt_len = admitted.prompt_tokens.len();
+    let structured_output = req.structured_output_spec().map_err(|msg| {
+        error_response(
+            400,
+            msg,
+            "invalid_request_error",
+            Some("response_format"),
+            "invalid_response_format",
+        )
+    })?;
     let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     let gen_req = GenerationRequest {
         request_id: admitted.request_id,
@@ -342,6 +351,7 @@ fn sub_generation(
         has_tools: tools_allowed && !req.tools.is_empty(),
         thinking_enabled: admitted.thinking_enabled,
         images: admitted.images,
+        structured_output,
     };
     let rx = state.engine.submit(gen_req).map_err(|e| {
         error_response(
@@ -1335,7 +1345,7 @@ mod tests {
     fn spawn_test_server(mode: EngineMode, admission_override: Option<EngineMode>) -> (MonoioServerHandle, ureq::Agent) {
         let engine = match admission_override {
             Some(adm) => EngineHandle::spawn_mock_for_admission_test(adm, 4).unwrap(),
-            None => EngineHandle::spawn(mode, PathBuf::new(), 4, None).unwrap(),
+            None => EngineHandle::spawn(mode, &PathBuf::new(), 4, None).unwrap(),
         };
         let state = Arc::new(AppState {
             engine,

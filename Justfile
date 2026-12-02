@@ -16,21 +16,28 @@ verify-specs:
       echo "everystate not installed; skipping TLA+ spec check"
     fi
 
-# Run Rust trace-conformance tests (`everystate conform`) across frontend, engine, server, and CLI.
+# Run Rust trace-conformance tests (`everystate conform`) across all 15 TLA+ modules.
 test-conform:
     cargo test --release -p ds-frontend everystate_conform_ -- --nocapture
     cargo test --release -p ds-engine everystate_conform_ -- --nocapture
     cargo test --release -p ds-server everystate_conform_ -- --nocapture
+    cargo test --release -p d1-decision everystate_conform_ -- --nocapture
     cargo test --release -p ds-cli --bin ds printer_fsm_tests -- --nocapture
 
-# Run all TLA+ specs (if everystate is installed) + workspace CPU & conform tests (safe alongside live server).
-test: verify-specs
-    cargo test --release -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-engine -p ds-server -- --skip gb300_
+# Strict BeautifulRust clippy (-D warnings) across the entire workspace (0 warnings).
+clippy:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Alias of `clippy`: the whole-workspace strict lints of every crate and every target.
+clippy-all:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Full gate: all 23 TLA+ specs + 27 mutations + strict clippy + workspace CPU & conform tests (safe alongside live server).
+test: verify-specs clippy
+    cargo test --release -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-engine -p ds-server -p ds-bench -p qwen3-embed -- --skip gb300_
     cargo test --release -p d1-decision -- --skip rtx2000_
-    cargo test --release -p qwen3-embed
     cargo test --release -p qwen35-spark
     cargo test --release -p ds-cli --bin ds -- --skip gb300_
-    cargo test --release -p ds-bench
 
 # Run native SM121a GPU kernel unit tests on NVIDIA DGX Spark GB10.
 test-cuda:
