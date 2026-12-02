@@ -731,7 +731,9 @@ impl ScratchBuffers {
             d_sample_temps: UvaPinnedBuf::alloc(max_batch)?,
             d_sample_top_ps: UvaPinnedBuf::alloc(max_batch)?,
             d_sample_rng_u: UvaPinnedBuf::alloc(max_batch)?,
-            d_logit_mask: UvaPinnedBuf::alloc(max_batch * crate::structured::LOGIT_MASK_WORDS)?,
+            d_logit_mask: UvaPinnedBuf::alloc(
+                max_batch.max(16) * crate::structured::LOGIT_MASK_WORDS,
+            )?,
             d_token_ids: UvaPinnedBuf::alloc(max_batch)?,
             d_pos_ids: UvaPinnedBuf::alloc(max_batch)?,
             d_init_pre: DeviceBuf::alloc(max_batch * hc)?,
@@ -2976,7 +2978,7 @@ impl Gb300ModelRunner {
         // (12,880 = same HBM as flat 40x322, clamped to [256, 384] per layer -> mathematically
         // minimizes total cold Grace-C2C expert misses across all 40 layers, 100% lossless!).
         let total_hbm_budget: usize = ds41::NUM_HIDDEN_LAYERS
-            * ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8);
+            * ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(12);
         let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
         let mut per_layer_hot = [ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8);
             ds41::NUM_HIDDEN_LAYERS];
@@ -3044,7 +3046,7 @@ impl Gb300ModelRunner {
         }
         drop(staging);
 
-        let max_batch = max_batch.max(8);
+        let max_batch = max_batch.max(16);
         on_phase("Loading DSpark-5 MTP draft head (3 layers + 128 HBM experts)");
         let dspark = match DsparkState::load(store, max_batch, &stream) {
             Ok(ds) => {
