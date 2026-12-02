@@ -201,6 +201,20 @@ int qwen35_rmsnorm_f32(
     float eps,
     qwen35_stream_t stream);
 
+// Fused MTP concatenation + double RMSNorm:
+// out_2d[t, 0..d]   = rmsnorm(e_f32[t, :], enorm_w, eps)
+// out_2d[t, d..2*d] = rmsnorm(h_f32[t, :], hnorm_w, eps)
+int qwen35_mtp_concat_norm_f32(
+    const float* e_f32,
+    const float* h_f32,
+    const float* enorm_w,
+    const float* hnorm_w,
+    float* out_2d,
+    int m,
+    int d,
+    float eps,
+    qwen35_stream_t stream);
+
 // Fused RMSNorm + Q8_1_F32 quantization (eliminates intermediate FP32 global write/read).
 // Requires d % 32 == 0.
 int qwen35_rmsnorm_q8_1_f32(

@@ -24,24 +24,27 @@ use crate::cuda::{
     gated_delta_net_packed_f32, gated_delta_net_packed_row_f32, gated_rmsnorm_silu_f32,
     gated_rmsnorm_silu_q8_1_f32, gdn_prep_packed_f32, gemm_q5k_bf16_in, gemm_q5k_f32,
     gemm_q6k_bf16_in, gemm_q6k_f32, gemv_q5k_gate_up_swiglu, gemv_q5k_q8_1, gemv_q6k_q8_1,
-    gqa_attn_decode_f32, gqa_attn_decode_row_f32, gqa_attn_prefill_f32, q8_1_bytes,
-    quantize_q8_1, release_upload_staging, residual_add_inplace_f32, residual_add_rmsnorm_q8_1_f32,
-    rmsnorm_f32, rmsnorm_q8_1_f32, sample_top_k_p_row_f32, split_q_gate_norm_rope_f32,
-    split_q_gate_norm_rope_row_f32, swiglu_to_bf16,
+    gqa_attn_decode_f32, gqa_attn_decode_row_f32, gqa_attn_prefill_f32, mtp_concat_norm_f32,
+    q8_1_bytes, quantize_q8_1, release_upload_staging, residual_add_inplace_f32,
+    residual_add_rmsnorm_q8_1_f32, rmsnorm_f32, rmsnorm_q8_1_f32, sample_top_k_p_row_f32,
+    split_q_gate_norm_rope_f32, split_q_gate_norm_rope_row_f32, swiglu_to_bf16,
 };
 use crate::gguf::{GgmlType, GgufFile, Qwen35Config};
 use crate::tokenizer::Qwen35Tokenizer;
 
 /// Maximum batch size natively supported by SM121 `Q5_K`/`Q6_K` batched decode GEMV.
 pub const MAX_DECODE_BATCH: usize = 4;
+const MTP_DRAFT_LEN: usize = 3;
+const SAMPLE_TOP_K_CAP: usize = 64;
 const GIB: usize = 1024 * 1024 * 1024;
 const PREFIX_CACHE_BYTES: usize = 4 * GIB;
 const RUNTIME_HEADROOM_BYTES: usize = 8 * GIB;
 const SCRATCH_BUDGET_BYTES: usize = 2 * GIB;
 
 fn slot_state_bytes(config: &Qwen35Config, context: usize) -> usize {
-    let attention = config.trunk_layer_count / config.full_attention_interval;
-    let recurrent = config.trunk_layer_count - attention;
+    let trunk_attention = config.trunk_layer_count / config.full_attention_interval;
+    let attention = trunk_attention + config.nextn_predict_layers;
+    let recurrent = config.trunk_layer_count - trunk_attention;
     let kv = 2 * config.head_count_kv * config.key_length * context * size_of::<u16>();
     let conv_width = 2 * config.ssm_group_count * config.ssm_state_size + config.ssm_inner_size;
     let conv = (config.ssm_conv_kernel - 1) * conv_width;
@@ -60,6 +63,8 @@ pub struct EngineConfig {
     pub prefill_chunk: usize,
     /// Maximum number of hybrid prefix-state snapshots retained in GPU memory.
     pub max_prefix_snapshots: usize,
+    /// Enable native `blk.64` Multi-Token Prediction (MTP) speculative decoding for `B=1` decode.
+    pub enable_mtp: bool,
 }
 
 impl Default for EngineConfig {
@@ -69,6 +74,7 @@ impl Default for EngineConfig {
             max_slots: 4,
             prefill_chunk: 2048,
             max_prefix_snapshots: 8,
+            enable_mtp: true,
         }
     }
 }
@@ -190,6 +196,12 @@ pub struct EngineMetrics {
     pub active_slots: AtomicUsize,
     /// Last observed batch decode throughput (tok/s * 100, fixed-point).
     pub last_decode_tps_x100: AtomicU64,
+    /// Total `blk.64` MTP speculative decode rounds executed.
+    pub mtp_rounds_total: AtomicU64,
+    /// Total draft tokens proposed by `blk.64`.
+    pub mtp_drafts_total: AtomicU64,
+    /// Total draft tokens accepted cleanly by trunk verification.
+    pub mtp_accepted_total: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -333,9 +345,85 @@ struct TrunkLayer {
 }
 
 #[derive(Debug)]
+struct MtpLayerWeights {
+    enorm: Q35Buf<f32>,
+    hnorm: Q35Buf<f32>,
+    eh_proj: QuantWeight,
+    attn_norm: Q35Buf<f32>,
+    attn: FullAttnLayerWeights,
+    post_attn_norm: Q35Buf<f32>,
+    ffn_gate: QuantWeight,
+    ffn_up: QuantWeight,
+    ffn_down: QuantWeight,
+    shared_head_norm: Q35Buf<f32>,
+}
+
+impl MtpLayerWeights {
+    fn load(gguf: &GgufFile, il: usize, slot_idx: usize, stream: &Q35Stream) -> Result<(Self, usize)> {
+        let pfx = format!("blk.{il}");
+        let enorm = upload_f32(gguf, &format!("{pfx}.nextn.enorm.weight"), stream)?;
+        let hnorm = upload_f32(gguf, &format!("{pfx}.nextn.hnorm.weight"), stream)?;
+        let eh_proj = QuantWeight::upload(gguf, &format!("{pfx}.nextn.eh_proj.weight"), stream)?;
+        let attn_norm = upload_f32(gguf, &format!("{pfx}.attn_norm.weight"), stream)?;
+        let q_proj = QuantWeight::upload(gguf, &format!("{pfx}.attn_q.weight"), stream)?;
+        let k_proj = QuantWeight::upload(gguf, &format!("{pfx}.attn_k.weight"), stream)?;
+        let v_proj = QuantWeight::upload(gguf, &format!("{pfx}.attn_v.weight"), stream)?;
+        let q_norm = upload_f32(gguf, &format!("{pfx}.attn_q_norm.weight"), stream)?;
+        let k_norm = upload_f32(gguf, &format!("{pfx}.attn_k_norm.weight"), stream)?;
+        let o_proj = QuantWeight::upload(gguf, &format!("{pfx}.attn_output.weight"), stream)?;
+        let post_attn_norm =
+            upload_f32(gguf, &format!("{pfx}.post_attention_norm.weight"), stream)?;
+        let ffn_gate = QuantWeight::upload(gguf, &format!("{pfx}.ffn_gate.weight"), stream)?;
+        let ffn_up = QuantWeight::upload(gguf, &format!("{pfx}.ffn_up.weight"), stream)?;
+        let ffn_down = QuantWeight::upload(gguf, &format!("{pfx}.ffn_down.weight"), stream)?;
+        let shared_head_norm =
+            upload_f32(gguf, &format!("{pfx}.nextn.shared_head_norm.weight"), stream)?;
+
+        let bytes = enorm.byte_len()
+            + hnorm.byte_len()
+            + eh_proj.buf.byte_len()
+            + attn_norm.byte_len()
+            + q_proj.buf.byte_len()
+            + k_proj.buf.byte_len()
+            + v_proj.buf.byte_len()
+            + q_norm.byte_len()
+            + k_norm.byte_len()
+            + o_proj.buf.byte_len()
+            + post_attn_norm.byte_len()
+            + ffn_gate.buf.byte_len()
+            + ffn_up.buf.byte_len()
+            + ffn_down.buf.byte_len()
+            + shared_head_norm.byte_len();
+
+        let layer = Self {
+            enorm,
+            hnorm,
+            eh_proj,
+            attn_norm,
+            attn: FullAttnLayerWeights {
+                q_proj,
+                k_proj,
+                v_proj,
+                q_norm,
+                k_norm,
+                o_proj,
+                slot_idx,
+            },
+            post_attn_norm,
+            ffn_gate,
+            ffn_up,
+            ffn_down,
+            shared_head_norm,
+        };
+        Ok((layer, bytes))
+    }
+}
+
+#[derive(Debug)]
 struct ModelWeights {
     token_embd: QuantWeight,
     layers: Vec<TrunkLayer>,
+    mtp: Option<MtpLayerWeights>,
     output_norm: Q35Buf<f32>,
     output: QuantWeight,
     n_gdn_layers: usize,
@@ -452,12 +540,23 @@ impl ModelWeights {
         let output_norm = upload_f32(gguf, "output_norm.weight", stream)?;
         let output = QuantWeight::upload(gguf, "output.weight", stream)?;
         total_bytes += output_norm.byte_len() + output.buf.byte_len();
+
+        let mtp = if cfg.nextn_predict_layers > 0 {
+            let (layer, mtp_bytes) =
+                MtpLayerWeights::load(gguf, cfg.trunk_layer_count, attn_idx, stream)?;
+            total_bytes += mtp_bytes;
+            Some(layer)
+        } else {
+            None
+        };
+
         stream.sync()?;
         release_upload_staging()?;
 
         Ok(Self {
             token_embd,
             layers,
+            mtp,
             output_norm,
             output,
             n_gdn_layers: gdn_idx,
@@ -473,6 +572,11 @@ struct SlotState {
     ssm_states: Vec<Q35Buf<f32>>,
     k_caches: Vec<Q35Buf<u16>>,
     v_caches: Vec<Q35Buf<u16>>,
+    mtp_k_cache: Option<Q35Buf<u16>>,
+    mtp_v_cache: Option<Q35Buf<u16>>,
+    mtp_pending_h: Option<Q35Buf<f32>>,
+    mtp_pos: usize,
+    mtp_synced: bool,
     d_pos: Q35Buf<i32>,
     d_seq_len: Q35Buf<i32>,
     d_token_in: Q35Buf<i32>,
@@ -481,11 +585,18 @@ struct SlotState {
     tokens: Vec<u32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum MtpSlotMode {
+    Disabled,
+    Enabled,
+}
+
 impl SlotState {
     fn alloc(
         cfg: &Qwen35Config,
         n_gdn: usize,
         n_attn: usize,
+        mtp_mode: MtpSlotMode,
         max_ctx: usize,
         stream: &Q35Stream,
     ) -> Result<Self> {
@@ -508,11 +619,27 @@ impl SlotState {
             v_caches.push(Q35Buf::<u16>::alloc(kv_elems)?);
         }
 
+        let has_mtp = matches!(mtp_mode, MtpSlotMode::Enabled);
+        let (mtp_key_buf, mtp_val_buf, mtp_pending_h) = if has_mtp {
+            (
+                Some(Q35Buf::<u16>::alloc(kv_elems)?),
+                Some(Q35Buf::<u16>::alloc(kv_elems)?),
+                Some(Q35Buf::<f32>::alloc_zeroed(cfg.embedding_length, stream)?),
+            )
+        } else {
+            (None, None, None)
+        };
+
         Ok(Self {
             conv_states,
             ssm_states,
             k_caches,
             v_caches,
+            mtp_k_cache: mtp_key_buf,
+            mtp_v_cache: mtp_val_buf,
+            mtp_pending_h,
+            mtp_pos: 0,
+            mtp_synced: has_mtp,
             d_pos: Q35Buf::<i32>::alloc_zeroed(1, stream)?,
             d_seq_len: Q35Buf::<i32>::alloc_zeroed(1, stream)?,
             d_token_in: Q35Buf::<i32>::alloc_zeroed(1, stream)?,
@@ -523,12 +650,17 @@ impl SlotState {
     }
 
     fn reset(&mut self, stream: &Q35Stream) -> Result<()> {
-        for c in &mut self.conv_states {
-            c.zero(stream)?;
+        for conv in &mut self.conv_states {
+            conv.zero(stream)?;
         }
-        for s in &mut self.ssm_states {
-            s.zero(stream)?;
+        for ssm in &mut self.ssm_states {
+            ssm.zero(stream)?;
         }
+        if let Some(pending) = &mut self.mtp_pending_h {
+            pending.zero(stream)?;
+        }
+        self.mtp_pos = 0;
+        self.mtp_synced = self.mtp_k_cache.is_some();
         self.pos = 0;
         self.tokens.clear();
         Ok(())
@@ -542,11 +674,60 @@ struct PrefixSnapshot {
     ssm_states: Vec<Q35Buf<f32>>,
     k_caches: Vec<Q35Buf<u16>>,
     v_caches: Vec<Q35Buf<u16>>,
+    mtp_k_cache: Option<Q35Buf<u16>>,
+    mtp_v_cache: Option<Q35Buf<u16>>,
+    mtp_pending_h: Option<Q35Buf<f32>>,
+    mtp_synced: bool,
     last_used: u64,
     bytes: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct KvWindow {
+    n_kv: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    n_toks: usize,
+}
+
 impl PrefixSnapshot {
+    fn capture_kv_compact(
+        src_k: &Q35Buf<u16>,
+        src_v: &Q35Buf<u16>,
+        win: KvWindow,
+        stream: &Q35Stream,
+    ) -> Result<(Q35Buf<u16>, Q35Buf<u16>)> {
+        let compact_elems = win.n_kv * win.n_toks * win.head_dim;
+        let mut dst_k = Q35Buf::<u16>::alloc(compact_elems)?;
+        let mut dst_v = Q35Buf::<u16>::alloc(compact_elems)?;
+        for kh in 0..win.n_kv {
+            let src_off = kh * win.max_ctx * win.head_dim;
+            let dst_off = kh * win.n_toks * win.head_dim;
+            let count = win.n_toks * win.head_dim;
+            dst_k.copy_range_from_device(dst_off, src_k, src_off, count, stream)?;
+            dst_v.copy_range_from_device(dst_off, src_v, src_off, count, stream)?;
+        }
+        Ok((dst_k, dst_v))
+    }
+
+    fn restore_kv_compact(
+        dst_k: &mut Q35Buf<u16>,
+        dst_v: &mut Q35Buf<u16>,
+        src_k: &Q35Buf<u16>,
+        src_v: &Q35Buf<u16>,
+        win: KvWindow,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        for kh in 0..win.n_kv {
+            let src_off = kh * win.n_toks * win.head_dim;
+            let dst_off = kh * win.max_ctx * win.head_dim;
+            let count = win.n_toks * win.head_dim;
+            dst_k.copy_range_from_device(dst_off, src_k, src_off, count, stream)?;
+            dst_v.copy_range_from_device(dst_off, src_v, src_off, count, stream)?;
+        }
+        Ok(())
+    }
+
     fn capture_from_slot(
         slot: &SlotState,
         cfg: &Qwen35Config,
@@ -568,30 +749,43 @@ impl PrefixSnapshot {
             dst.copy_from_device(src, src.len(), stream)?;
             ssm_states.push(dst);
         }
-        let n_kv = cfg.head_count_kv;
-        let hd = cfg.key_length;
-        let compact_elems = n_kv * n_toks * hd;
+        let win = KvWindow {
+            n_kv: cfg.head_count_kv,
+            head_dim: cfg.key_length,
+            max_ctx,
+            n_toks,
+        };
         let mut k_caches = Vec::with_capacity(slot.k_caches.len());
         let mut v_caches = Vec::with_capacity(slot.v_caches.len());
         for (src_k, src_v) in slot.k_caches.iter().zip(slot.v_caches.iter()) {
-            let mut dst_k = Q35Buf::<u16>::alloc(compact_elems)?;
-            let mut dst_v = Q35Buf::<u16>::alloc(compact_elems)?;
-            for kh in 0..n_kv {
-                let src_off = kh * max_ctx * hd;
-                let dst_off = kh * n_toks * hd;
-                let count = n_toks * hd;
-                dst_k.copy_range_from_device(dst_off, src_k, src_off, count, stream)?;
-                dst_v.copy_range_from_device(dst_off, src_v, src_off, count, stream)?;
-            }
+            let (dst_k, dst_v) = Self::capture_kv_compact(src_k, src_v, win, stream)?;
             k_caches.push(dst_k);
             v_caches.push(dst_v);
         }
+
+        let (snap_mtp_k, snap_mtp_v, mtp_pending_h, mtp_synced) = if slot.mtp_synced
+            && slot.mtp_pos == n_toks
+            && let (Some(mk), Some(mv), Some(mp)) =
+                (&slot.mtp_k_cache, &slot.mtp_v_cache, &slot.mtp_pending_h)
+        {
+            let (dk, dv) = Self::capture_kv_compact(mk, mv, win, stream)?;
+            let mut dp = Q35Buf::<f32>::alloc(mp.len())?;
+            dp.copy_from_device(mp, mp.len(), stream)?;
+            (Some(dk), Some(dv), Some(dp), true)
+        } else {
+            (None, None, None, false)
+        };
+
         Ok(Self {
             tokens: slot.tokens[..n_toks].to_vec(),
             conv_states,
             ssm_states,
             k_caches,
             v_caches,
+            mtp_k_cache: snap_mtp_k,
+            mtp_v_cache: snap_mtp_v,
+            mtp_pending_h,
+            mtp_synced,
             last_used: tick,
             bytes,
         })
@@ -611,22 +805,36 @@ impl PrefixSnapshot {
         for (dst, src) in slot.ssm_states.iter_mut().zip(self.ssm_states.iter()) {
             dst.copy_from_device(src, src.len(), stream)?;
         }
-        let n_kv = cfg.head_count_kv;
-        let hd = cfg.key_length;
+        let win = KvWindow {
+            n_kv: cfg.head_count_kv,
+            head_dim: cfg.key_length,
+            max_ctx,
+            n_toks,
+        };
         for ((dst_k, dst_v), (src_k, src_v)) in slot
             .k_caches
             .iter_mut()
             .zip(slot.v_caches.iter_mut())
             .zip(self.k_caches.iter().zip(self.v_caches.iter()))
         {
-            for kh in 0..n_kv {
-                let src_off = kh * n_toks * hd;
-                let dst_off = kh * max_ctx * hd;
-                let count = n_toks * hd;
-                dst_k.copy_range_from_device(dst_off, src_k, src_off, count, stream)?;
-                dst_v.copy_range_from_device(dst_off, src_v, src_off, count, stream)?;
-            }
+            Self::restore_kv_compact(dst_k, dst_v, src_k, src_v, win, stream)?;
         }
+
+        if self.mtp_synced
+            && let (Some(mk), Some(mv), Some(mp)) =
+                (&mut slot.mtp_k_cache, &mut slot.mtp_v_cache, &mut slot.mtp_pending_h)
+            && let (Some(sk), Some(sv), Some(sp)) =
+                (&self.mtp_k_cache, &self.mtp_v_cache, &self.mtp_pending_h)
+        {
+            Self::restore_kv_compact(mk, mv, sk, sv, win, stream)?;
+            mp.copy_from_device(sp, sp.len(), stream)?;
+            slot.mtp_pos = n_toks;
+            slot.mtp_synced = true;
+        } else {
+            slot.mtp_pos = 0;
+            slot.mtp_synced = false;
+        }
+
         slot.pos = n_toks;
         slot.tokens.clear();
         slot.tokens.extend_from_slice(&self.tokens);
@@ -667,19 +875,45 @@ struct ScratchWorkspace {
     ffn_gate: Q35Buf<f32>,
     ffn_up: Q35Buf<f32>,
     logits: Q35Buf<f32>,
+    // MTP speculative decoding & exact GDN rollback buffers
+    mtp_h_trunk: Q35Buf<f32>,
+    mtp_h_cur: Q35Buf<f32>,
+    mtp_h_next: Q35Buf<f32>,
+    mtp_backup_conv: Vec<Q35Buf<f32>>,
+    mtp_backup_ssm: Vec<Q35Buf<f32>>,
+    mtp_replay_qkv: Vec<Q35Buf<f32>>,
+    mtp_replay_alpha: Vec<Q35Buf<f32>>,
+    mtp_replay_beta: Vec<Q35Buf<f32>>,
+    mtp_host_logits: Vec<f32>,
 }
 
 impl ScratchWorkspace {
-    fn alloc(cfg: &Qwen35Config, max_chunk: usize) -> Result<Self> {
+    fn alloc(cfg: &Qwen35Config, max_chunk: usize, n_gdn: usize) -> Result<Self> {
         let d = cfg.embedding_length;
         let ffn = cfg.feed_forward_length;
         let conv_dim = 2 * cfg.ssm_group_count * cfg.ssm_state_size + cfg.ssm_inner_size;
+        let conv_elems = (cfg.ssm_conv_kernel - 1) * conv_dim;
+        let nv = cfg.ssm_time_step_rank;
+        let ssm_elems = nv * cfg.ssm_state_size * cfg.ssm_state_size;
         let q_dim = cfg.head_count * cfg.key_length;
         let kv_dim = cfg.head_count_kv * cfg.key_length;
         let max_q8_k = ffn.max(d).max(cfg.ssm_inner_size).max(q_dim);
         let q8_bytes = q8_1_bytes(MAX_DECODE_BATCH, max_q8_k)?;
         // 192 MiB holds full dequantized BF16 weights up to FFN [17408, 5120] (170 MiB) in 1 call
         let gemm_scratch_bytes = 192 * 1024 * 1024;
+
+        let mut mtp_backup_conv = Vec::with_capacity(n_gdn);
+        let mut mtp_backup_ssm = Vec::with_capacity(n_gdn);
+        let mut mtp_replay_qkv = Vec::with_capacity(n_gdn);
+        let mut mtp_replay_alpha = Vec::with_capacity(n_gdn);
+        let mut mtp_replay_beta = Vec::with_capacity(n_gdn);
+        for _ in 0..n_gdn {
+            mtp_backup_conv.push(Q35Buf::<f32>::alloc(conv_elems)?);
+            mtp_backup_ssm.push(Q35Buf::<f32>::alloc(ssm_elems)?);
+            mtp_replay_qkv.push(Q35Buf::<f32>::alloc(MAX_DECODE_BATCH * conv_dim)?);
+            mtp_replay_alpha.push(Q35Buf::<f32>::alloc(MAX_DECODE_BATCH * nv)?);
+            mtp_replay_beta.push(Q35Buf::<f32>::alloc(MAX_DECODE_BATCH * nv)?);
+        }
 
         Ok(Self {
             token_ids: Q35Buf::<i32>::alloc(max_chunk)?,
@@ -709,8 +943,193 @@ impl ScratchWorkspace {
             ffn_gate: Q35Buf::<f32>::alloc(max_chunk * ffn)?,
             ffn_up: Q35Buf::<f32>::alloc(max_chunk * ffn)?,
             logits: Q35Buf::<f32>::alloc(MAX_DECODE_BATCH * cfg.vocab_size)?,
+            mtp_h_trunk: Q35Buf::<f32>::alloc(max_chunk * d)?,
+            mtp_h_cur: Q35Buf::<f32>::alloc(d)?,
+            mtp_h_next: Q35Buf::<f32>::alloc(d)?,
+            mtp_backup_conv,
+            mtp_backup_ssm,
+            mtp_replay_qkv,
+            mtp_replay_alpha,
+            mtp_replay_beta,
+            mtp_host_logits: Vec::new(),
         })
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TrunkForwardMode {
+    Prefill { compute_last_logits: bool },
+    MtpVerify,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MtpHiddenSrc {
+    NormBuf,
+    ScratchCur,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MtpOutputMode {
+    KvOnly,
+    DraftWithLogits,
+}
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn splitmix64_unit_f32(state: &mut u64) -> f32 {
+    let bits = u32::try_from(splitmix64_next(state) >> 40).unwrap_or(0);
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "Uniform 24-bit mantissa mapped cleanly into [0.0, 1.0)"
+    )]
+    let unit = (bits as f32) / ((1_u32 << 24) as f32);
+    unit
+}
+
+type SparseDist = Vec<(usize, f32)>;
+
+#[derive(Debug)]
+struct MtpDraftBatch {
+    drafts: Vec<u32>,
+    dists: Vec<SparseDist>,
+}
+
+fn build_top_kp_distribution(
+    logits: &[f32],
+    temperature: f32,
+    top_k: i32,
+    top_p: f32,
+) -> Vec<(usize, f32)> {
+    let k_eff = if top_k > 0 {
+        usize::try_from(top_k)
+            .unwrap_or(SAMPLE_TOP_K_CAP)
+            .min(SAMPLE_TOP_K_CAP)
+            .min(logits.len())
+    } else {
+        SAMPLE_TOP_K_CAP.min(logits.len())
+    };
+    let mut top: Vec<(usize, f32)> = Vec::with_capacity(k_eff.max(1));
+    let mut min_idx = 0usize;
+    let mut min_val = f32::INFINITY;
+
+    for (tok_id, &val) in logits.iter().enumerate() {
+        if top.len() < k_eff {
+            top.push((tok_id, val));
+            if val < min_val {
+                min_val = val;
+                min_idx = top.len() - 1;
+            }
+        } else if val > min_val {
+            top[min_idx] = (tok_id, val);
+            let mut new_min_idx = 0usize;
+            let mut new_min_val = f32::INFINITY;
+            for (idx, &(_, cand_v)) in top.iter().enumerate() {
+                if cand_v < new_min_val {
+                    new_min_val = cand_v;
+                    new_min_idx = idx;
+                }
+            }
+            min_idx = new_min_idx;
+            min_val = new_min_val;
+        }
+    }
+
+    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let inv_temp = 1.0_f32 / temperature.max(1e-6);
+    let max_logit = top.first().map_or(0.0_f32, |item| item.1);
+    let mut probs: Vec<(usize, f32)> = Vec::with_capacity(top.len());
+    let mut sum = 0.0_f32;
+    for &(tok_id, val) in &top {
+        let p = ((val - max_logit) * inv_temp).exp();
+        probs.push((tok_id, p));
+        sum += p;
+    }
+    if sum > 0.0_f32 {
+        for item in &mut probs {
+            item.1 /= sum;
+        }
+    }
+
+    let cutoff = if (0.0_f32..1.0_f32).contains(&top_p) {
+        top_p
+    } else {
+        1.0_f32
+    };
+    let mut kept = Vec::with_capacity(probs.len());
+    let mut cum = 0.0_f32;
+    let mut norm_sum = 0.0_f32;
+    for (idx, &(tok_id, prob)) in probs.iter().enumerate() {
+        if idx > 0 && cum >= cutoff {
+            break;
+        }
+        cum += prob;
+        norm_sum += prob;
+        kept.push((tok_id, prob));
+    }
+    if norm_sum > 0.0_f32 {
+        for item in &mut kept {
+            item.1 /= norm_sum;
+        }
+    }
+    kept
+}
+
+fn lookup_dist_prob(dist: &[(usize, f32)], tok_id: usize) -> f32 {
+    dist.iter()
+        .find_map(|&(id, prob)| if id == tok_id { Some(prob) } else { None })
+        .unwrap_or(0.0_f32)
+}
+
+fn sample_from_dist(dist: &[(usize, f32)], rng_state: &mut u64) -> u32 {
+    let target = splitmix64_unit_f32(rng_state);
+    let mut acc = 0.0_f32;
+    let mut chosen = dist.first().map_or(0usize, |item| item.0);
+    for &(tok_id, prob) in dist {
+        acc += prob;
+        if target <= acc {
+            chosen = tok_id;
+            break;
+        }
+    }
+    u32::try_from(chosen).unwrap_or(0)
+}
+
+fn sample_residual_dist(
+    target_dist: &[(usize, f32)],
+    draft_dist: &[(usize, f32)],
+    rng_state: &mut u64,
+) -> u32 {
+    let mut residual: Vec<(usize, f32)> = Vec::with_capacity(target_dist.len());
+    let mut res_sum = 0.0_f32;
+    for &(tok_id, pt) in target_dist {
+        let qd = lookup_dist_prob(draft_dist, tok_id);
+        let diff = (pt - qd).max(0.0_f32);
+        if diff > 0.0_f32 {
+            res_sum += diff;
+            residual.push((tok_id, diff));
+        }
+    }
+    if res_sum <= 0.0_f32 {
+        return sample_from_dist(target_dist, rng_state);
+    }
+    let threshold = splitmix64_unit_f32(rng_state) * res_sum;
+    let mut acc = 0.0_f32;
+    let mut chosen = residual[0].0;
+    for &(tok_id, weight) in &residual {
+        acc += weight;
+        if threshold <= acc {
+            chosen = tok_id;
+            break;
+        }
+    }
+    u32::try_from(chosen).unwrap_or(0)
 }
 
 /// Core 64-layer Qwen3.5 inference engine bound to NVIDIA DGX Spark GB10.
@@ -773,18 +1192,24 @@ impl Qwen35Engine {
         let stream = Q35Stream::new()?;
         let weights = ModelWeights::load(&gguf, &config, &stream)?;
 
+        let mtp_mode = if weights.mtp.is_some() {
+            MtpSlotMode::Enabled
+        } else {
+            MtpSlotMode::Disabled
+        };
         let mut slots = Vec::with_capacity(engine_cfg.max_slots);
         for _ in 0..engine_cfg.max_slots {
             slots.push(SlotState::alloc(
                 &config,
                 weights.n_gdn_layers,
                 weights.n_attn_layers,
+                mtp_mode,
                 engine_cfg.max_ctx,
                 &stream,
             )?);
         }
         let max_chunk = engine_cfg.prefill_chunk.max(MAX_DECODE_BATCH);
-        let scratch = ScratchWorkspace::alloc(&config, max_chunk)?;
+        let scratch = ScratchWorkspace::alloc(&config, max_chunk, weights.n_gdn_layers)?;
         stream.sync()?;
 
         let boot_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -923,20 +1348,35 @@ impl Qwen35Engine {
         Ok(())
     }
 
-    /// Run a forward pass for `tokens` into `slot_idx` (prefill path, supports any `m >= 1`).
-    /// The final prompt chunk produces logits for its last token.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Unrolled 64-layer GDN + Full GQA + FFN prefill forward pass"
-    )]
     fn forward_prefill_chunk(
         &mut self,
         slot_idx: usize,
         tokens: &[u32],
         prompt_len: usize,
     ) -> Result<()> {
+        let compute_last_logits = self.slots[slot_idx].pos + tokens.len() == prompt_len;
+        self.forward_trunk_batch(
+            slot_idx,
+            tokens,
+            TrunkForwardMode::Prefill {
+                compute_last_logits,
+            },
+        )
+    }
+
+    /// Run a batched 64-layer trunk forward pass (`Prefill` or `MtpVerify`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Unrolled 64-layer GDN + Full GQA + FFN batched trunk pass"
+    )]
+    fn forward_trunk_batch(
+        &mut self,
+        slot_idx: usize,
+        tokens: &[u32],
+        mode: TrunkForwardMode,
+    ) -> Result<()> {
         let m = tokens.len();
-        ensure!(m > 0, "prefill chunk cannot be empty");
+        ensure!(m > 0, "trunk batch cannot be empty");
         let start_pos = self.slots[slot_idx].pos;
         ensure!(
             start_pos + m <= self.engine_cfg.max_ctx,
@@ -1067,6 +1507,24 @@ impl Qwen35Engine {
                             m,
                             nv,
                             d,
+                            &self.stream,
+                        )?;
+                    }
+
+                    if matches!(mode, TrunkForwardMode::MtpVerify) {
+                        self.scratch.mtp_replay_qkv[gdn.gdn_idx].copy_from_device(
+                            &self.scratch.qkv_buf,
+                            m * conv_dim,
+                            &self.stream,
+                        )?;
+                        self.scratch.mtp_replay_alpha[gdn.gdn_idx].copy_from_device(
+                            &self.scratch.alpha_raw,
+                            m * nv,
+                            &self.stream,
+                        )?;
+                        self.scratch.mtp_replay_beta[gdn.gdn_idx].copy_from_device(
+                            &self.scratch.beta_raw,
+                            m * nv,
                             &self.stream,
                         )?;
                     }
@@ -1347,21 +1805,544 @@ impl Qwen35Engine {
         slot.pos += m;
         slot.tokens.extend_from_slice(tokens);
 
-        if start_pos + m == prompt_len {
-            self.scratch.last_hidden.copy_range_from_device(
+        match mode {
+            TrunkForwardMode::Prefill { compute_last_logits } => {
+                if compute_last_logits {
+                    self.scratch.last_hidden.copy_range_from_device(
+                        0,
+                        &self.scratch.hidden,
+                        (m - 1) * d,
+                        d,
+                        &self.stream,
+                    )?;
+                    rmsnorm_q8_1_f32(
+                        &self.scratch.last_hidden,
+                        &self.weights.output_norm,
+                        &mut self.scratch.q8_buf,
+                        1,
+                        d,
+                        eps,
+                        &self.stream,
+                    )?;
+                    self.weights.output.gemv_q8(
+                        &self.scratch.q8_buf,
+                        &mut self.scratch.logits,
+                        1,
+                        self.config.vocab_size,
+                        d,
+                        &self.stream,
+                    )?;
+                }
+                if self.weights.mtp.is_some()
+                    && self.engine_cfg.enable_mtp
+                    && self.slots[slot_idx].mtp_synced
+                {
+                    self.forward_mtp_prefill_catchup(slot_idx, m, start_pos)?;
+                } else {
+                    self.slots[slot_idx].mtp_synced = false;
+                }
+            }
+            TrunkForwardMode::MtpVerify => {
+                rmsnorm_f32(
+                    &self.scratch.hidden,
+                    &self.weights.output_norm,
+                    &mut self.scratch.mtp_h_trunk,
+                    m,
+                    d,
+                    eps,
+                    &self.stream,
+                )?;
+                quantize_q8_1(
+                    &self.scratch.mtp_h_trunk,
+                    &mut self.scratch.q8_buf,
+                    m,
+                    d,
+                    &self.stream,
+                )?;
+                self.weights.output.gemv_q8(
+                    &self.scratch.q8_buf,
+                    &mut self.scratch.logits,
+                    m,
+                    self.config.vocab_size,
+                    d,
+                    &self.stream,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn forward_mtp_prefill_catchup(
+        &mut self,
+        slot_idx: usize,
+        m: usize,
+        start_pos: usize,
+    ) -> Result<()> {
+        let d = self.config.embedding_length;
+        let eps = self.config.rms_norm_eps;
+        rmsnorm_f32(
+            &self.scratch.hidden,
+            &self.weights.output_norm,
+            &mut self.scratch.mtp_h_trunk,
+            m,
+            d,
+            eps,
+            &self.stream,
+        )?;
+        if start_pos == 0 {
+            self.scratch.norm_buf.zero_range(0, d, &self.stream)?;
+        } else if let Some(pending) = &self.slots[slot_idx].mtp_pending_h {
+            self.scratch
+                .norm_buf
+                .copy_range_from_device(0, pending, 0, d, &self.stream)?;
+        }
+        if m > 1 {
+            self.scratch.norm_buf.copy_range_from_device(
+                d,
+                &self.scratch.mtp_h_trunk,
                 0,
-                &self.scratch.hidden,
+                (m - 1) * d,
+                &self.stream,
+            )?;
+        }
+        if let Some(pending) = &mut self.slots[slot_idx].mtp_pending_h {
+            pending.copy_range_from_device(
+                0,
+                &self.scratch.mtp_h_trunk,
                 (m - 1) * d,
                 d,
                 &self.stream,
             )?;
-            rmsnorm_q8_1_f32(
-                &self.scratch.last_hidden,
-                &self.weights.output_norm,
+        }
+        embed_q5k_f32(
+            &self.weights.token_embd.buf,
+            &self.scratch.token_ids,
+            &mut self.scratch.hidden,
+            m,
+            d,
+            &self.stream,
+        )?;
+        self.forward_mtp_block(
+            slot_idx,
+            m,
+            start_pos,
+            MtpHiddenSrc::NormBuf,
+            MtpOutputMode::KvOnly,
+        )?;
+        self.slots[slot_idx].mtp_pos = start_pos + m;
+        self.slots[slot_idx].mtp_synced = true;
+        Ok(())
+    }
+
+    fn forward_mtp_eh_proj(
+        &mut self,
+        batch_len: usize,
+        h_src: MtpHiddenSrc,
+    ) -> Result<()> {
+        let Some(mtp) = self.weights.mtp.as_ref() else {
+            bail!("MTP layer blk.64 is not loaded");
+        };
+        let hidden_dim = self.config.embedding_length;
+        let two_d = 2 * hidden_dim;
+        let eps = self.config.rms_norm_eps;
+
+        let h_in = match h_src {
+            MtpHiddenSrc::NormBuf => &self.scratch.norm_buf,
+            MtpHiddenSrc::ScratchCur => &self.scratch.mtp_h_cur,
+        };
+        mtp_concat_norm_f32(
+            &self.scratch.hidden,
+            h_in,
+            &mtp.enorm,
+            &mtp.hnorm,
+            &mut self.scratch.qkv_buf,
+            batch_len,
+            hidden_dim,
+            eps,
+            &self.stream,
+        )?;
+        if batch_len <= MAX_DECODE_BATCH {
+            quantize_q8_1(
+                &self.scratch.qkv_buf,
+                &mut self.scratch.q8_buf,
+                batch_len,
+                two_d,
+                &self.stream,
+            )?;
+            mtp.eh_proj.gemv_q8(
+                &self.scratch.q8_buf,
+                &mut self.scratch.hidden,
+                batch_len,
+                hidden_dim,
+                two_d,
+                &self.stream,
+            )
+        } else {
+            f32_to_bf16(
+                &self.scratch.qkv_buf,
+                &mut self.scratch.x_bf16,
+                batch_len * two_d,
+                &self.stream,
+            )?;
+            mtp.eh_proj.gemm_bf16_in(
+                &self.scratch.x_bf16,
+                &mut self.scratch.hidden,
+                &mut self.scratch.gemm_scratch,
+                batch_len,
+                hidden_dim,
+                two_d,
+                &self.stream,
+            )
+        }
+    }
+
+    fn project_mtp_qkv(&mut self, batch_len: usize) -> Result<()> {
+        let Some(mtp) = self.weights.mtp.as_ref() else {
+            bail!("MTP layer blk.64 is not loaded");
+        };
+        let hidden_dim = self.config.embedding_length;
+        let eps = self.config.rms_norm_eps;
+        let q_dim = self.config.head_count * self.config.key_length;
+        let kv_dim = self.config.head_count_kv * self.config.key_length;
+
+        rmsnorm_f32(
+            &self.scratch.hidden,
+            &mtp.attn_norm,
+            &mut self.scratch.norm_buf,
+            batch_len,
+            hidden_dim,
+            eps,
+            &self.stream,
+        )?;
+        if batch_len <= MAX_DECODE_BATCH {
+            quantize_q8_1(
+                &self.scratch.norm_buf,
+                &mut self.scratch.q8_buf,
+                batch_len,
+                hidden_dim,
+                &self.stream,
+            )?;
+            mtp.attn.q_proj.gemv_q8(
+                &self.scratch.q8_buf,
+                &mut self.scratch.q_gate_full,
+                batch_len,
+                q_dim * 2,
+                hidden_dim,
+                &self.stream,
+            )?;
+            mtp.attn.k_proj.gemv_q8(
+                &self.scratch.q8_buf,
+                &mut self.scratch.k_proj,
+                batch_len,
+                kv_dim,
+                hidden_dim,
+                &self.stream,
+            )?;
+            mtp.attn.v_proj.gemv_q8(
+                &self.scratch.q8_buf,
+                &mut self.scratch.v_proj,
+                batch_len,
+                kv_dim,
+                hidden_dim,
+                &self.stream,
+            )
+        } else {
+            f32_to_bf16(
+                &self.scratch.norm_buf,
+                &mut self.scratch.x_bf16,
+                batch_len * hidden_dim,
+                &self.stream,
+            )?;
+            mtp.attn.q_proj.gemm_bf16_in(
+                &self.scratch.x_bf16,
+                &mut self.scratch.q_gate_full,
+                &mut self.scratch.gemm_scratch,
+                batch_len,
+                q_dim * 2,
+                hidden_dim,
+                &self.stream,
+            )?;
+            mtp.attn.k_proj.gemm_bf16_in(
+                &self.scratch.x_bf16,
+                &mut self.scratch.k_proj,
+                &mut self.scratch.gemm_scratch,
+                batch_len,
+                kv_dim,
+                hidden_dim,
+                &self.stream,
+            )?;
+            mtp.attn.v_proj.gemm_bf16_in(
+                &self.scratch.x_bf16,
+                &mut self.scratch.v_proj,
+                &mut self.scratch.gemm_scratch,
+                batch_len,
+                kv_dim,
+                hidden_dim,
+                &self.stream,
+            )
+        }
+    }
+
+    fn run_mtp_gqa_and_oproj(
+        &mut self,
+        slot_idx: usize,
+        batch_len: usize,
+        start_pos: usize,
+    ) -> Result<()> {
+        let Some(mtp) = self.weights.mtp.as_ref() else {
+            bail!("MTP layer blk.64 is not loaded");
+        };
+        let hidden_dim = self.config.embedding_length;
+        let eps = self.config.rms_norm_eps;
+        let n_q = self.config.head_count;
+        let n_kv = self.config.head_count_kv;
+        let head_dim = self.config.key_length;
+        let q_dim = n_q * head_dim;
+        let attn_scale = 1.0_f32 / 16.0_f32;
+        let start_pos_i32 = i32::try_from(start_pos).context("MTP start_pos overflow")?;
+
+        let slot = &mut self.slots[slot_idx];
+        let (Some(mtp_k), Some(mtp_v)) = (&mut slot.mtp_k_cache, &mut slot.mtp_v_cache) else {
+            bail!("MTP slot KV caches missing");
+        };
+        split_q_gate_norm_rope_f32(
+            &self.scratch.q_gate_full,
+            &self.scratch.k_proj,
+            &self.scratch.v_proj,
+            &mtp.attn.q_norm,
+            &mtp.attn.k_norm,
+            &mut self.scratch.q_split,
+            &mut self.scratch.attn_gate,
+            mtp_k,
+            mtp_v,
+            None,
+            FullAttnRopeParams {
+                m: batch_len,
+                start_pos_host: start_pos_i32,
+                n_q_heads: n_q,
+                n_kv_heads: n_kv,
+                head_dim,
+                n_rot: self.config.rope_dimension_count,
+                max_ctx: self.engine_cfg.max_ctx,
+                eps,
+                freq_base: self.config.rope_freq_base,
+            },
+            &self.stream,
+        )?;
+        if batch_len == 1 {
+            gqa_attn_decode_f32(
+                &self.scratch.q_split,
+                &self.scratch.attn_gate,
+                mtp_k,
+                mtp_v,
+                &mut self.scratch.attn_out,
+                None,
+                start_pos_i32 + 1,
+                n_q,
+                n_kv,
+                head_dim,
+                self.engine_cfg.max_ctx,
+                attn_scale,
+                &self.stream,
+            )?;
+        } else {
+            gqa_attn_prefill_f32(
+                &self.scratch.q_split,
+                &self.scratch.attn_gate,
+                mtp_k,
+                mtp_v,
+                &mut self.scratch.attn_out,
+                batch_len,
+                start_pos,
+                n_q,
+                n_kv,
+                head_dim,
+                self.engine_cfg.max_ctx,
+                attn_scale,
+                &self.stream,
+            )?;
+        }
+        self.project_mtp_attn_out(batch_len, hidden_dim, q_dim)
+    }
+
+    fn project_mtp_attn_out(
+        &mut self,
+        batch_len: usize,
+        hidden_dim: usize,
+        q_dim: usize,
+    ) -> Result<()> {
+        let Some(mtp) = self.weights.mtp.as_ref() else {
+            bail!("MTP layer blk.64 is not loaded");
+        };
+        if batch_len <= MAX_DECODE_BATCH {
+            quantize_q8_1(
+                &self.scratch.attn_out,
+                &mut self.scratch.q8_buf,
+                batch_len,
+                q_dim,
+                &self.stream,
+            )?;
+            mtp.attn.o_proj.gemv_q8(
+                &self.scratch.q8_buf,
+                &mut self.scratch.proj_out,
+                batch_len,
+                hidden_dim,
+                q_dim,
+                &self.stream,
+            )?;
+        } else {
+            mtp.attn.o_proj.gemm_f32(
+                &self.scratch.attn_out,
+                &mut self.scratch.proj_out,
+                &mut self.scratch.gemm_scratch,
+                batch_len,
+                hidden_dim,
+                q_dim,
+                &self.stream,
+            )?;
+        }
+        residual_add_inplace_f32(
+            &mut self.scratch.hidden,
+            &self.scratch.proj_out,
+            batch_len * hidden_dim,
+            &self.stream,
+        )
+    }
+
+    fn forward_mtp_ffn(&mut self, batch_len: usize) -> Result<()> {
+        let Some(mtp) = self.weights.mtp.as_ref() else {
+            bail!("MTP layer blk.64 is not loaded");
+        };
+        let hidden_dim = self.config.embedding_length;
+        let ffn_dim = self.config.feed_forward_length;
+        let eps = self.config.rms_norm_eps;
+
+        rmsnorm_f32(
+            &self.scratch.hidden,
+            &mtp.post_attn_norm,
+            &mut self.scratch.norm_buf,
+            batch_len,
+            hidden_dim,
+            eps,
+            &self.stream,
+        )?;
+        if batch_len <= MAX_DECODE_BATCH {
+            quantize_q8_1(
+                &self.scratch.norm_buf,
+                &mut self.scratch.q8_buf,
+                batch_len,
+                hidden_dim,
+                &self.stream,
+            )?;
+            gemv_q5k_gate_up_swiglu(
+                &mtp.ffn_gate.buf,
+                &mtp.ffn_up.buf,
+                &self.scratch.q8_buf,
+                &mut self.scratch.ffn_gate,
+                batch_len,
+                ffn_dim,
+                hidden_dim,
+                &self.stream,
+            )?;
+            quantize_q8_1(
+                &self.scratch.ffn_gate,
+                &mut self.scratch.q8_buf,
+                batch_len,
+                ffn_dim,
+                &self.stream,
+            )?;
+            mtp.ffn_down.gemv_q8(
+                &self.scratch.q8_buf,
+                &mut self.scratch.proj_out,
+                batch_len,
+                hidden_dim,
+                ffn_dim,
+                &self.stream,
+            )?;
+        } else {
+            f32_to_bf16(
+                &self.scratch.norm_buf,
+                &mut self.scratch.x_bf16,
+                batch_len * hidden_dim,
+                &self.stream,
+            )?;
+            mtp.ffn_gate.gemm_bf16_in(
+                &self.scratch.x_bf16,
+                &mut self.scratch.ffn_gate,
+                &mut self.scratch.gemm_scratch,
+                batch_len,
+                ffn_dim,
+                hidden_dim,
+                &self.stream,
+            )?;
+            mtp.ffn_up.gemm_bf16_in(
+                &self.scratch.x_bf16,
+                &mut self.scratch.ffn_up,
+                &mut self.scratch.gemm_scratch,
+                batch_len,
+                ffn_dim,
+                hidden_dim,
+                &self.stream,
+            )?;
+            swiglu_to_bf16(
+                &self.scratch.ffn_gate,
+                &self.scratch.ffn_up,
+                &mut self.scratch.x_bf16,
+                batch_len * ffn_dim,
+                &self.stream,
+            )?;
+            mtp.ffn_down.gemm_bf16_in(
+                &self.scratch.x_bf16,
+                &mut self.scratch.proj_out,
+                &mut self.scratch.gemm_scratch,
+                batch_len,
+                hidden_dim,
+                ffn_dim,
+                &self.stream,
+            )?;
+        }
+        residual_add_inplace_f32(
+            &mut self.scratch.hidden,
+            &self.scratch.proj_out,
+            batch_len * hidden_dim,
+            &self.stream,
+        )
+    }
+
+    fn forward_mtp_block(
+        &mut self,
+        slot_idx: usize,
+        batch_len: usize,
+        start_pos: usize,
+        h_src: MtpHiddenSrc,
+        out_mode: MtpOutputMode,
+    ) -> Result<()> {
+        self.forward_mtp_eh_proj(batch_len, h_src)?;
+        self.project_mtp_qkv(batch_len)?;
+        self.run_mtp_gqa_and_oproj(slot_idx, batch_len, start_pos)?;
+        self.forward_mtp_ffn(batch_len)?;
+
+        if matches!(out_mode, MtpOutputMode::DraftWithLogits) {
+            let Some(mtp) = self.weights.mtp.as_ref() else {
+                bail!("MTP layer blk.64 is not loaded");
+            };
+            let hidden_dim = self.config.embedding_length;
+            let eps = self.config.rms_norm_eps;
+            rmsnorm_f32(
+                &self.scratch.hidden,
+                &mtp.shared_head_norm,
+                &mut self.scratch.mtp_h_next,
+                1,
+                hidden_dim,
+                eps,
+                &self.stream,
+            )?;
+            quantize_q8_1(
+                &self.scratch.mtp_h_next,
                 &mut self.scratch.q8_buf,
                 1,
-                d,
-                eps,
+                hidden_dim,
                 &self.stream,
             )?;
             self.weights.output.gemv_q8(
@@ -1369,7 +2350,7 @@ impl Qwen35Engine {
                 &mut self.scratch.logits,
                 1,
                 self.config.vocab_size,
-                d,
+                hidden_dim,
                 &self.stream,
             )?;
         }
@@ -1698,6 +2679,7 @@ impl Qwen35Engine {
 
         slot.pos += 1;
         slot.tokens.push(token);
+        slot.mtp_synced = false;
 
         self.sample_row(0, sampling, step_seed)?;
         let mut out = [0i32; 1];
@@ -1706,6 +2688,417 @@ impl Qwen35Engine {
             .copy_to_host(&mut out, &self.stream)?;
         self.stream.sync()?;
         u32::try_from(out[0]).context("negative sampled token id")
+    }
+
+    fn can_run_mtp(&self, slot_idx: usize, max_new_tokens: usize) -> bool {
+        let slot = &self.slots[slot_idx];
+        self.weights.mtp.is_some()
+            && self.engine_cfg.enable_mtp
+            && slot.mtp_synced
+            && slot.mtp_pos == slot.pos
+            && max_new_tokens >= 2
+            && slot.pos + 1 + MTP_DRAFT_LEN < self.engine_cfg.max_ctx
+    }
+
+    fn backup_gdn_states(&mut self, slot_idx: usize) -> Result<()> {
+        let slot = &self.slots[slot_idx];
+        for (dst, src) in self
+            .scratch
+            .mtp_backup_conv
+            .iter_mut()
+            .zip(slot.conv_states.iter())
+        {
+            dst.copy_from_device(src, src.len(), &self.stream)?;
+        }
+        for (dst, src) in self
+            .scratch
+            .mtp_backup_ssm
+            .iter_mut()
+            .zip(slot.ssm_states.iter())
+        {
+            dst.copy_from_device(src, src.len(), &self.stream)?;
+        }
+        Ok(())
+    }
+
+    fn restore_and_replay_gdn(&mut self, slot_idx: usize, n_valid: usize) -> Result<()> {
+        let slot = &mut self.slots[slot_idx];
+        for (dst, src) in slot
+            .conv_states
+            .iter_mut()
+            .zip(self.scratch.mtp_backup_conv.iter())
+        {
+            dst.copy_from_device(src, src.len(), &self.stream)?;
+        }
+        for (dst, src) in slot
+            .ssm_states
+            .iter_mut()
+            .zip(self.scratch.mtp_backup_ssm.iter())
+        {
+            dst.copy_from_device(src, src.len(), &self.stream)?;
+        }
+
+        let eps = self.config.rms_norm_eps;
+        let nk = self.config.ssm_group_count;
+        let nv = self.config.ssm_time_step_rank;
+        let s_v = self.config.ssm_state_size;
+        let conv_dim = 2 * nk * s_v + self.config.ssm_inner_size;
+
+        for layer in &self.weights.layers {
+            let LayerAttn::Gdn(gdn) = &layer.attn else {
+                continue;
+            };
+            causal_conv1d_silu_f32(
+                &self.scratch.mtp_replay_qkv[gdn.gdn_idx],
+                &gdn.ssm_conv1d,
+                &mut slot.conv_states[gdn.gdn_idx],
+                &mut self.scratch.conv_out,
+                n_valid,
+                conv_dim,
+                &self.stream,
+            )?;
+            gdn_prep_packed_f32(
+                &mut self.scratch.conv_out,
+                &self.scratch.mtp_replay_alpha[gdn.gdn_idx],
+                &self.scratch.mtp_replay_beta[gdn.gdn_idx],
+                &gdn.ssm_dt_bias,
+                &gdn.ssm_a,
+                &mut self.scratch.gdn_gate,
+                &mut self.scratch.gdn_beta,
+                n_valid,
+                nk,
+                nv,
+                s_v,
+                eps,
+                &self.stream,
+            )?;
+            gated_delta_net_packed_f32(
+                &self.scratch.conv_out,
+                &self.scratch.gdn_gate,
+                &self.scratch.gdn_beta,
+                &mut slot.ssm_states[gdn.gdn_idx],
+                &mut self.scratch.gdn_out,
+                n_valid,
+                nk,
+                nv,
+                s_v,
+                &self.stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn draft_mtp_tokens(
+        &mut self,
+        slot_idx: usize,
+        first_token: u32,
+        pos0: usize,
+        k_limit: usize,
+        sampling: &SamplingParams,
+        step_seed: u64,
+    ) -> Result<MtpDraftBatch> {
+        let d = self.config.embedding_length;
+        let vocab_size = self.config.vocab_size;
+        let is_greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+        if !is_greedy && self.scratch.mtp_host_logits.len() < MAX_DECODE_BATCH * vocab_size {
+            self.scratch
+                .mtp_host_logits
+                .resize(MAX_DECODE_BATCH * vocab_size, 0.0_f32);
+        }
+
+        if let Some(pending) = &self.slots[slot_idx].mtp_pending_h {
+            self.scratch
+                .mtp_h_cur
+                .copy_from_device(pending, d, &self.stream)?;
+        }
+
+        let mut drafts = Vec::with_capacity(k_limit);
+        let mut draft_dists = Vec::with_capacity(if is_greedy { 0 } else { k_limit });
+        let mut cur_tok = first_token;
+        let mut rng_state = step_seed ^ 0xA5A5_5A5A_1234_5678;
+
+        for step in 0..k_limit {
+            let tok_i32 = i32::try_from(cur_tok).context("MTP draft token overflow")?;
+            self.scratch
+                .token_ids
+                .copy_from_host(&[tok_i32], &self.stream)?;
+            embed_q5k_f32(
+                &self.weights.token_embd.buf,
+                &self.scratch.token_ids,
+                &mut self.scratch.hidden,
+                1,
+                d,
+                &self.stream,
+            )?;
+            self.forward_mtp_block(
+                slot_idx,
+                1,
+                pos0 + step,
+                MtpHiddenSrc::ScratchCur,
+                MtpOutputMode::DraftWithLogits,
+            )?;
+
+            let draft_tok = if is_greedy {
+                argmax_row_f32(
+                    &self.scratch.logits,
+                    &mut self.scratch.out_tokens,
+                    0,
+                    vocab_size,
+                    &self.stream,
+                )?;
+                let mut out = [0i32; 1];
+                self.scratch
+                    .out_tokens
+                    .copy_to_host(&mut out, &self.stream)?;
+                self.stream.sync()?;
+                u32::try_from(out[0]).context("negative MTP draft token")?
+            } else {
+                self.scratch.logits.copy_to_host(
+                    &mut self.scratch.mtp_host_logits[..vocab_size],
+                    &self.stream,
+                )?;
+                self.stream.sync()?;
+                let dist = build_top_kp_distribution(
+                    &self.scratch.mtp_host_logits[..vocab_size],
+                    sampling.temperature,
+                    sampling.top_k,
+                    sampling.top_p,
+                );
+                let tok = sample_from_dist(&dist, &mut rng_state);
+                if self.tokenizer.is_eog(tok) {
+                    break;
+                }
+                draft_dists.push(dist);
+                tok
+            };
+
+            if self.tokenizer.is_eog(draft_tok) {
+                break;
+            }
+            drafts.push(draft_tok);
+            cur_tok = draft_tok;
+            if step + 1 < k_limit {
+                self.scratch
+                    .mtp_h_cur
+                    .copy_from_device(&self.scratch.mtp_h_next, d, &self.stream)?;
+            }
+        }
+
+        Ok(MtpDraftBatch {
+            drafts,
+            dists: draft_dists,
+        })
+    }
+
+    fn accept_mtp_tokens(
+        &mut self,
+        draft_batch: &MtpDraftBatch,
+        sampling: &SamplingParams,
+        step_seed: u64,
+    ) -> Result<(usize, Vec<u32>)> {
+        let drafts = &draft_batch.drafts;
+        let b = drafts.len() + 1;
+        let vocab_size = self.config.vocab_size;
+        let is_greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+
+        if is_greedy {
+            for row in 0..b {
+                argmax_row_f32(
+                    &self.scratch.logits,
+                    &mut self.scratch.out_tokens,
+                    row,
+                    vocab_size,
+                    &self.stream,
+                )?;
+            }
+            let mut verify_raw = [0i32; MAX_DECODE_BATCH];
+            self.scratch
+                .out_tokens
+                .copy_to_host(&mut verify_raw[..b], &self.stream)?;
+            self.stream.sync()?;
+
+            let mut verify_toks = Vec::with_capacity(b);
+            for &raw in &verify_raw[..b] {
+                verify_toks.push(u32::try_from(raw).context("negative MTP verify token")?);
+            }
+
+            let mut accepted = 0usize;
+            let mut emitted = Vec::with_capacity(b);
+            for (idx, &draft_tok) in drafts.iter().enumerate() {
+                if verify_toks[idx] == draft_tok {
+                    emitted.push(draft_tok);
+                    accepted += 1;
+                } else {
+                    emitted.push(verify_toks[idx]);
+                    return Ok((accepted, emitted));
+                }
+            }
+            emitted.push(verify_toks[drafts.len()]);
+            return Ok((accepted, emitted));
+        }
+
+        let needed = b * vocab_size;
+        self.scratch
+            .logits
+            .copy_to_host(&mut self.scratch.mtp_host_logits[..needed], &self.stream)?;
+        self.stream.sync()?;
+
+        let mut rng_state = step_seed ^ 0x517C_C1B7_2722_0A95;
+        let mut accepted = 0usize;
+        let mut emitted = Vec::with_capacity(b);
+
+        for (idx, &draft_tok) in drafts.iter().enumerate() {
+            let row_slice =
+                &self.scratch.mtp_host_logits[idx * vocab_size..(idx + 1) * vocab_size];
+            let target_dist = build_top_kp_distribution(
+                row_slice,
+                sampling.temperature,
+                sampling.top_k,
+                sampling.top_p,
+            );
+            let q_d = lookup_dist_prob(
+                &draft_batch.dists[idx],
+                usize::try_from(draft_tok).unwrap_or(0),
+            );
+            let p_d = lookup_dist_prob(&target_dist, usize::try_from(draft_tok).unwrap_or(0));
+            let u = splitmix64_unit_f32(&mut rng_state);
+            if q_d > 0.0_f32 && u * q_d <= p_d {
+                emitted.push(draft_tok);
+                accepted += 1;
+            } else {
+                let res_tok = sample_residual_dist(&target_dist, &draft_batch.dists[idx], &mut rng_state);
+                emitted.push(res_tok);
+                return Ok((accepted, emitted));
+            }
+        }
+
+        let bonus_slice =
+            &self.scratch.mtp_host_logits[drafts.len() * vocab_size..(drafts.len() + 1) * vocab_size];
+        let bonus_dist = build_top_kp_distribution(
+            bonus_slice,
+            sampling.temperature,
+            sampling.top_k,
+            sampling.top_p,
+        );
+        emitted.push(sample_from_dist(&bonus_dist, &mut rng_state));
+        Ok((accepted, emitted))
+    }
+
+    fn refresh_mtp_accepted_kv(
+        &mut self,
+        slot_idx: usize,
+        drafts: &[u32],
+        n_accepted: usize,
+        pos0: usize,
+    ) -> Result<()> {
+        if n_accepted == 0 {
+            return Ok(());
+        }
+        let hidden_dim = self.config.embedding_length;
+        let acc_i32: Vec<i32> = drafts[..n_accepted]
+            .iter()
+            .map(|&tok| i32::try_from(tok).context("MTP accepted draft overflow"))
+            .collect::<Result<Vec<_>>>()?;
+        self.scratch
+            .token_ids
+            .copy_from_host(&acc_i32, &self.stream)?;
+        embed_q5k_f32(
+            &self.weights.token_embd.buf,
+            &self.scratch.token_ids,
+            &mut self.scratch.hidden,
+            n_accepted,
+            hidden_dim,
+            &self.stream,
+        )?;
+        self.scratch.norm_buf.copy_range_from_device(
+            0,
+            &self.scratch.mtp_h_trunk,
+            0,
+            n_accepted * hidden_dim,
+            &self.stream,
+        )?;
+        self.forward_mtp_block(
+            slot_idx,
+            n_accepted,
+            pos0 + 1,
+            MtpHiddenSrc::NormBuf,
+            MtpOutputMode::KvOnly,
+        )
+    }
+
+    fn decode_step_mtp_single(
+        &mut self,
+        slot_idx: usize,
+        token: u32,
+        sampling: &SamplingParams,
+        step_seed: u64,
+        max_new_tokens: usize,
+        metrics: Option<&EngineMetrics>,
+    ) -> Result<Vec<u32>> {
+        if !self.can_run_mtp(slot_idx, max_new_tokens) {
+            return self
+                .decode_step_single(slot_idx, token, sampling, step_seed)
+                .map(|tok| vec![tok]);
+        }
+
+        let pos0 = self.slots[slot_idx].pos;
+        let k_limit = (max_new_tokens - 1).min(MTP_DRAFT_LEN);
+        let draft_batch =
+            self.draft_mtp_tokens(slot_idx, token, pos0, k_limit, sampling, step_seed)?;
+        if draft_batch.drafts.is_empty() {
+            return self
+                .decode_step_single(slot_idx, token, sampling, step_seed)
+                .map(|tok| vec![tok]);
+        }
+
+        let mut verify_tokens = Vec::with_capacity(1 + draft_batch.drafts.len());
+        verify_tokens.push(token);
+        verify_tokens.extend_from_slice(&draft_batch.drafts);
+
+        self.backup_gdn_states(slot_idx)?;
+        self.forward_trunk_batch(slot_idx, &verify_tokens, TrunkForwardMode::MtpVerify)?;
+
+        let (n_accepted, emitted) =
+            self.accept_mtp_tokens(&draft_batch, sampling, step_seed)?;
+        let n_valid = n_accepted + 1;
+        if n_valid < verify_tokens.len() {
+            self.restore_and_replay_gdn(slot_idx, n_valid)?;
+        }
+
+        let hidden_dim = self.config.embedding_length;
+        {
+            let slot = &mut self.slots[slot_idx];
+            slot.pos = pos0 + n_valid;
+            slot.tokens.truncate(pos0);
+            slot.tokens.extend_from_slice(&verify_tokens[..n_valid]);
+            if let Some(pending) = &mut slot.mtp_pending_h {
+                pending.copy_range_from_device(
+                    0,
+                    &self.scratch.mtp_h_trunk,
+                    n_accepted * hidden_dim,
+                    hidden_dim,
+                    &self.stream,
+                )?;
+            }
+        }
+
+        self.refresh_mtp_accepted_kv(slot_idx, &draft_batch.drafts, n_accepted, pos0)?;
+        self.slots[slot_idx].mtp_pos = pos0 + n_valid;
+        self.slots[slot_idx].mtp_synced = true;
+
+        if let Some(metrics_ref) = metrics {
+            metrics_ref.mtp_rounds_total.fetch_add(1, Ordering::Relaxed);
+            metrics_ref.mtp_drafts_total.fetch_add(
+                u64::try_from(draft_batch.drafts.len()).unwrap_or(0),
+                Ordering::Relaxed,
+            );
+            metrics_ref.mtp_accepted_total.fetch_add(
+                u64::try_from(n_accepted).unwrap_or(0),
+                Ordering::Relaxed,
+            );
+        }
+
+        Ok(emitted)
     }
 
     /// Execute one true batched decode step (`B = 2..=4`) across `slot_indices`, reading all
@@ -2031,6 +3424,7 @@ impl Qwen35Engine {
         for (&s_idx, &tok) in slot_indices.iter().zip(tokens.iter()) {
             self.slots[s_idx].pos += 1;
             self.slots[s_idx].tokens.push(tok);
+            self.slots[s_idx].mtp_synced = false;
         }
 
         let mut next_toks = Vec::with_capacity(b);
@@ -2152,20 +3546,35 @@ impl Qwen35Engine {
             } else {
                 generated.push(first_tok);
                 let mut cur_tok = first_tok;
-                for step in 1..sampling.max_tokens {
+                'decode: while generated.len() < sampling.max_tokens {
                     if self.slots[0].pos + 1 >= self.engine_cfg.max_ctx {
                         finish_reason = FinishReason::Length;
                         break;
                     }
-                    let seed = sampling.seed.wrapping_add(u64::try_from(step).unwrap_or(0));
-                    let next_tok = self.decode_step_single(0, cur_tok, sampling, seed)?;
-                    if self.tokenizer.is_eog(next_tok) {
-                        // Feed EOG token state or snapshot up to last valid token
-                        finish_reason = FinishReason::Stop;
-                        break;
+                    let remaining = sampling.max_tokens - generated.len();
+                    let seed = sampling
+                        .seed
+                        .wrapping_add(u64::try_from(generated.len()).unwrap_or(0));
+                    let next_toks = self.decode_step_mtp_single(
+                        0,
+                        cur_tok,
+                        sampling,
+                        seed,
+                        remaining,
+                        None,
+                    )?;
+                    for next_tok in next_toks {
+                        if self.tokenizer.is_eog(next_tok) {
+                            finish_reason = FinishReason::Stop;
+                            break 'decode;
+                        }
+                        generated.push(next_tok);
+                        cur_tok = next_tok;
+                        if generated.len() >= sampling.max_tokens {
+                            finish_reason = FinishReason::Length;
+                            break 'decode;
+                        }
                     }
-                    generated.push(next_tok);
-                    cur_tok = next_tok;
                 }
             }
         }
@@ -2227,6 +3636,12 @@ struct ActiveJob {
     cache_n: usize,
     prompt_ms: f64,
     decode_start: Instant,
+}
+
+#[derive(Debug)]
+enum SchedulerStepOutcome {
+    SingleSlot(Vec<u32>),
+    Batch(Vec<u32>),
 }
 
 #[expect(
@@ -2362,17 +3777,25 @@ fn run_scheduler_loop(
             continue;
         }
 
-        // Run one decode step across all active slots (CUDA-graphed when B==1, batched when B>=2)
+        // Run one decode step across all active slots (MTP when B==1, batched when B>=2)
         let step_t0 = Instant::now();
-        let next_tokens_res: Result<Vec<u32>> = if active.len() == 1 {
+        let step_outcome: Result<SchedulerStepOutcome> = if active.len() == 1 {
             let job = &active[0];
             let seed = job
                 .sampling
                 .seed
                 .wrapping_add(u64::try_from(job.generated).unwrap_or(0));
+            let remaining = job.sampling.max_tokens.saturating_sub(job.generated);
             engine
-                .decode_step_single(job.slot_idx, job.pending_token, &job.sampling, seed)
-                .map(|t| vec![t])
+                .decode_step_mtp_single(
+                    job.slot_idx,
+                    job.pending_token,
+                    &job.sampling,
+                    seed,
+                    remaining,
+                    Some(metrics),
+                )
+                .map(SchedulerStepOutcome::SingleSlot)
         } else {
             let slot_indices: Vec<usize> = active.iter().map(|j| j.slot_idx).collect();
             let toks: Vec<u32> = active.iter().map(|j| j.pending_token).collect();
@@ -2385,12 +3808,20 @@ fn run_scheduler_loop(
                         .wrapping_add(u64::try_from(j.generated).unwrap_or(0))
                 })
                 .collect();
-            engine.decode_step_batch(&slot_indices, &toks, &samps, &seeds)
+            engine
+                .decode_step_batch(&slot_indices, &toks, &samps, &seeds)
+                .map(SchedulerStepOutcome::Batch)
         };
 
         let step_secs = step_t0.elapsed().as_secs_f64();
+        let produced_count = match &step_outcome {
+            Ok(SchedulerStepOutcome::SingleSlot(toks) | SchedulerStepOutcome::Batch(toks)) => {
+                toks.len().max(1)
+            }
+            Err(_) => active.len(),
+        };
         if step_secs > 0.0 {
-            let b_f = u32::try_from(active.len()).map_or(1.0, f64::from);
+            let b_f = u32::try_from(produced_count).map_or(1.0, f64::from);
             let tps_x100 = ((b_f / step_secs) * 100.0).max(0.0);
             #[expect(
                 clippy::as_conversions,
@@ -2402,8 +3833,62 @@ fn run_scheduler_loop(
             metrics.last_decode_tps_x100.store(gauge, Ordering::Relaxed);
         }
 
-        match next_tokens_res {
-            Ok(next_toks) => {
+        match step_outcome {
+            Ok(SchedulerStepOutcome::SingleSlot(next_toks)) => {
+                for next_tok in next_toks {
+                    let is_eog = engine.tokenizer.is_eog(next_tok);
+                    let slot_pos = engine.slots[active[0].slot_idx].pos;
+                    let hit_ctx = slot_pos + 1 >= engine.engine_cfg.max_ctx;
+
+                    if is_eog {
+                        let job = active.remove(0);
+                        let predicted_ms = job.decode_start.elapsed().as_secs_f64() * 1000.0;
+                        let _ = job.events.send(EngineEvent::Done {
+                            finish_reason: FinishReason::Stop,
+                            timings: RequestTimings {
+                                prompt_n: job.prompt_n,
+                                cache_n: job.cache_n,
+                                prompt_ms: job.prompt_ms,
+                                predicted_n: job.generated,
+                                predicted_ms,
+                            },
+                        });
+                        let _ = engine.save_snapshot_from_slot(job.slot_idx);
+                        free_slots.push(job.slot_idx);
+                        break;
+                    }
+
+                    active[0].generated += 1;
+                    active[0].pending_token = next_tok;
+                    metrics
+                        .generated_tokens_total
+                        .fetch_add(1, Ordering::Relaxed);
+
+                    let client_gone = active[0].events.send(EngineEvent::Token(next_tok)).is_err();
+                    let hit_len =
+                        active[0].generated >= active[0].sampling.max_tokens || hit_ctx;
+                    if client_gone || hit_len {
+                        let job = active.remove(0);
+                        if !client_gone {
+                            let predicted_ms = job.decode_start.elapsed().as_secs_f64() * 1000.0;
+                            let _ = job.events.send(EngineEvent::Done {
+                                finish_reason: FinishReason::Length,
+                                timings: RequestTimings {
+                                    prompt_n: job.prompt_n,
+                                    cache_n: job.cache_n,
+                                    prompt_ms: job.prompt_ms,
+                                    predicted_n: job.generated,
+                                    predicted_ms,
+                                },
+                            });
+                        }
+                        let _ = engine.save_snapshot_from_slot(job.slot_idx);
+                        free_slots.push(job.slot_idx);
+                        break;
+                    }
+                }
+            }
+            Ok(SchedulerStepOutcome::Batch(next_toks)) => {
                 let mut idx = 0usize;
                 for next_tok in next_toks {
                     let is_eog = engine.tokenizer.is_eog(next_tok);

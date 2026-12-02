@@ -931,20 +931,15 @@ rmsnorm_q8_1_f32_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256, 4)
-rmsnorm_f32_kernel(
-    const float* __restrict__ x,
+__device__ __forceinline__ void rmsnorm_row_device(
+    const float* __restrict__ xr,
     const float* __restrict__ w,
-    float* __restrict__ out,
+    float* __restrict__ yr,
     int d,
     float eps) {
-    const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
-
-    const float* xr = x + static_cast<size_t>(row) * d;
-    float* yr = out + static_cast<size_t>(row) * d;
 
     float sum_sq = 0.0f;
     if ((d & 3) == 0) {
@@ -993,6 +988,37 @@ rmsnorm_f32_kernel(
             yr[i] = xr[i] * inv_rms * w[i];
         }
     }
+}
+
+__global__ void __launch_bounds__(256, 4)
+rmsnorm_f32_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int d,
+    float eps) {
+    const int row = blockIdx.x;
+    const float* xr = x + static_cast<size_t>(row) * d;
+    float* yr = out + static_cast<size_t>(row) * d;
+    rmsnorm_row_device(xr, w, yr, d, eps);
+}
+
+__global__ void __launch_bounds__(256, 4)
+mtp_concat_norm_f32_kernel(
+    const float* __restrict__ e_f32,
+    const float* __restrict__ h_f32,
+    const float* __restrict__ enorm_w,
+    const float* __restrict__ hnorm_w,
+    float* __restrict__ out_2d,
+    int d,
+    float eps) {
+    const int row = blockIdx.x;
+    const int branch = blockIdx.y;
+    const float* xr = (branch == 0 ? e_f32 : h_f32) + static_cast<size_t>(row) * d;
+    const float* w = (branch == 0) ? enorm_w : hnorm_w;
+    float* yr = out_2d + static_cast<size_t>(row) * (2 * static_cast<size_t>(d)) +
+                static_cast<size_t>(branch) * d;
+    rmsnorm_row_device(xr, w, yr, d, eps);
 }
 
 // ---------------------------------------------------------------------------
@@ -2730,6 +2756,23 @@ int qwen35_rmsnorm_f32(
     qwen35_stream_t stream) {
     if (m <= 0 || d <= 0) return 0;
     rmsnorm_f32_kernel<<<m, 256, 0, static_cast<cudaStream_t>(stream)>>>(x, weight, out, d, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int qwen35_mtp_concat_norm_f32(
+    const float* e_f32,
+    const float* h_f32,
+    const float* enorm_w,
+    const float* hnorm_w,
+    float* out_2d,
+    int m,
+    int d,
+    float eps,
+    qwen35_stream_t stream) {
+    if (m <= 0 || d <= 0) return 0;
+    const dim3 grid(static_cast<unsigned int>(m), 2U, 1U);
+    mtp_concat_norm_f32_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        e_f32, h_f32, enorm_w, hnorm_w, out_2d, d, eps);
     return static_cast<int>(cudaGetLastError());
 }
 

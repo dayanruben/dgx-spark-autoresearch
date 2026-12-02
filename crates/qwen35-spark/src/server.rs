@@ -283,6 +283,21 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
                 m.active_slots.load(Ordering::Relaxed)
             );
             let _ = writeln!(body, "qwen35_decode_tps {tps:.2}");
+            let _ = writeln!(
+                body,
+                "qwen35_mtp_rounds_total {}",
+                m.mtp_rounds_total.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                body,
+                "qwen35_mtp_drafts_total {}",
+                m.mtp_drafts_total.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                body,
+                "qwen35_mtp_accepted_total {}",
+                m.mtp_accepted_total.load(Ordering::Relaxed)
+            );
             let _ = writeln!(body, "qwen35_boot_ms {:.2}", state.engine.boot_ms());
             write_http_response(
                 &mut stream,

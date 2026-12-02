@@ -241,6 +241,18 @@ pub mod ffi {
             eps: f32,
             stream: Qwen35Stream,
         ) -> i32;
+        /// Fused MTP concat + double `RMSNorm` (`[e_norm; h_norm]` into `[m, 2*d]`).
+        pub fn qwen35_mtp_concat_norm_f32(
+            e_f32: *const f32,
+            h_f32: *const f32,
+            enorm_w: *const f32,
+            hnorm_w: *const f32,
+            out_2d: *mut f32,
+            m: i32,
+            d: i32,
+            eps: f32,
+            stream: Qwen35Stream,
+        ) -> i32;
         /// Fused FP32 `RMSNorm` + `Q8_1_F32` quantization (eliminates FP32 global write/read).
         pub fn qwen35_rmsnorm_q8_1_f32(
             x: *const f32,
@@ -714,6 +726,32 @@ impl<T: Copy> Q35Buf<T> {
         // SAFETY: `self.ptr` points to `bytes` valid device bytes owned by `self`.
         let code =
             unsafe { ffi::qwen35_cuda_memset(self.ptr.cast::<c_void>(), 0, bytes, stream.raw()) };
+        check_cuda(code, "qwen35_cuda_memset")
+    }
+
+    /// Asynchronously zero `count` elements starting at `offset` on `stream`.
+    ///
+    /// # Errors
+    /// Returns an error if the element range exceeds the allocation or `cudaMemsetAsync` fails.
+    pub fn zero_range(&mut self, offset: usize, count: usize, stream: &Q35Stream) -> Result<()> {
+        let end = offset
+            .checked_add(count)
+            .ok_or_else(|| anyhow::anyhow!("zero_range offset overflow"))?;
+        if end > self.len {
+            bail!(
+                "zero_range end {end} exceeds buffer capacity {}",
+                self.len
+            );
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = count * std::mem::size_of::<T>();
+        // SAFETY: `offset + count <= self.len` was verified above, so `ptr.add(offset)`
+        // stays strictly within the device allocation.
+        let dst_ptr = unsafe { self.ptr.add(offset).cast::<c_void>() };
+        // SAFETY: `dst_ptr` points to `bytes` valid writable bytes inside `self`.
+        let code = unsafe { ffi::qwen35_cuda_memset(dst_ptr, 0, bytes, stream.raw()) };
         check_cuda(code, "qwen35_cuda_memset")
     }
 
@@ -1451,6 +1489,54 @@ pub fn rmsnorm_f32(
         )
     };
     check_cuda(code, "qwen35_rmsnorm_f32")
+}
+
+/// Fused MTP concat + double `RMSNorm`: writes `[rmsnorm(e, enorm_w); rmsnorm(h, hnorm_w)]`
+/// into `out_2d[m, 2 * d]`.
+///
+/// # Errors
+/// Returns an error if buffers are undersized or the CUDA launch fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fused MTP concat-norm takes embedding, hidden state, both norm weights, output, dims, eps, and stream"
+)]
+pub fn mtp_concat_norm_f32(
+    e_f32: &Q35Buf<f32>,
+    h_f32: &Q35Buf<f32>,
+    enorm_w: &Q35Buf<f32>,
+    hnorm_w: &Q35Buf<f32>,
+    out_2d: &mut Q35Buf<f32>,
+    m: usize,
+    d: usize,
+    eps: f32,
+    stream: &Q35Stream,
+) -> Result<()> {
+    let md = m * d;
+    if e_f32.len() < md
+        || h_f32.len() < md
+        || enorm_w.len() < d
+        || hnorm_w.len() < d
+        || out_2d.len() < 2 * md
+    {
+        bail!("mtp_concat_norm_f32 buffer too small");
+    }
+    let m_i = to_i32(m, "m")?;
+    let d_i = to_i32(d, "d")?;
+    // SAFETY: All device buffer sizes verified above.
+    let code = unsafe {
+        ffi::qwen35_mtp_concat_norm_f32(
+            e_f32.as_ptr(),
+            h_f32.as_ptr(),
+            enorm_w.as_ptr(),
+            hnorm_w.as_ptr(),
+            out_2d.as_mut_ptr(),
+            m_i,
+            d_i,
+            eps,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "qwen35_mtp_concat_norm_f32")
 }
 
 /// 4-tap depthwise causal `Conv1D` + `SiLU` with rolling `[3, c]` state update.
@@ -2796,5 +2882,70 @@ mod tests {
         stream.sync().expect("parity D2H sync");
 
         assert_eq!(got_sw, want_sw, "swiglu_to_bf16 should match swiglu_f32 + f32_to_bf16");
+    }
+
+    #[test]
+    fn cuda_mtp_concat_norm_matches_rmsnorm() {
+        let _dev = Q35Device::init().expect("GB10 CUDA init should succeed");
+        let stream = Q35Stream::new().expect("CUDA stream creation should succeed");
+
+        let d = 256_usize;
+        let eps = 1e-6_f32;
+        for m in [1_usize, 7_usize] {
+            let md = m * d;
+            let emb_host: Vec<f32> = (0..md).map(|i| seeded_f32(i, 31, 13, 0.25)).collect();
+            let hid_host: Vec<f32> = (0..md).map(|i| seeded_f32(i, 37, 17, 0.25)).collect();
+            let emb_w_host: Vec<f32> = (0..d).map(|i| 0.5 + seeded_f32(i, 11, 5, 0.1)).collect();
+            let hid_w_host: Vec<f32> = (0..d).map(|i| 0.75 + seeded_f32(i, 19, 7, 0.1)).collect();
+
+            let mut emb_dev = Q35Buf::<f32>::alloc(md).expect("e alloc");
+            let mut hid_dev = Q35Buf::<f32>::alloc(md).expect("h alloc");
+            let mut emb_w_dev = Q35Buf::<f32>::alloc(d).expect("ew alloc");
+            let mut hid_w_dev = Q35Buf::<f32>::alloc(d).expect("hw alloc");
+            let mut out_2d = Q35Buf::<f32>::alloc(2 * md).expect("out_2d alloc");
+            let mut ref_emb = Q35Buf::<f32>::alloc(md).expect("ref_e alloc");
+            let mut ref_hid = Q35Buf::<f32>::alloc(md).expect("ref_h alloc");
+
+            emb_dev.copy_from_host(&emb_host, &stream).expect("e H2D");
+            hid_dev.copy_from_host(&hid_host, &stream).expect("h H2D");
+            emb_w_dev.copy_from_host(&emb_w_host, &stream).expect("ew H2D");
+            hid_w_dev.copy_from_host(&hid_w_host, &stream).expect("hw H2D");
+
+            mtp_concat_norm_f32(
+                &emb_dev,
+                &hid_dev,
+                &emb_w_dev,
+                &hid_w_dev,
+                &mut out_2d,
+                m,
+                d,
+                eps,
+                &stream,
+            )
+            .expect("mtp_concat_norm_f32");
+            rmsnorm_f32(&emb_dev, &emb_w_dev, &mut ref_emb, m, d, eps, &stream).expect("ref_e");
+            rmsnorm_f32(&hid_dev, &hid_w_dev, &mut ref_hid, m, d, eps, &stream).expect("ref_h");
+
+            let mut got_2d = vec![0.0_f32; 2 * md];
+            let mut want_e = vec![0.0_f32; md];
+            let mut want_h = vec![0.0_f32; md];
+            out_2d.copy_to_host(&mut got_2d, &stream).expect("out_2d D2H");
+            ref_emb.copy_to_host(&mut want_e, &stream).expect("ref_e D2H");
+            ref_hid.copy_to_host(&mut want_h, &stream).expect("ref_h D2H");
+            stream.sync().expect("mtp_concat_norm D2H sync");
+
+            let mut max_diff = 0.0_f32;
+            for row in 0..m {
+                for i in 0..d {
+                    let de = (got_2d[row * 2 * d + i] - want_e[row * d + i]).abs();
+                    let dh = (got_2d[row * 2 * d + d + i] - want_h[row * d + i]).abs();
+                    max_diff = max_diff.max(de).max(dh);
+                }
+            }
+            assert!(
+                max_diff <= 1e-5,
+                "mtp_concat_norm_f32 mismatch for m={m}: max_abs_diff={max_diff}"
+            );
+        }
     }
 }
