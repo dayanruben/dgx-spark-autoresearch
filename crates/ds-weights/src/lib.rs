@@ -142,7 +142,7 @@ pub struct TensorMeta {
     pub file_offset: usize,
     /// Payload length of this tensor in bytes.
     pub byte_len: usize,
-    /// Planned residency tier on this DGX Station GB300.
+    /// Planned device or host placement for the DeepSeek residency algorithm.
     pub tier: MemoryTier,
 }
 

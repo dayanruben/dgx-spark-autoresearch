@@ -464,7 +464,7 @@ fn model_card(state: &AppState, id: &str, created: u64) -> Value {
         "id": id,
         "object": "model",
         "created": created,
-        "owned_by": "deepseek-scratch-gb300",
+        "owned_by": "dgx-spark-autoresearch",
         "root": state.engine.model_name,
         "parent": Value::Null,
         "max_model_len": max_model_len,

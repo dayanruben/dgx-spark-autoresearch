@@ -1,4 +1,4 @@
-//! `ds` — DeepSeek-V4.1-Flash-1017 CLI for NVIDIA DGX Station GB300.
+//! `ds` — Local inference CLI for NVIDIA DGX Spark GB10.
 //!
 //! Subcommands:
 //! - `ds serve`               Start the `OpenAI` Responses API HTTP/SSE server (default port 8002, `-p/--port`)
@@ -1218,7 +1218,7 @@ fn build_pi_provider_extension(fallback_base_url: &str, model_ids: &[String]) ->
         .iter()
         .map(|id| {
             let display_name = if id == "current" {
-                "DeepSeek-V4.1-Flash-1017 (ds GB300)"
+                "DeepSeek-V4.1-Flash-1017 (ds)"
             } else {
                 id.as_str()
             };

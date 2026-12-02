@@ -1,4 +1,4 @@
-//! DeepSeek-V4.1-Flash-1017 GPU model loader and SM103 forward executor on DGX Station GB300.
+//! DeepSeek-V4.1-Flash-1017 GPU loader and executor, with SM121 kernel support for DGX Spark.
 //!
 //! Uses `ds_cuda::PinnedArena` (`std::alloc::Allocator` over coherent Grace NVLink-C2C UVA RAM)
 //! for zero-churn per-step metadata staging, `HBM3e` for dense + hot experts, Grace UVA for cold

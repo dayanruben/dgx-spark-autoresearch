@@ -1,6 +1,6 @@
 //! Zero-churn bump arenas implementing Rust 1.100's stable [`std::alloc::Allocator`] trait.
 //!
-//! Tuned for Grace Neoverse-V2 (64-byte cache lines, 64 KiB Linux pages on this DGX Station GB300).
+//! Provides reusable CPU arenas for the DGX Spark inference workspace.
 //! Used across the inference stack for:
 //! - Per-step GPU scheduling metadata, Engram hash staging, KV page tables (`StepArena`)
 //! - Per-request direct DeepSeek-V4.1 prompt formatting (`ArenaString<'a>`)
