@@ -1,9 +1,10 @@
 # Autoresearch history: 78 runs, and what they cost
 
+Historical upstream DeepSeek results measured on GB300. The DGX Spark Qwen
+comparison uses a different checkpoint and workload. [Spark results](../../results/latest.md).
+
 Source: prior autoresearch campaign logs (`log.jsonl`, `ideas.md`,
-branch `autoresearch/deepseek-tps-20261128`). This is the only place the best
-numbers live — see the `latest.md` provenance note in
-[benchmarking-and-receipts.md](benchmarking-and-receipts.md).
+branch `autoresearch/deepseek-tps-20261128`). These logs are the source for the historical best numbers.
 
 Tally: **22 keep, 43 discard, 13 crash** over one session. Objective:
 `decode_tps_c1`, higher is better, with C=4/8/16 monitored as co-equal goals.

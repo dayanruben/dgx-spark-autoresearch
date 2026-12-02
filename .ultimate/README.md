@@ -19,4 +19,4 @@ an isolated server. Do not bind over or stop the live inference service.
 
 All test/benchmark cycles must still use `./scripts/run_test_cycle.sh` and obey
 AGENTS.md's 300-second cap and GPU safety rules. Setup does not authorize model
-loading or reserve HBM. No landing checks or automatic push have been configured.
+loading or reserve unified memory. No landing checks or automatic push have been configured.

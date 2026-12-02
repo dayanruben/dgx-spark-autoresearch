@@ -1,5 +1,9 @@
 # Formal State-Machine Specs (`everystate` / TLA+)
 
+The suite includes models inherited from the upstream GB300 and RTX deployment.
+Those hardware-specific models retain their original names. The Spark receipt
+records the checks run and the Qwen-specific conformance gaps. [Spark validation](../results/latest.md).
+
 This directory holds executable TLA+ specifications verified with
 [`everystate`](https://github.com/mattzcarey/everystate) (`cargo install everystate`),
 covering the core concurrent GPU, scheduling, streaming-API, and CLI state machines.

@@ -1,6 +1,9 @@
 # bench-queue
 
-Serialized, single-GB300 benchmark, correctness, and profiling queue inside the
+This queue targets upstream GB300 hardware. DGX Spark experiments use the
+bounded runner and Spark benchmark commands. [Spark workflow](../../../README.md#validate-and-benchmark).
+
+Legacy upstream GB300 queue for serialized benchmark, correctness, and profiling jobs inside the
 Ultimate host (code-only executor pattern, zero LLM tokens per job). Multiple
 coordinators can develop and build in parallel in their own worktrees while one
 serial runner executes bounded `<=300s` cycles from committed source in a

@@ -33,5 +33,5 @@ runtime headroom in addition to the slot allocations. NVML reports memory as
 while `/proc/meminfo` also accounts for reclaimable file cache. The GB10 preflight
 uses `MemAvailable`; successful allocations and live tests are recorded separately.
 
-The original GB300/HBM and RTX sidecar research documents describe the upstream
-Station. Their hardware results do not transfer to Spark.
+Upstream GB300 HBM and RTX sidecar notes document historical hardware and
+measurements. The measured DGX Spark results are linked here. [Spark results](../../results/latest.md).

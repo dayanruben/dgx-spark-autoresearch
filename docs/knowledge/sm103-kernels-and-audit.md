@@ -1,5 +1,8 @@
 # SM103 kernels and our own audit
 
+Historical upstream SM103 kernel and audit notes for GB300. The DGX Spark
+build uses SM121, with its own audit and measured results. [Spark hardware notes](sm121-gb10-spark.md).
+
 Six compiled TUs under `crates/ds-cuda/csrc/` (plus `ds_common.cuh` and
 `ds_kernels.h`), 113 `__global__` kernels, ~12.8k lines of CUDA.
 

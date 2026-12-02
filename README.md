@@ -1,9 +1,8 @@
 # dgx-spark-autoresearch
 
-Native Rust and CUDA inference research for one NVIDIA DGX Spark GB10. This
-fork adapts the Station code to Blackwell SM 12.1 and unified LPDDR5X memory. It
-measures interactive single-stream latency and concurrent coding-agent throughput.
-[Upstream DGX Station project](https://github.com/tobi/dgx-station-autoresearch).
+Native Rust and CUDA inference research for NVIDIA DGX Spark GB10. The project
+targets Blackwell SM 12.1 and unified LPDDR5X memory and measures interactive
+latency and concurrent coding throughput.
 
 ## Qwen on Spark
 
@@ -20,9 +19,10 @@ unified memory. The port's build and kernel checks cover the legacy crates.
 
 ## Measured comparison
 
-Three fixed-history coding turns on Spark with the same installed GGUF,
-greedy sampling and roughly 9,100 input tokens on turn one. Rates are aggregate
-end-to-end tokens per second.
+Measured on DGX Spark GB10 on December 2, 2026. Both engines ran the same
+Qwen3.8-3.6-27B-blend Q5_K_M GGUF, three fixed-history coding turns, greedy
+sampling, and 96 output tokens per turn. Turn one had about 9,100 input tokens.
+Rates are aggregate end-to-end tokens per second.
 
 | Engine | 1 client | 4 clients |
 | --- | ---: | ---: |
@@ -31,8 +31,10 @@ end-to-end tokens per second.
 | llama.cpp, no MTP, four server slots | — | 11.75 |
 | llama.cpp, MTP, one server slot | 10.33 | — |
 
-See [results](results/latest.md) for per-stream throughput, TTFT, prefill,
-model startup, and the context settings used for each server.
+At four clients and four server slots, Rust reached 13% higher aggregate
+throughput than llama.cpp without MTP. llama.cpp led at one client. The
+validation report records per-stream throughput, startup, prefill, TTFT, and
+context settings. [Spark benchmark results](results/latest.md).
 
 ## Hardware
 

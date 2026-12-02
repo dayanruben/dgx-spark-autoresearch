@@ -1,5 +1,9 @@
 # Memory and expert residency
 
+Historical upstream DeepSeek placement plan for GB300 HBM3e and Grace memory.
+The 475.24 GiB checkpoint exceeds the DGX Spark unified memory capacity.
+The Spark Qwen memory budget is documented separately. [Spark memory budget](sm121-gb10-spark.md).
+
 Where the 475.24 GiB actually lives, and the four things that are easy to get wrong.
 
 All arithmetic below is **derived** from constants in the code, not measured by a

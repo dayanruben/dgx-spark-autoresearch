@@ -1,6 +1,9 @@
 # d1-3B decision endpoint feasibility
 
-Status: investigation only; no endpoint or inference provider implemented.
+Historical upstream feasibility investigation on a GB300 system with an RTX
+sidecar. At the time of inspection, the endpoint was still proposed. The
+current decision crate builds for DGX Spark under the scoped 32,768-token
+exception. [Current project contract](../AGENTS.md).
 
 Branch: `feat/d1-decision-endpoint`
 Base: `0096e70` (clean HEAD, excluding the original worktree's unrelated edits).
