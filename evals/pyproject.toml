@@ -1,7 +1,7 @@
 [project]
 name = "ds-evals"
 version = "1.0.0"
-description = "LightEval / Inspect quality and sandboxed agent evaluations for deepseek-scratch"
+description = "LightEval / Inspect quality and sandboxed agent evaluations for dgx-spark-autoresearch"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     # Inspect 0.3.264 imports acp.helpers, removed in ACP 1.x.

@@ -1,4 +1,4 @@
-"""Custom LightEval / Inspect-AI evaluation tasks for deepseek-scratch.
+"""Custom LightEval / Inspect-AI evaluation tasks for dgx-spark-autoresearch.
 
 Includes:
   - `ds_python_fib`: Python fib(10) == 55 AST-parse + execution coherence gate

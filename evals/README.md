@@ -1,4 +1,4 @@
-# `evals/` — LightEval + Terminal-Bench Suite for `deepseek-scratch`
+# `evals/` — LightEval + Terminal-Bench Suite for `dgx-spark-autoresearch`
 
 Self-contained `uv` project wrapping Hugging Face **LightEval** (`0.13.0`, Inspect-AI `0.3.264` backend) with coherence/quality tasks, subject-balanced MMLU-Pro, and sandboxed Terminal-Bench tasks. All runs must stay bounded inside `../scripts/run_test_cycle.sh --command` (300s cap).
 
@@ -36,7 +36,7 @@ contract requirement that is known unmet but must not block the suite; such
 failures print as **KNOWN GAP** and `--strict-gaps` promotes them to gates. No
 check is currently a `gap`.
 
-Current result against the live GB300 server (2026-11-29, `prefix-tokens=5000`):
+Historical upstream DeepSeek result on GB300 (2026-11-29, `prefix-tokens=5000`):
 all 7 gates pass. Whole-prompt repeats reuse KV (`5725/5726` cached, TTFT
 `5774ms -> 155ms`, `37.3x`) and so do *shared prefixes*: an identical `5709`-token
 prefix with a different tail reuses `5720` tokens (`TTFT 151.6ms -> 156.2ms`).

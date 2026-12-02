@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded LightEval / Inspect-AI evaluation runner for deepseek-scratch.
+"""Bounded LightEval / Inspect-AI evaluation runner for dgx-spark-autoresearch.
 
 Runs both our ported custom coherence/quality tasks (`ds_python_fib`, `ds_ruby_gol`,
 `ds_mmlu_pro_200`), sandboxed `ds_terminal_bench`, and built-in LightEval tasks (`mmlu_pro`, `gpqa:diamond`,
