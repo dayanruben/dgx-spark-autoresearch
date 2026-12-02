@@ -28,6 +28,7 @@ test: verify-specs
     cargo test --release -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-engine -p ds-server -- --skip gb300_
     cargo test --release -p d1-decision -- --skip rtx2000_
     cargo test --release -p qwen3-embed
+    cargo test --release -p qwen35-spark
     cargo test --release -p ds-cli --bin ds -- --skip gb300_
     cargo test --release -p ds-bench
 

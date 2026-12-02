@@ -86,19 +86,26 @@ mod unix_signals {
 
 const DEFAULT_PORT: u16 = 8002;
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum EngineArg {
     Gb300,
     Probe,
     Mock,
+    #[value(alias = "spark")]
+    Qwen35,
 }
 
-impl From<EngineArg> for EngineMode {
-    fn from(a: EngineArg) -> Self {
-        match a {
-            EngineArg::Gb300 => EngineMode::Gb300Full,
-            EngineArg::Probe => EngineMode::Gb300Probe,
-            EngineArg::Mock => EngineMode::Mock,
+impl TryFrom<EngineArg> for EngineMode {
+    type Error = anyhow::Error;
+
+    fn try_from(engine: EngineArg) -> Result<Self> {
+        match engine {
+            EngineArg::Gb300 => Ok(Self::Gb300Full),
+            EngineArg::Probe => Ok(Self::Gb300Probe),
+            EngineArg::Mock => Ok(Self::Mock),
+            EngineArg::Qwen35 => bail!(
+                "Qwen is available via ds serve and ds query. Other clients can reuse a running Qwen server."
+            ),
         }
     }
 }
@@ -302,7 +309,7 @@ fn main() -> Result<()> {
                 host,
                 port,
                 local,
-                engine.into(),
+                EngineMode::try_from(engine)?,
                 max_num_seqs,
                 model,
                 command,
@@ -327,7 +334,7 @@ fn main() -> Result<()> {
                 host,
                 port,
                 local,
-                engine.into(),
+                EngineMode::try_from(engine)?,
                 max_num_seqs,
                 model,
                 pi_bin,
@@ -347,7 +354,20 @@ fn main() -> Result<()> {
             system,
         } => {
             let prompt = text.join(" ");
-            let mut backend = connect_or_boot(url, port, local, engine.into())?;
+            if engine == EngineArg::Qwen35 {
+                return cmd_query_qwen35(
+                    prompt,
+                    port,
+                    url,
+                    local,
+                    max_tokens,
+                    temperature,
+                    !no_think,
+                    !hide_think && !no_think,
+                    system.as_deref(),
+                );
+            }
+            let mut backend = connect_or_boot(url, port, local, EngineMode::try_from(engine)?)?;
             let turns = vec![ChatTurn {
                 role: "user",
                 text: prompt,
@@ -375,7 +395,7 @@ fn main() -> Result<()> {
             hide_think,
             system,
         } => {
-            let mut backend = connect_or_boot(url, port, local, engine.into())?;
+            let mut backend = connect_or_boot(url, port, local, EngineMode::try_from(engine)?)?;
             let target = match &backend {
                 Backend::Remote { base_url, .. } => format!("remote · {base_url}"),
                 Backend::Local { engine, .. } => format!("in-process · {:?}", engine.mode()),
@@ -774,7 +794,137 @@ fn engine_arg_str(a: EngineArg) -> &'static str {
         EngineArg::Gb300 => "gb300",
         EngineArg::Probe => "probe",
         EngineArg::Mock => "mock",
+        EngineArg::Qwen35 => "qwen35",
     }
+}
+
+fn cmd_serve_qwen35(host: String, port: u16, max_num_seqs: usize) -> Result<()> {
+    let max_slots = max_num_seqs.clamp(1, qwen35_spark::engine::MAX_DECODE_BATCH);
+    let engine = qwen35_spark::engine::Qwen35Engine::load(qwen35_spark::engine::EngineConfig {
+        max_slots,
+        ..qwen35_spark::engine::EngineConfig::default()
+    })?;
+    let ctx_size = engine.engine_config().max_ctx;
+    let weight_gib = f64::from(u32::try_from(engine.weight_bytes() / (1024 * 1024))?) / 1024.0;
+    let mut stderr = io::stderr();
+    let _ = writeln!(
+        stderr,
+        "ds serve (qwen35-spark GB10 SM121) ready on http://{host}:{port} | boot={:.1} ms | weights={weight_gib:.2} GiB | ctx={ctx_size} | max_slots={max_slots}",
+        engine.boot_ms(),
+    );
+    let handle = engine.into_scheduler();
+    qwen35_spark::server::run_server(
+        handle,
+        qwen35_spark::server::ServerConfig {
+            host,
+            port,
+            model_id: ds_config::qwen35::MODEL_ID.to_string(),
+        },
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors Command::Query CLI flags"
+)]
+fn cmd_query_qwen35(
+    prompt: String,
+    port: u16,
+    url: Option<String>,
+    force_local: bool,
+    max_tokens: Option<usize>,
+    temperature: f32,
+    thinking: bool,
+    show_thinking: bool,
+    system: Option<&str>,
+) -> Result<()> {
+    if !force_local {
+        let base_url = url
+            .clone()
+            .unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
+            .trim_end_matches('/')
+            .to_string();
+        let probe = ureq::AgentBuilder::new()
+            .timeout(Duration::from_millis(350))
+            .build();
+        let health_ok = probe
+            .get(&format!("{base_url}/health"))
+            .call()
+            .is_ok_and(|r| r.status() == 200);
+        if health_ok || url.is_some() {
+            if !health_ok {
+                bail!("server at {base_url} did not respond to /health");
+            }
+            let agent = ureq::AgentBuilder::new()
+                .timeout_read(Duration::from_secs(600))
+                .build();
+            let mut backend = Backend::Remote { base_url, agent };
+            let turns = vec![ChatTurn {
+                role: "user",
+                text: prompt,
+            }];
+            let _ = run_turn(
+                &mut backend,
+                &turns,
+                system,
+                max_tokens,
+                temperature,
+                thinking,
+                show_thinking,
+            )?;
+            return Ok(());
+        }
+    }
+
+    let mut engine =
+        qwen35_spark::engine::Qwen35Engine::load(qwen35_spark::engine::EngineConfig {
+            max_slots: 1,
+            ..qwen35_spark::engine::EngineConfig::default()
+        })?;
+    let tok = engine.tokenizer();
+    let mode = if thinking {
+        qwen35_spark::tokenizer::ThinkingMode::Enabled
+    } else {
+        qwen35_spark::tokenizer::ThinkingMode::Disabled
+    };
+    let mut messages = Vec::new();
+    if let Some(sys) = system {
+        messages.push(qwen35_spark::tokenizer::ChatMessage::system(sys));
+    }
+    messages.push(qwen35_spark::tokenizer::ChatMessage::user(&prompt));
+    let opts = qwen35_spark::tokenizer::ChatFormatOptions {
+        thinking: mode,
+        reasoning_effort: qwen35_spark::tokenizer::ReasoningEffort::Medium,
+        generation_prompt: qwen35_spark::tokenizer::GenerationPrompt::Include,
+        thinking_history: qwen35_spark::tokenizer::ThinkingHistory::Preserve,
+    };
+    let prompt_tokens = tok.encode_chat(&messages, &[], opts)?;
+    let (gen_toks, reason, timings) = engine.generate_blocking(
+        &prompt_tokens,
+        &qwen35_spark::engine::SamplingParams {
+            temperature,
+            max_tokens: max_tokens.unwrap_or(512),
+            ..qwen35_spark::engine::SamplingParams::default()
+        },
+    )?;
+    let raw_text = tok.decode(&gen_toks);
+    let parsed = qwen35_spark::tokenizer::parse_assistant_output(&raw_text, mode);
+    let mut stdout = io::stdout();
+    if show_thinking && !parsed.reasoning_content.is_empty() {
+        writeln!(stdout, "<think>\n{}\n</think>", parsed.reasoning_content)?;
+    }
+    writeln!(stdout, "{}", parsed.content)?;
+    let mut stderr = io::stderr();
+    let _ = writeln!(
+        stderr,
+        "[ds qwen35] boot={:.1}ms prompt={} ({:.1} tok/s) decode={} ({:.2} tok/s) finish={reason:?}",
+        engine.boot_ms(),
+        timings.prompt_n,
+        timings.prompt_per_second(),
+        timings.predicted_n,
+        timings.predicted_per_second(),
+    );
+    Ok(())
 }
 
 fn cmd_serve(
@@ -785,7 +935,13 @@ fn cmd_serve(
     reload: bool,
     trace: bool,
 ) -> Result<()> {
-    let mode: EngineMode = engine_arg.into();
+    if engine_arg == EngineArg::Qwen35 {
+        if reload || trace {
+            bail!("Qwen serving does not support --reload or --trace");
+        }
+        return cmd_serve_qwen35(host, port, max_num_seqs);
+    }
+    let mode = EngineMode::try_from(engine_arg)?;
     let connect_host = if host == "0.0.0.0" || host == "::" {
         "127.0.0.1"
     } else {
@@ -1782,4 +1938,41 @@ fn run_turn_local(
         answer: answer_acc,
         cache: cache_usage,
     })
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn parses_qwen35_and_spark_engine_aliases() {
+        let cli_q = Cli::try_parse_from(["ds", "serve", "--engine", "qwen35", "--port", "8002"])
+            .expect("parse ds serve --engine qwen35");
+        assert!(matches!(
+            cli_q.command,
+            Command::Serve {
+                engine: EngineArg::Qwen35,
+                port: 8002,
+                ..
+            }
+        ));
+        let cli_s = Cli::try_parse_from(["ds", "serve", "--engine", "spark"])
+            .expect("parse ds serve --engine spark");
+        assert!(matches!(
+            cli_s.command,
+            Command::Serve {
+                engine: EngineArg::Qwen35,
+                ..
+            }
+        ));
+        let cli_query = Cli::try_parse_from(["ds", "query", "--engine", "qwen35", "hello"])
+            .expect("parse ds query --engine qwen35");
+        assert!(matches!(
+            cli_query.command,
+            Command::Query {
+                engine: EngineArg::Qwen35,
+                ..
+            }
+        ));
+    }
 }

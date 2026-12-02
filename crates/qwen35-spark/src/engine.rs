@@ -9,7 +9,7 @@
 //! - Chunked `cuBLASLt` Tensor Core prefill (`M > 4`)
 //! - Dedicated continuous-batching scheduler thread for concurrent HTTP/SSE serving
 
-use std::path::Path;
+use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -33,6 +33,20 @@ use crate::tokenizer::Qwen35Tokenizer;
 
 /// Maximum batch size natively supported by SM121 `Q5_K`/`Q6_K` batched decode GEMV.
 pub const MAX_DECODE_BATCH: usize = 4;
+const GIB: usize = 1024 * 1024 * 1024;
+const PREFIX_CACHE_BYTES: usize = 4 * GIB;
+const RUNTIME_HEADROOM_BYTES: usize = 8 * GIB;
+const SCRATCH_BUDGET_BYTES: usize = 2 * GIB;
+
+fn slot_state_bytes(config: &Qwen35Config, context: usize) -> usize {
+    let attention = config.trunk_layer_count / config.full_attention_interval;
+    let recurrent = config.trunk_layer_count - attention;
+    let kv = 2 * config.head_count_kv * config.key_length * context * size_of::<u16>();
+    let conv_width = 2 * config.ssm_group_count * config.ssm_state_size + config.ssm_inner_size;
+    let conv = (config.ssm_conv_kernel - 1) * conv_width;
+    let ssm = config.ssm_time_step_rank * config.ssm_state_size * config.ssm_state_size;
+    attention * kv + recurrent * (conv + ssm) * size_of::<f32>()
+}
 
 /// Configuration for [`Qwen35Engine`].
 #[derive(Debug, Clone, Copy)]
@@ -50,7 +64,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            max_ctx: 32_768,
+            max_ctx: ds_config::qwen35::CONTEXT_LENGTH,
             max_slots: 4,
             prefill_chunk: 512,
             max_prefix_snapshots: 8,
@@ -503,6 +517,7 @@ struct PrefixSnapshot {
     k_caches: Vec<Q35Buf<u16>>,
     v_caches: Vec<Q35Buf<u16>>,
     last_used: u64,
+    bytes: usize,
 }
 
 impl PrefixSnapshot {
@@ -511,6 +526,7 @@ impl PrefixSnapshot {
         cfg: &Qwen35Config,
         max_ctx: usize,
         tick: u64,
+        bytes: usize,
         stream: &Q35Stream,
     ) -> Result<Self> {
         let n_toks = slot.pos;
@@ -551,6 +567,7 @@ impl PrefixSnapshot {
             k_caches,
             v_caches,
             last_used: tick,
+            bytes,
         })
     }
 
@@ -693,18 +710,40 @@ impl Qwen35Engine {
     ///
     /// # Errors
     /// Returns an error if GGUF parsing, tokenizer construction, GB10 init, or weight upload fails.
-    pub fn load(model_path: impl AsRef<Path>, mut engine_cfg: EngineConfig) -> Result<Self> {
+    pub fn load(mut engine_cfg: EngineConfig) -> Result<Self> {
         let t0 = Instant::now();
         engine_cfg.max_slots = engine_cfg.max_slots.clamp(1, MAX_DECODE_BATCH);
         engine_cfg.prefill_chunk = engine_cfg.prefill_chunk.max(16);
 
-        let gguf = GgufFile::open(model_path.as_ref())?;
+        let model_path = ds_config::require_qwen35_gguf()?;
+        let gguf = GgufFile::open(&model_path)?;
         let config = gguf.qwen35_config()?;
+        ensure!(
+            config.context_length == ds_config::qwen35::CONTEXT_LENGTH
+                && engine_cfg.max_ctx == config.context_length,
+            "Qwen requires its fixed native context of {} tokens",
+            ds_config::qwen35::CONTEXT_LENGTH
+        );
         let tokenizer = Arc::new(Qwen35Tokenizer::from_gguf(&gguf)?);
         let im_end_id = tokenizer.token_id("<|im_end|>");
         let newline_id = tokenizer.encode("\n").first().copied();
 
         let device = Q35Device::init()?;
+        let checkpoint_bytes = usize::try_from(fs::metadata(&model_path)?.len())?;
+        let slot_bytes = slot_state_bytes(&config, engine_cfg.max_ctx);
+        let required = checkpoint_bytes
+            + engine_cfg.max_slots * slot_bytes
+            + PREFIX_CACHE_BYTES
+            + SCRATCH_BUDGET_BYTES
+            + RUNTIME_HEADROOM_BYTES;
+        let available = ds_config::read_proc_meminfo_bytes()
+            .and_then(|(bytes, _)| usize::try_from(bytes).ok())
+            .unwrap_or(device.initial_free_bytes);
+        ensure!(
+            available >= required,
+            "Qwen needs {required} bytes for weights, {} full-context slots, prefix cache, scratch, and headroom; GB10 has {available} bytes available",
+            engine_cfg.max_slots
+        );
         let stream = Q35Stream::new()?;
         let weights = ModelWeights::load(&gguf, &config, &stream)?;
 
@@ -827,22 +866,33 @@ impl Qwen35Engine {
             return Ok(());
         }
         self.snap_tick += 1;
+        let bytes = slot_state_bytes(&self.config, n_toks);
+        if bytes > PREFIX_CACHE_BYTES {
+            return Ok(());
+        }
+        let mut retained_bytes: usize = self.snapshots.iter().map(|snap| snap.bytes).sum();
+        while self.snapshots.len() >= self.engine_cfg.max_prefix_snapshots
+            || retained_bytes + bytes > PREFIX_CACHE_BYTES
+        {
+            let Some((evict_idx, oldest)) = self
+                .snapshots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, snap)| snap.last_used)
+            else {
+                break;
+            };
+            retained_bytes -= oldest.bytes;
+            self.snapshots.swap_remove(evict_idx);
+        }
         let snap = PrefixSnapshot::capture_from_slot(
             &self.slots[slot_idx],
             &self.config,
             self.engine_cfg.max_ctx,
             self.snap_tick,
+            bytes,
             &self.stream,
         )?;
-        if self.snapshots.len() >= self.engine_cfg.max_prefix_snapshots
-            && let Some((evict_idx, _)) = self
-                .snapshots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.last_used)
-        {
-            self.snapshots.swap_remove(evict_idx);
-        }
         self.snapshots.push(snap);
         Ok(())
     }
@@ -1996,9 +2046,10 @@ impl Qwen35Engine {
     ) -> Result<(u32, usize, usize, f64)> {
         ensure!(!prompt.is_empty(), "prompt cannot be empty");
         ensure!(
-            prompt.len() < self.engine_cfg.max_ctx,
-            "prompt length {} exceeds max_ctx {}",
+            prompt.len().saturating_add(sampling.max_tokens.max(1)) <= self.engine_cfg.max_ctx,
+            "prompt of {} tokens and output allowance of {} tokens exceed max_ctx {}",
             prompt.len(),
+            sampling.max_tokens,
             self.engine_cfg.max_ctx
         );
         let t0 = Instant::now();

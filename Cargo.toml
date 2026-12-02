@@ -12,6 +12,7 @@ members = [
     "crates/ds-bench",
     "crates/d1-decision",
     "crates/qwen3-embed",
+    "crates/qwen35-spark",
 ]
 resolver = "3"
 
@@ -53,6 +54,7 @@ ds-cuda = { path = "crates/ds-cuda" }
 ds-frontend = { path = "crates/ds-frontend" }
 ds-engine = { path = "crates/ds-engine" }
 ds-server = { path = "crates/ds-server" }
+qwen35-spark = { path = "crates/qwen35-spark" }
 
 [profile.release]
 opt-level = 3

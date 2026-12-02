@@ -142,7 +142,7 @@ emit_fallback_receipt() {
         gpu_src="/proc/meminfo (GB10 unified memory; nvidia-smi unavailable)"
       fi
     fi
-    vllm_active="$(timeout --kill-after=1 2 systemctl is-active qwen-blend.service 2>/dev/null || true)"
+    vllm_active="$(timeout --kill-after=1 2 systemctl --user is-active qwen-blend.service 2>/dev/null || true)"
   fi
 
   # Capture elapsed immediately before receipt publication so probe time is included.

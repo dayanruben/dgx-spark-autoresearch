@@ -7,6 +7,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <unordered_map>
@@ -1965,6 +1966,14 @@ int qwen35_cuda_init(
     int* out_device_id,
     size_t* out_free_bytes,
     size_t* out_total_bytes) {
+    const char* visible_devices = getenv("CUDA_VISIBLE_DEVICES");
+    if ((visible_devices && strcmp(visible_devices, "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225") != 0)
+        || getenv("CUDA_DEVICE_MODALITY")) {
+        return -103;
+    }
+    if (!visible_devices && setenv("CUDA_VISIBLE_DEVICES", "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225", 0) != 0) {
+        return -103;
+    }
     int count = 0;
     cudaError_t err = cudaGetDeviceCount(&count);
     if (err != cudaSuccess) return static_cast<int>(err);
@@ -1978,9 +1987,6 @@ int qwen35_cuda_init(
         if (uuid_match && sm121_match) {
             chosen = i;
             break;
-        }
-        if (chosen < 0 && sm121_match) {
-            chosen = i;
         }
     }
     if (chosen < 0) return -2;

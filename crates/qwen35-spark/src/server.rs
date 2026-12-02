@@ -13,9 +13,11 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use ds_frontend::{IncompleteDetails, InputTokensDetails, OutputTokensDetails, ResponseUsage};
+use ds_server::sse_fsm::{SseEffect, SseInput, SseMachine, TerminalStatus};
 use serde_json::{Map, Value, json};
 
 use crate::engine::{EngineEvent, EngineHandle, FinishReason, RequestTimings, SamplingParams};
@@ -26,6 +28,7 @@ use crate::tokenizer::{
 
 /// Default advertised model ID.
 pub const DEFAULT_MODEL_ID: &str = "Qwen3.8-3.6-27B-blend-Q5_K_M";
+const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 /// Server binding configuration.
 #[derive(Debug, Clone)]
@@ -148,12 +151,18 @@ fn read_http_request(stream: &TcpStream) -> Result<Option<HttpRequest>> {
                 break;
             }
             let start = body.len();
+            if chunk_len > MAX_REQUEST_BYTES - start {
+                bail!("request body exceeds {MAX_REQUEST_BYTES} bytes");
+            }
             body.resize(start + chunk_len, 0);
             reader.read_exact(&mut body[start..])?;
             let mut crlf = [0u8; 2];
             let _ = reader.read_exact(&mut crlf);
         }
     } else if content_length > 0 {
+        if content_length > MAX_REQUEST_BYTES {
+            bail!("request body exceeds {MAX_REQUEST_BYTES} bytes");
+        }
         body.resize(content_length, 0);
         reader.read_exact(&mut body)?;
     }
@@ -215,6 +224,8 @@ fn write_sse_event(stream: &mut TcpStream, event: &str, payload: &Value) -> Resu
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
     let Some(req) = read_http_request(&stream)? else {
         return Ok(());
     };
@@ -523,6 +534,17 @@ fn handle_chat_completions(
         }
     };
     let total_prompt_tokens = prompt_tokens.len();
+    if total_prompt_tokens.saturating_add(sampling.max_tokens.max(1)) > cfg.context_length {
+        return write_json(
+            stream,
+            "400 Bad Request",
+            &json!({"error": {
+                "message": format!("Prompt and output allowance exceed {} tokens", cfg.context_length),
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded"
+            }}),
+        );
+    }
 
     let rx = match state.engine.submit(prompt_tokens, sampling) {
         Ok(r) => r,
@@ -851,6 +873,17 @@ fn handle_responses(
         }
     };
     let total_prompt_tokens = prompt_tokens.len();
+    if total_prompt_tokens.saturating_add(sampling.max_tokens.max(1)) > cfg.context_length {
+        return write_json(
+            stream,
+            "400 Bad Request",
+            &json!({"error": {
+                "message": format!("Prompt and output allowance exceed {} tokens", cfg.context_length),
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded"
+            }}),
+        );
+    }
 
     let rx = match state.engine.submit(prompt_tokens, sampling) {
         Ok(r) => r,
@@ -879,109 +912,75 @@ fn handle_responses(
 
     if is_stream {
         write_sse_headers(stream)?;
-        let base_resp = json!({
-            "id": resp_id,
-            "object": "response",
-            "created_at": created,
-            "status": "in_progress",
-            "model": state.model_id,
-            "output": []
-        });
-        write_sse_event(stream, "response.created", &json!({"type": "response.created", "response": base_resp}))?;
-        write_sse_event(stream, "response.in_progress", &json!({"type": "response.in_progress", "response": base_resp}))?;
+        let mut machine = SseMachine::new(resp_id, created, state.model_id.clone(), None);
+        write_response_effects(stream, machine.step(SseInput::EmitCreated))?;
+        write_response_effects(stream, machine.step(SseInput::EmitInProgress))?;
 
-        let msg_item_id = state.next_id("msg");
-        let mut msg_opened = false;
-
+        let mut status = TerminalStatus::Failed;
+        let mut error =
+            Some(json!({"message": "Qwen scheduler closed before completing the response"}));
         for ev in rx {
-            match ev {
-                EngineEvent::PrefillDone { .. } => {}
-                EngineEvent::Token(tid) => {
-                    let piece = decoder.push_token(tid);
-                    for sev in parser.push_text(&piece) {
-                        match sev {
-                            StreamEvent::ReasoningDelta(s) => {
-                                reasoning.push_str(&s);
-                                write_sse_event(
-                                    stream,
-                                    "response.reasoning_summary_text.delta",
-                                    &json!({"type": "response.reasoning_summary_text.delta", "delta": s}),
-                                )?;
-                            }
-                            StreamEvent::ContentDelta(s) => {
-                                if !msg_opened {
-                                    msg_opened = true;
-                                    write_sse_event(
-                                        stream,
-                                        "response.output_item.added",
-                                        &json!({"type": "response.output_item.added", "item": {"id": msg_item_id, "type": "message", "role": "assistant", "status": "in_progress", "content": []}}),
-                                    )?;
-                                }
-                                content.push_str(&s);
-                                write_sse_event(
-                                    stream,
-                                    "response.output_text.delta",
-                                    &json!({"type": "response.output_text.delta", "item_id": msg_item_id, "delta": s}),
-                                )?;
-                            }
-                            StreamEvent::ToolCall(tc) => {
-                                let call_id = state.next_id("call");
-                                let args_str = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string());
-                                write_sse_event(
-                                    stream,
-                                    "response.function_call_arguments.done",
-                                    &json!({"type": "response.function_call_arguments.done", "call_id": call_id, "name": tc.name, "arguments": args_str}),
-                                )?;
-                                tool_calls.push(tc);
-                            }
-                        }
-                    }
-                }
-                EngineEvent::Done { timings, .. } => {
-                    let tail = decoder.finish();
-                    for sev in parser.push_text(&tail) {
-                        collect_stream_event(sev, &mut reasoning, &mut content, &mut tool_calls);
-                    }
-                    for sev in parser.finish() {
-                        collect_stream_event(sev, &mut reasoning, &mut content, &mut tool_calls);
-                    }
+            let events = match ev {
+                EngineEvent::PrefillDone { .. } => continue,
+                EngineEvent::Token(tid) => parser.push_text(&decoder.push_token(tid)),
+                EngineEvent::Done {
+                    finish_reason,
+                    timings,
+                } => {
                     final_timings = timings;
-                    break;
+                    status = match finish_reason {
+                        FinishReason::Stop => TerminalStatus::Completed,
+                        FinishReason::Length => TerminalStatus::Incomplete,
+                    };
+                    error = None;
+                    let mut events = parser.push_text(&decoder.finish());
+                    events.extend(parser.finish());
+                    events
                 }
                 EngineEvent::Error(msg) => {
-                    write_sse_event(stream, "error", &json!({"type": "error", "message": msg}))?;
+                    error = Some(json!({"message": msg}));
                     break;
                 }
+            };
+            for event in events {
+                let input = match event {
+                    StreamEvent::ReasoningDelta(text) => SseInput::ReasoningDelta(text),
+                    StreamEvent::ContentDelta(text) => SseInput::TextDelta(text),
+                    StreamEvent::ToolCall(call) => SseInput::ToolCall {
+                        call_id: state.next_id("call"),
+                        name: call.name,
+                        arguments: serde_json::to_string(&call.arguments)?,
+                    },
+                };
+                write_response_effects(stream, machine.step(input))?;
+            }
+            if error.is_none() {
+                break;
             }
         }
 
-        if msg_opened {
-            write_sse_event(
-                stream,
-                "response.output_text.done",
-                &json!({"type": "response.output_text.done", "item_id": msg_item_id, "text": content}),
-            )?;
-        }
-
-        let completed = build_responses_object(
-            &resp_id,
-            created,
-            &state.model_id,
-            &reasoning,
-            &content,
-            &tool_calls,
-            total_prompt_tokens,
-            final_timings,
-            state,
-        );
-        write_sse_event(
-            stream,
-            "response.completed",
-            &json!({"type": "response.completed", "response": completed}),
-        )?;
-        stream.write_all(b"data: [DONE]\n\n")?;
-        stream.flush()?;
-        Ok(())
+        let incomplete_details =
+            (status == TerminalStatus::Incomplete).then_some(IncompleteDetails {
+                reason: "max_output_tokens",
+            });
+        let terminal = machine.step(SseInput::Finish {
+            status,
+            usage: Some(ResponseUsage {
+                input_tokens: total_prompt_tokens,
+                input_tokens_details: InputTokensDetails {
+                    cached_tokens: final_timings.cache_n,
+                },
+                output_tokens: final_timings.predicted_n,
+                output_tokens_details: OutputTokensDetails {
+                    reasoning_tokens: 0,
+                },
+                total_tokens: total_prompt_tokens + final_timings.predicted_n,
+            }),
+            incomplete_details,
+            error,
+        });
+        write_response_effects(stream, terminal)?;
+        write_response_effects(stream, machine.step(SseInput::EmitDone))
     } else {
         for ev in rx {
             match ev {
@@ -1026,6 +1025,27 @@ fn handle_responses(
         );
         write_json(stream, "200 OK", &resp_obj)
     }
+}
+
+fn write_response_effects(stream: &mut TcpStream, effects: Vec<SseEffect>) -> Result<()> {
+    for effect in effects {
+        match effect {
+            SseEffect::Event {
+                event_type,
+                sequence_number,
+                mut body,
+            } => {
+                body["type"] = json!(event_type);
+                body["sequence_number"] = json!(sequence_number);
+                write_sse_event(stream, event_type, &body)?;
+            }
+            SseEffect::DoneFrame => {
+                stream.write_all(b"data: [DONE]\n\n")?;
+                stream.flush()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[expect(

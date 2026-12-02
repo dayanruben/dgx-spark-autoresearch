@@ -27,35 +27,45 @@ const NVCC = join(CUDA_BIN, "nvcc");
 const CUOBJDUMP = join(CUDA_BIN, "cuobjdump");
 const CUDA_INC = join(CUDA_HOME, "include");
 
-// Must stay aligned with crates/ds-cuda/build.rs
-const CU_STEMS = [
-  "ds_norm_rope",
-  "ds_quant_gemm",
-  "ds_attention",
-  "ds_moe",
-  "ds_cublaslt",
-  "ds_megakernel",
-  "ds_vision",
-] as const;
+interface CuTarget {
+  stem: string;
+  src: string;
+  incDir: string;
+  extraFlags: string[];
+}
+
+// Must stay aligned with crates/ds-cuda/build.rs and crates/qwen35-spark/build.rs
+const CU_TARGETS: readonly CuTarget[] = [
+  { stem: "ds_norm_rope", src: "crates/ds-cuda/csrc/ds_norm_rope.cu", incDir: "crates/ds-cuda/csrc", extraFlags: ["-DDS_TARGET_SM121=1"] },
+  { stem: "ds_quant_gemm", src: "crates/ds-cuda/csrc/ds_quant_gemm.cu", incDir: "crates/ds-cuda/csrc", extraFlags: ["-DDS_TARGET_SM121=1"] },
+  { stem: "ds_attention", src: "crates/ds-cuda/csrc/ds_attention.cu", incDir: "crates/ds-cuda/csrc", extraFlags: ["-DDS_TARGET_SM121=1"] },
+  { stem: "ds_moe", src: "crates/ds-cuda/csrc/ds_moe.cu", incDir: "crates/ds-cuda/csrc", extraFlags: ["-DDS_TARGET_SM121=1"] },
+  { stem: "ds_cublaslt", src: "crates/ds-cuda/csrc/ds_cublaslt.cu", incDir: "crates/ds-cuda/csrc", extraFlags: ["-DDS_TARGET_SM121=1"] },
+  { stem: "ds_megakernel", src: "crates/ds-cuda/csrc/ds_megakernel.cu", incDir: "crates/ds-cuda/csrc", extraFlags: ["-DDS_TARGET_SM121=1"] },
+  { stem: "ds_vision", src: "crates/ds-cuda/csrc/ds_vision.cu", incDir: "crates/ds-cuda/csrc", extraFlags: ["-DDS_TARGET_SM121=1"] },
+  { stem: "qwen35_kernels", src: "crates/qwen35-spark/csrc/qwen35_kernels.cu", incDir: "crates/qwen35-spark/csrc", extraFlags: [] },
+];
 
 const COMMON_HEADERS = [
   "crates/ds-cuda/csrc/ds_kernels.h",
   "crates/ds-cuda/csrc/ds_common.cuh",
+  "crates/qwen35-spark/csrc/qwen35_kernels.h",
 ] as const;
 
 const BUILD_RS_NVCC_FLAGS = [
   "-gencode=arch=compute_121a,code=sm_121a",
-  "-DDS_TARGET_SM121=1",
   "-O3",
   "--use_fast_math",
   "-std=c++20",
   "-Xcompiler",
   "-fPIC,-O3,-mcpu=native",
   "-I",
-  "crates/ds-cuda/csrc",
-  "-I",
   CUDA_INC,
 ];
+
+function flagsForTarget(t: CuTarget): string[] {
+  return [...BUILD_RS_NVCC_FLAGS, ...t.extraFlags, "-I", t.incDir];
+}
 
 interface PtxasKernel {
   name: string;
@@ -334,11 +344,11 @@ async function main() {
 
   const sourceHashes: Record<string, string> = {};
   for (const h of COMMON_HEADERS) sourceHashes[h] = sha256File(h);
-  for (const stem of CU_STEMS) {
-    const p = `crates/ds-cuda/csrc/${stem}.cu`;
-    sourceHashes[p] = sha256File(p);
+  for (const target of CU_TARGETS) {
+    sourceHashes[target.src] = sha256File(target.src);
   }
   sourceHashes["crates/ds-cuda/build.rs"] = sha256File("crates/ds-cuda/build.rs");
+  sourceHashes["crates/qwen35-spark/build.rs"] = sha256File("crates/qwen35-spark/build.rs");
 
   // Strict atomic no-clobber: refuse existing non-empty outDir and claim raw/ non-recursively
   if (existsSync(outDir) && readdirSync(outDir).length > 0) {
@@ -387,18 +397,19 @@ async function main() {
     mkdirSync(verbDir, { recursive: true });
     if (compareLineinfo) mkdirSync(liDir, { recursive: true });
 
-    // Compile all 7 TUs in parallel (CPU-only); always settle all child processes before throwing
+    // Compile all TUs in parallel (CPU-only); always settle all child processes before throwing
     const compileTasks: Promise<void>[] = [];
-    for (const stem of CU_STEMS) {
-      const src = `crates/ds-cuda/csrc/${stem}.cu`;
+    for (const target of CU_TARGETS) {
+      const { stem, src } = target;
+      const flags = flagsForTarget(target);
       compileTasks.push(
-        runAsync(NVCC, ["-c", src, "-o", join(baseDir, `${stem}.o`), ...BUILD_RS_NVCC_FLAGS]).then((r) => {
+        runAsync(NVCC, ["-c", src, "-o", join(baseDir, `${stem}.o`), ...flags]).then((r) => {
           if (r.code !== 0) throw new Error(`nvcc baseline failed for ${stem}:\n${r.stderr}`);
           if (r.stderr.trim()) warnings[stem] = r.stderr.trim();
         }),
       );
       compileTasks.push(
-        runAsync(NVCC, ["-c", src, "-o", join(verbDir, `${stem}.o`), ...BUILD_RS_NVCC_FLAGS, "-Xptxas=-v"]).then(
+        runAsync(NVCC, ["-c", src, "-o", join(verbDir, `${stem}.o`), ...flags, "-Xptxas=-v"]).then(
           (r) => {
             if (r.code !== 0) throw new Error(`nvcc -Xptxas=-v failed for ${stem}:\n${r.stderr}`);
             writeFileSync(join(outDir, "raw", `${stem}.ptxas.log`), r.stderr);
@@ -412,7 +423,7 @@ async function main() {
             src,
             "-o",
             join(liDir, `${stem}.o`),
-            ...BUILD_RS_NVCC_FLAGS,
+            ...flags,
             "-Xptxas=-v",
             "-lineinfo",
           ]).then((r) => {
@@ -429,7 +440,8 @@ async function main() {
     }
 
     // Extract cuobjdump resource usage and full encoded SASS in parallel per TU
-    for (const stem of CU_STEMS) {
+    for (const target of CU_TARGETS) {
+      const { stem } = target;
       const bObj = join(baseDir, `${stem}.o`);
       const vObj = join(verbDir, `${stem}.o`);
       const liObj = join(liDir, `${stem}.o`);
@@ -503,6 +515,9 @@ async function main() {
   const totalTcgen05 = kernels.reduce((acc, k) => acc + k.tcgen05, 0);
   const totalF2fpE2m1 = kernels.reduce((acc, k) => acc + k.f2fpE2m1, 0);
 
+  const qwen35Kernels = kernels.filter((k) => k.tu === "qwen35_kernels");
+  const qwen35Spills = qwen35Kernels.filter((k) => k.spillStoreBytes > 0 || k.spillLoadBytes > 0).length;
+
   const report = {
     schema_version: 2,
     target_arch: "sm_121a",
@@ -520,9 +535,11 @@ async function main() {
     object_sha256: objectHashes,
     compiler_warnings: warnings,
     summary: {
-      total_tus: CU_STEMS.length,
+      total_tus: CU_TARGETS.length,
       total_kernels: kernels.length,
       kernels_with_spills: kernels.filter((k) => k.spillStoreBytes > 0 || k.spillLoadBytes > 0).length,
+      qwen35_kernels: qwen35Kernels.length,
+      qwen35_kernels_with_spills: qwen35Spills,
       kernels_with_stack_frame: kernels.filter((k) => k.stackFrameBytes > 0).length,
       total_hmma_insts: totalHmma,
       total_mma_insts: totalMma,
@@ -543,7 +560,8 @@ async function main() {
     `- **Generated**: \`${report.generated_at_iso}\``,
     `- **Git SHA**: \`${gitSha}\` (dirty=\`${gitDirty}\`)`,
     `- **GPU Execution**: \`NONE\` (CPU-only \`nvcc\` + \`cuobjdump\` static audit)`,
-    `- **Kernels Audited**: \`${kernels.length}\` across \`${CU_STEMS.length}\` TUs (\`sm_121a\`, \`-DDS_TARGET_SM121=1\`, \`-mcpu=native\`)`,
+    `- **Kernels Audited**: \`${kernels.length}\` across \`${CU_TARGETS.length}\` TUs (\`sm_121a\`, \`-DDS_TARGET_SM121=1\`, \`-mcpu=native\`)`,
+    `- **Qwen3.5 Spark Kernels**: \`${qwen35Kernels.length}\` entry kernels, \`${qwen35Spills}\` with register spills`,
     `- **Tensor Core Instructions**: \`HMMA=${totalHmma}\`, \`MMA(all)=${totalMma}\`, \`LDSM(ldmatrix)=${totalLdsm}\`, \`F2FP.E2M1=${totalF2fpE2m1}\`, \`tcgen05=${totalTcgen05}\``,
     `- **Baseline vs \`-Xptxas=-v\` SASS diffs**: \`${verboseDiffs.length} / ${kernels.length}\``,
     `- **Baseline vs \`-lineinfo\` SASS diffs**: \`${compareLineinfo ? `${lineinfoDiffs.length} / ${kernels.length}` : "not run"}\``,
@@ -568,8 +586,9 @@ async function main() {
   writeFileSync(join(outDir, "report.md"), mdLines.join("\n"));
 
   console.log(
-    `SM121a static audit complete: ${kernels.length} kernels across ${CU_STEMS.length} TUs, ` +
-      `${report.summary.kernels_with_spills} with spills, ` +
+    `SM121a static audit complete: ${kernels.length} kernels across ${CU_TARGETS.length} TUs ` +
+      `(qwen35_kernels: ${qwen35Kernels.length} kernels, ${qwen35Spills} spills), ` +
+      `${report.summary.kernels_with_spills} total with spills, ` +
       `${report.summary.kernels_with_stack_frame} with stack frame, ` +
       `HMMA=${totalHmma}, MMA=${totalMma}, LDSM=${totalLdsm}, tcgen05=${totalTcgen05}, ` +
       `lineinfo SASS diffs=${compareLineinfo ? lineinfoDiffs.length : "skipped"}. Output: ${outDir}`,

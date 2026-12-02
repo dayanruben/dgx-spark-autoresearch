@@ -63,6 +63,8 @@ pub mod qwen35 {
     pub const MODEL_ID: &str = "Qwen3.8-3.6-27B-blend";
     /// Default relative model symlink path to the GGUF checkpoint.
     pub const DEFAULT_GGUF_PATH: &str = "models/qwen38-blend/Qwen3.8-3.6-27B-blend-Q5_K_M.gguf";
+    /// Fixed model-directory symlink, relative to the repository root.
+    pub const MODEL_DIR: &str = "models/qwen38-blend";
     /// GGUF architecture string (`general.architecture`).
     pub const ARCHITECTURE: &str = "qwen35";
     /// Tokenizer vocabulary size (`tokenizer.ggml.tokens`).
@@ -540,12 +542,34 @@ pub fn require_model_dir() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Resolve the Spark Qwen checkpoint through its fixed model-directory symlink.
+///
+/// # Errors
+/// Returns an error if the model symlink or GGUF file is missing or inaccessible.
+pub fn require_qwen35_gguf() -> Result<PathBuf> {
+    validate_checkpoint_symlink(
+        Path::new(qwen35::MODEL_DIR),
+        "Link the installed Qwen GGUF directory.",
+    )?;
+    let file = PathBuf::from(qwen35::DEFAULT_GGUF_PATH);
+    ensure!(
+        file.is_file(),
+        "missing Qwen GGUF checkpoint {}",
+        file.display()
+    );
+    Ok(file)
+}
+
 fn validate_model_symlink(path: &Path) -> Result<()> {
+    validate_checkpoint_symlink(path, MODEL_DOWNLOAD_HELP)
+}
+
+fn validate_checkpoint_symlink(path: &Path, setup_help: &str) -> Result<()> {
     let entry = fs::symlink_metadata(path).with_context(|| {
         format!(
             "missing model symlink {}; run from the repository root and link it to the checkpoint directory\n{}",
             path.display(),
-            MODEL_DOWNLOAD_HELP
+            setup_help
         )
     })?;
     ensure!(
@@ -557,7 +581,7 @@ fn validate_model_symlink(path: &Path) -> Result<()> {
         format!(
             "broken or inaccessible model symlink {}\n{}",
             path.display(),
-            MODEL_DOWNLOAD_HELP
+            setup_help
         )
     })?;
     ensure!(

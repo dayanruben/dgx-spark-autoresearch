@@ -17,6 +17,7 @@ ds-config.workspace = true
 ds-engine.workspace = true
 ds-frontend.workspace = true
 ds-server.workspace = true
+qwen35-spark.workspace = true
 flume.workspace = true
 libc.workspace = true
 parking_lot.workspace = true

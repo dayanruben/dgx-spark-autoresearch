@@ -13,7 +13,7 @@ use qwen35_spark::tokenizer::{
 };
 
 fn usage() -> &'static str {
-    "Usage:\n  qwen35-spark serve --model <gguf> [--host 0.0.0.0] [--port 8002] [--ctx-size 32768] [--max-slots 4]\n  qwen35-spark query --model <gguf> [--ctx-size 32768] [--max-tokens 256] [--temperature 0.0] [--enable-thinking true|false] [--effort low|medium|xhigh] <prompt>\n"
+    "Usage:\n  qwen35-spark serve [--host 127.0.0.1] [--port 8002] [--max-slots 4]\n  qwen35-spark query [--max-tokens 256] [--temperature 0.0] [--enable-thinking true|false] [--effort low|medium|xhigh] <prompt>\n"
 }
 
 fn parse_bool(val: &str) -> Result<bool> {
@@ -45,20 +45,13 @@ fn main() -> Result<()> {
 }
 
 fn run_serve(args: &[String]) -> Result<()> {
-    let mut model_path: Option<String> = None;
-    let mut host = "0.0.0.0".to_string();
+    let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8002;
-    let mut max_ctx: usize = 32_768;
     let mut max_slots: usize = 4;
-    let mut model_id = DEFAULT_MODEL_ID.to_string();
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--model" => {
-                i += 1;
-                model_path = args.get(i).cloned();
-            }
             "--host" => {
                 i += 1;
                 host.clone_from(args.get(i).context("--host requires a value")?);
@@ -71,14 +64,6 @@ fn run_serve(args: &[String]) -> Result<()> {
                     .parse::<u16>()
                     .context("invalid --port")?;
             }
-            "--ctx-size" => {
-                i += 1;
-                max_ctx = args
-                    .get(i)
-                    .context("--ctx-size requires a value")?
-                    .parse::<usize>()
-                    .context("invalid --ctx-size")?;
-            }
             "--max-slots" => {
                 i += 1;
                 max_slots = args
@@ -87,26 +72,18 @@ fn run_serve(args: &[String]) -> Result<()> {
                     .parse::<usize>()
                     .context("invalid --max-slots")?;
             }
-            "--model-id" => {
-                i += 1;
-                model_id.clone_from(args.get(i).context("--model-id requires a value")?);
-            }
             other => bail!("unknown flag `{other}` for `serve`"),
         }
         i += 1;
     }
 
-    let model = model_path.context("--model <gguf> is required")?;
-    let engine = Qwen35Engine::load(
-        &model,
-        EngineConfig {
-            max_ctx,
-            max_slots,
-            ..EngineConfig::default()
-        },
-    )?;
+    let engine = Qwen35Engine::load(EngineConfig {
+        max_slots,
+        ..EngineConfig::default()
+    })?;
 
     let mut stderr = io::stderr();
+    let max_ctx = engine.engine_config().max_ctx;
     let _ = writeln!(
         stderr,
         "qwen35-spark ready on http://{host}:{port} | boot={:.1} ms | weights={:.2} GiB | ctx={max_ctx} | max_slots={max_slots}",
@@ -120,7 +97,7 @@ fn run_serve(args: &[String]) -> Result<()> {
         ServerConfig {
             host,
             port,
-            model_id,
+            model_id: DEFAULT_MODEL_ID.to_string(),
         },
     )
 }
@@ -130,8 +107,6 @@ fn run_serve(args: &[String]) -> Result<()> {
     reason = "CLI argument parsing and synchronous query execution for qwen35-spark query"
 )]
 fn run_query(args: &[String]) -> Result<()> {
-    let mut model_path: Option<String> = None;
-    let mut max_ctx: usize = 32_768;
     let mut max_tokens: usize = 256;
     let mut temperature: f32 = 0.0;
     let mut enable_thinking = true;
@@ -141,18 +116,6 @@ fn run_query(args: &[String]) -> Result<()> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--model" => {
-                i += 1;
-                model_path = args.get(i).cloned();
-            }
-            "--ctx-size" => {
-                i += 1;
-                max_ctx = args
-                    .get(i)
-                    .context("--ctx-size requires a value")?
-                    .parse::<usize>()
-                    .context("invalid --ctx-size")?;
-            }
             "--max-tokens" => {
                 i += 1;
                 max_tokens = args
@@ -171,7 +134,8 @@ fn run_query(args: &[String]) -> Result<()> {
             }
             "--enable-thinking" => {
                 i += 1;
-                enable_thinking = parse_bool(args.get(i).context("--enable-thinking requires a value")?)?;
+                enable_thinking =
+                    parse_bool(args.get(i).context("--enable-thinking requires a value")?)?;
             }
             "--effort" => {
                 i += 1;
@@ -181,25 +145,21 @@ fn run_query(args: &[String]) -> Result<()> {
                     _ => ReasoningEffort::Medium,
                 };
             }
+            other if other.starts_with("--") => bail!("unknown flag `{other}` for `query`"),
             other => prompt_parts.push(other.to_string()),
         }
         i += 1;
     }
 
-    let model = model_path.context("--model <gguf> is required")?;
     let prompt_text = prompt_parts.join(" ");
     if prompt_text.is_empty() {
         bail!("query prompt must not be empty");
     }
 
-    let mut engine = Qwen35Engine::load(
-        &model,
-        EngineConfig {
-            max_ctx,
-            max_slots: 1,
-            ..EngineConfig::default()
-        },
-    )?;
+    let mut engine = Qwen35Engine::load(EngineConfig {
+        max_slots: 1,
+        ..EngineConfig::default()
+    })?;
 
     let tok = engine.tokenizer();
     let mode = if enable_thinking {

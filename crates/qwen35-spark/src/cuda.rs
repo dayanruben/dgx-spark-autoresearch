@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use anyhow::{Result, bail};
 
 /// Verified UUID of NVIDIA DGX Spark GB10 (SM 12.1, 48 SMs, 128 GiB unified LPDDR5X).
-pub const GB10_UUID: &str = "GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225";
+pub const GB10_UUID: &str = ds_config::GB10_UUID;
 
 /// Number of elements per GGML K-quant super-block (`Q5_K` and `Q6_K`).
 pub const QK_K: usize = 256;
@@ -451,6 +451,11 @@ impl Q35Device {
         };
         if code == -2 {
             bail!("NVIDIA DGX Spark GB10 (SM 12.1, UUID {GB10_UUID}) not visible to CUDA");
+        }
+        if code == -103 {
+            bail!(
+                "Qwen requires CUDA_VISIBLE_DEVICES={GB10_UUID} and no CUDA_DEVICE_MODALITY override"
+            );
         }
         check_cuda(code, "qwen35_cuda_init")?;
         Ok(Self {
