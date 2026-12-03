@@ -12,6 +12,8 @@ model quality, or serving functionality.
 
 ## Measured performance on DGX Spark
 
+The [DFlash2 operator results](results/latest.md#2026-12-03-pinned-dflash2-operator-parity)
+trace numerical differences against pinned vLLM and measure their serving impact.
 The [recurrent commit results](results/latest.md#2026-12-03-batched-qwen-recurrent-state-commits)
 measure post-verification CUDA launches and matched native, vLLM, and
 llama.cpp coding replays on the pinned NVIDIA Sync checkpoint.

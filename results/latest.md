@@ -1,5 +1,72 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Pinned DFlash2 operator parity
+
+The signed `e344251` control matched 24 of 32 draft proposals from
+the pinned vLLM image. After a complete rejection at 2,097 input
+tokens it matched zero of eight. Running the native vocabulary head
+and selector on vLLM's hidden states matched all 32 proposals.
+
+The bounded capture repeated both original prompt cases at 64 and
+2,097 tokens and matched the original vLLM output and proposal IDs.
+The `--operators` capture saved 121 tensors per round, including the actual FP8 query and
+context cache bytes. Replaying the pinned RMSNorm, BF16 context GEMM,
+and RoPE reproduced the captured E4M3 cache bytes exactly. The native
+2,097-token context normalization differed on 128 of 10,736,640 BF16
+values, and its raw KV projection differed on 23,054 of 21,473,280
+BF16 values. The vector reduction and explicitly rounded mean matched
+both tensors exactly. The convolution trial followed the compiled
+Triton program's contraction order by rounding the preceding tap
+before fusing the current tap.
+
+With those two changes the isolated layer operations matched, leaving
+three E4M3 key-byte differences in each long active window. Matching
+the reference query/key head reductions removed those differences.
+Given exact operands, native attention differed on five of 737,280
+isolated BF16 values. Separately rounding the two row-sum products
+reduced the count to three and recovered all eight proposals in the
+64-token rejection round. The combined head and attention trial
+matched 27 of 32 proposals, including seven after the full rejection.
+[Pinned FlashInfer XQA source](https://github.com/flashinfer-ai/flashinfer/blob/v0.7.1/csrc/xqa/mha.cu).
+
+The standard HTTP trials used the installed NVIDIA Sync target and
+DFlash2 snapshots, E4M3 KV, four native slots at 262,144 positions,
+and three turns starting at 9,122 tokens. The output cap was 96, with
+temperature zero and seed 42. The two replays of the corrected RMSNorm
+and convolution used 71 one-client verification rounds each. Both
+controls used 73.
+
+| Clients | Control / trial aggregate tok/s | Control / trial cold decode tok/s per stream | Control / trial warm decode tok/s per stream | Control / trial cold SSE-gap p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 21.65 / 22.18 | 39.90 / 39.99 | 27.71 / 29.59 | 108.50 / 108.32 ms |
+| 4 | 65.60 / 65.87 | 29.84 / 28.95 | 20.78 / 20.68 | 142.52 / 138.28 ms |
+
+In the isolated trials, RMSNorm alone reached 29.43 tok/s on the
+one-client warm turn and 27.62 tok/s on the four-client cold turn.
+The convolution correction alone reached 67.70 aggregate tok/s at
+four clients in the first screen, then averaged 64.96 against 64.85
+in the opposite-order pairs. Those pairs matched all 156 native request
+and completion records at 9,122 and 18,207 initial tokens.
+
+| Initial tokens | Clients | Control / convolution aggregate tok/s | Control / convolution cold SSE-gap p95 |
+| ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 21.59 / 21.44 | 108.69 / 109.08 ms |
+| 9,122 | 4 | 64.85 / 64.96 | 139.43 / 145.41 ms |
+| 9,122 | 8 | 79.30 / 78.32 | 139.40 / 142.06 ms |
+| 18,207 | 1 | 15.58 / 15.61 | 112.86 / 112.77 ms |
+| 18,207 | 4 | 47.03 / 46.94 | 154.67 / 154.64 ms |
+| 18,207 | 8 | 59.90 / 60.47 | 154.09 / 154.11 ms |
+
+The arithmetic variants were discarded after the replay checks. The
+convolution used 20 registers per thread with zero spills in both builds.
+Active-warp, stall, and measured bandwidth counters were unavailable.
+
+Artifact manifests, native operator comparisons, HTTP data, and cycle
+receipts are under `results/autoresearch-qwen38-dflash-parity-20261203/`.
+The initial live capture receipt is `cycle-20261203-113613.json` and
+the pinned context operator replay receipt is `cycle-20261203-114245.json`.
+The opposite-order HTTP summary is `convolution-matrix/summary.json`.
+
 ## 2026-12-03 Batched Qwen recurrent state commits
 
 After DFlash2 verification, one CUDA launch commits the accepted
