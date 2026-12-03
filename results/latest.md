@@ -1,5 +1,167 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Fused Gated DeltaNet fork verification
+
+Each recurrent head now loads its FP32 state once and snapshots
+the register values at the chosen fork. The primary run and its
+alternate share the same CTA. The convolution reads both paths
+from the packed input and original history in one launch. This
+preserves each path's BF16 rounding and FP32 update order.
+
+The existing NVIDIA Qwen `dbb8f445` and DFlash2 `50307d4c` used
+E4M3 KV and six slots with 262,144 positions each. The final build
+matched 22,348,800 verifier logits and 2,483,200 continuation
+logits bit for bit across the four- and six-request fixtures.
+At four requests the target-only fixture median fell from
+102.31 to 101.13 ms. Both pinned 96-token generation fixtures
+matched the native serial path. Strict Clippy, 26 Rust tests,
+five Responses conformance tests, 25 formal cases and 31
+expected mutations passed.
+
+### Four-client GPU trace
+
+Nsight Systems captured 20 control and 23 fused verifier
+graphs at four active requests. The selected recurrent kernel
+used 512 threads, 102 registers per thread and zero spills.
+The prior recurrence used 256 threads and 104 registers per
+thread. The trace recorded zero per-thread local memory for
+both recurrent kernels.
+
+| Median per four-request graph | Native control | Fused fork |
+| --- | ---: | ---: |
+| Complete speculative graph | 124.79 ms | 123.22 ms |
+| Target phase | 104.25 ms | 102.63 ms |
+| Recurrent kernel time | 9.25 ms | 7.73 ms |
+| Convolution kernel time | 0.83 ms | 0.68 ms |
+| Target gaps between kernels | 0.88 ms | 0.69 ms |
+| Recurrent and convolution launches | 768 | 384 |
+
+Achieved memory bandwidth, active warps, and stall reasons
+were outside this profile.
+
+### Matched serving replays
+
+The final build replayed 9,122- and 18,207-token coding prompts
+at one, four, and eight clients. Each client ran three turns
+with a 96-token output cap, temperature zero and seed 42. The native checks matched
+162 request and completion records across selection, final,
+profiled and repeat replays. Pinned NVIDIA Sync
+vLLM ran the same requests and emitted different greedy
+completions. The llama.cpp results in the raw comparison use
+the retired Q5_K_M GGUF checkpoint.
+
+| Initial tokens | Clients | Control / fused / vLLM aggregate tok/s | Control / fused / vLLM cold decode tok/s per stream |
+| ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 22.00 / 21.98 / 14.30 | 40.78 / 40.74 / 44.20 |
+| 9,122 | 4 | 67.81 / 69.90 / 27.67 | 30.88 / 31.36 / 34.88 |
+| 9,122 | 8 | 92.32 / 93.22 / 29.78 | 23.83 / 24.25 / 14.78 |
+| 18,207 | 1 | 15.78 / 15.82 / 10.81 | 39.23 / 39.30 / 43.05 |
+| 18,207 | 4 | 48.43 / 48.47 / 19.92 | 27.64 / 26.49 / 24.65 |
+| 18,207 | 8 | 69.55 / 68.20 / 29.72 | 21.77 / 22.64 / 14.40 |
+
+Across the two selection replays and final four-client short
+replay, the 512-thread version raised mean cold decode from
+30.63 to 31.59 tok/s per stream and aggregate throughput from
+67.60 to 68.87 tok/s. The 256-thread fusion averaged 31.42
+cold tok/s and 67.69 aggregate tok/s in its two selection
+replays. In the final long eight-client replay, warm TTFT fell
+from 1,137 to 965 ms and warm SSE-gap p95 rose from 286 to
+323 ms. SSE gap metrics measure event delivery, and an event
+can contain several output tokens.
+
+Across three short eight-client pairs, the native control and
+fused version averaged 92.90 and 92.87 aggregate tok/s. The first
+fused replay reached 229.20 ms cold SSE-gap p95. The two
+alternating repeats measured 153.16 and 152.91 ms, against
+160.39 and 155.27 ms in the respective controls. The additional
+replays are in `eight-repeat-comparison.json`. Pinned vLLM
+still leads single-client cold decode at both lengths, short
+single-client warm decode, and short four-client cold decode.
+
+The build, formal, conformance, parity and serving receipts
+are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/packed-seventeen/`.
+The decisive build receipt is `cycle-20261203-170624.json`.
+The two final parity receipts are `cycle-20261203-170947.json`
+and `cycle-20261203-171001.json`. The final HTTP matrix is in
+`qualified-comparison.json`. The CUDA graph summaries are in
+`fused-profile.json`. The source patch and binary fingerprints
+are in `fused-qualified.patch` and `fused-qualified.sha256`.
+
+The results cover greedy coding replays and the two generation
+fixtures. Full-window generation quality and the 500,000-token
+generative-provider qualification remain open.
+
+## 2026-12-03 Four-client Qwen verifier and projection trials
+
+The GB10 runs started from the signed nine-row fork with the grouped
+weight layout from `eb50d5e`. All native processes used the NVIDIA
+Qwen checkpoint `dbb8f445`, DFlash2 `50307d4c`, E4M3 target KV, and
+six slots with 262,144 positions each. Each client ran the same three
+coding turns at temperature zero with seed 42 and a 96-token cap.
+New processes started each replay with an empty request cache. The
+pinned Sync vLLM deployment used the same requests and returned
+different greedy completions.
+
+| Short four-client comparison | Aggregate tok/s | Cold / warm decode tok/s per stream | Cold SSE-gap p95 |
+| --- | ---: | ---: | ---: |
+| Native fork control for the tree | 68.18 | 30.99 / 21.21 | 134.50 ms |
+| 17-node verifier | 67.38 | 28.97 / 21.76 | 157.88 ms |
+| 17-node verifier with 72-row tiles | 67.29 | 29.24 / 21.87 | 157.37 ms |
+| Native fork control for projection tiles | 69.24 | 31.51 / 21.07 | 134.41 ms |
+| Native fork with 48-row projection tiles | 67.54 | 31.59 / 21.97 | 135.08 ms |
+| Pinned Sync vLLM | 27.67 | 34.88 / 15.22 | 158.40 ms |
+
+Each native row averages two replays at 9,122 initial tokens,
+with both candidates bracketed by controls in their respective
+experiments. The four-client SSE metric measures event gaps.
+An event can contain several output tokens.
+
+The 17-node verifier at temperature 1.5 ran when two to four
+requests were ready and no admitted request was still prefilling.
+It reduced the three-turn verification count from 60–63 to
+53–54. Both tree builds matched 16,885,760 BF16 logits and
+993,280 continuation logits across four independent slots with
+9,122 cached tokens. Their median target graph times were
+127.45 ms and 126.88 ms. Their respective nine-row control
+graphs took 103.04 ms and 102.75 ms. The first parity test's
+control fixture tried to upload 54 positions into a 36-row
+buffer. The corrected fixture uploaded exactly the active rows.
+All 48 tree candidate HTTP outputs matched their native controls.
+
+An offline follow-up switched between the nine-row fork and the
+17-node tree using their predicted accepted tokens and measured
+target graph costs. Across the four captured short cold
+trajectories, the fixed fork cost 87 normalized rounds. No
+tested switching threshold reduced that cost. A selector given
+the true next tokens in advance reached 77.97 normalized rounds.
+This bound uses independent trajectories and excludes draft time
+and serving interleaving.
+
+The projection sweep compared two tile layouts on representative
+matrix shapes and checked 33,713,888 BF16 output words per candidate
+with deterministic synthetic inputs. The selected 36-row layout
+used 92 FP8 and 76 NVFP4 registers per thread, with zero spills.
+It cut isolated projection time by 8.7–31.0% across the three
+FP8 shapes and 7.1–24.7% across the two NVFP4 MLP shapes. The
+vocabulary projection kept the original dispatch. The real-weight
+four-slot verification matched 8,939,520 BF16 logits and 993,280
+continuation logits. The median target graph took 102.75 ms versus
+102.31 ms for the control. All 90 candidate HTTP requests and
+completions matched. Short eight-client cold event-gap p95 rose
+from 155.52 to 227.28 ms in the wider replay. The projection
+variants and both trees stay in the experiment checkout.
+
+The raw data and patches are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/packed-seventeen/`.
+The four-slot tree parity receipts are `cycle-20261203-164509.json`
+and `cycle-20261203-164617.json`. The projection sweep receipt is
+`cycle-20261203-165124.json` and the real-weight fork receipts are
+`cycle-20261203-165304.json` and `cycle-20261203-165416.json`.
+The two comparison files are `packed-seventeen-comparison.json`
+and `four-comparison.json`. Hardware stall counters, active warps,
+and achieved memory bandwidth were outside these measurements.
+
 ## 2026-12-03 Wider verification with the packed weight layout
 
 The replay used the weight layout from signed `eb50d5e`, six

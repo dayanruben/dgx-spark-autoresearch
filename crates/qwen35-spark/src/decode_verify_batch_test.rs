@@ -261,7 +261,18 @@ fn stage_fork_inputs(
 #[test]
 #[ignore = "requires the idle fixed GB10 and the long QWEN38_FULL_PREFILL_REFERENCE_DIR"]
 fn shared_forks_match_independent_causal_verification() -> Result<()> {
-    const SLOTS_IN_REQUEST_ORDER: [usize; SLOTS] = [2, 0, 5, 3, 1, 4];
+    check_shared_forks(&[2, 0, 5, 3, 1, 4])
+}
+
+#[test]
+#[ignore = "requires the idle fixed GB10 and the long QWEN38_FULL_PREFILL_REFERENCE_DIR"]
+fn four_shared_forks_match_independent_causal_verification() -> Result<()> {
+    check_shared_forks(&[2, 0, 5, 3])
+}
+
+fn check_shared_forks(slots: &[usize]) -> Result<()> {
+    let requests = slots.len();
+    let rows = requests * WIDTH;
     const SHARED: [usize; SLOTS] = [2, 4, 1, 6, 2, 5];
     const FORK: usize = 2;
     const PRIMARY: usize = WIDTH - FORK;
@@ -281,7 +292,7 @@ fn shared_forks_match_independent_causal_verification() -> Result<()> {
     let mut packed_ids = Vec::new();
     let mut chunks = Vec::new();
     let vocab = u32::try_from(VOCAB_SIZE)?;
-    for (request, &slot) in SLOTS_IN_REQUEST_ORDER.iter().enumerate() {
+    for (request, &slot) in slots.iter().enumerate() {
         let shared = SHARED[request];
         let prefix = SAVED_PREFIX + TAILS[slot];
         let main = &case.tokens[prefix..prefix + PRIMARY];
@@ -318,7 +329,7 @@ fn shared_forks_match_independent_causal_verification() -> Result<()> {
     let graph = capture(&mut model, |model| {
         model.forward_verifications(&layout, &mut packed, None)
     })?;
-    let actual = read_logits(&packed.logits, model.stream(), SLOTS * WIDTH * VOCAB_SIZE)?;
+    let actual = read_logits(&packed.logits, model.stream(), rows * VOCAB_SIZE)?;
     for (request, (primary, alternate, ..)) in expected.iter().enumerate() {
         let start = request * WIDTH * VOCAB_SIZE;
         let split = start + PRIMARY * VOCAB_SIZE;
@@ -333,17 +344,17 @@ fn shared_forks_match_independent_causal_verification() -> Result<()> {
     for _ in 0..6 {
         times.push(replay(&graph, &model)?);
     }
-    model.commit_forks(&layout, &RETAINED, &COMMITTED_ANCESTORS, &packed.updates)?;
+    model.commit_forks(&layout, &RETAINED[..requests], &COMMITTED_ANCESTORS[..requests], &packed.updates)?;
     for (request, (_, _, want, token)) in expected.iter().enumerate() {
-        let slot = SLOTS_IN_REQUEST_ORDER[request];
+        let slot = slots[request];
         let got = continuation(
             &mut model, &batch, &mut reference_scratch, slot, RETAINED[request], *token,
         )?;
         compare(&got, want, "continuation after fork commit")?;
     }
-    let receipt = json!({"queries": SLOTS * WIDTH, "slots": SLOTS_IN_REQUEST_ORDER, "shared_rows": SHARED,
-        "committed_ancestors": COMMITTED_ANCESTORS, "retained_rows": RETAINED,
-        "matched_logits": actual.len(), "matched_continuations": SLOTS * VOCAB_SIZE,
+    let receipt = json!({"queries": rows, "slots": slots, "shared_rows": &SHARED[..requests],
+        "committed_ancestors": &COMMITTED_ANCESTORS[..requests], "retained_rows": &RETAINED[..requests],
+        "matched_logits": actual.len(), "matched_continuations": requests * VOCAB_SIZE,
         "graph_ms": times});
     if let Some(path) = std::env::var_os("QWEN38_FORK_RECEIPT") {
         fs::write(path, serde_json::to_vec_pretty(&receipt)?)?;

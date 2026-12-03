@@ -571,34 +571,16 @@ impl GdnBlock {
                 rows: span.rows,
                 slot: span.slot,
             };
-            let primary = GdnVerificationRows {
+            let source = GdnVerificationRows {
                 offset: span.offset,
-                fork: None,
+                fork: (layout.fork_rows != 0).then_some(GdnFork {
+                    rows: layout.fork_rows,
+                    request,
+                    ancestors: plan.ancestors,
+                }),
             };
             self.recurrent
-                .verify(&input, state, verified, &mut scratch.gdn, primary, stream)?;
-            if layout.fork_rows != 0 {
-                let input = GdnPrefillInput {
-                    rows: layout.fork_rows,
-                    ..input
-                };
-                let alternate = GdnVerificationRows {
-                    offset: span.offset + span.rows,
-                    fork: Some(GdnFork {
-                        parent: span.offset,
-                        request,
-                        ancestors: plan.ancestors,
-                    }),
-                };
-                self.recurrent.verify(
-                    &input,
-                    state,
-                    verified,
-                    &mut scratch.gdn,
-                    alternate,
-                    stream,
-                )?;
-            }
+                .verify(&input, state, verified, &mut scratch.gdn, source, stream)?;
         }
         self.projections.finish(
             scratch.gdn.output(),

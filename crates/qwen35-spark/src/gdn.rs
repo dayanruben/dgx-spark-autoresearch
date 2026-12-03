@@ -96,7 +96,7 @@ unsafe extern "C" {
         convolved: *mut u16,
         output: *mut u16,
         rows: i32,
-        ancestor_updates: *const f32,
+        fork_rows: i32,
         ancestor_rows: *const i32,
         stream: Qwen35Stream,
     ) -> i32;
@@ -312,35 +312,18 @@ impl GdnLayer {
             slot,
         } = *input;
         let GdnVerificationRows { offset, fork } = source;
-        let end = offset + rows;
+        let (fork_rows, ancestor_rows) = if let Some(fork) = fork {
+            ensure!(fork.rows > 0 && fork.request < fork.ancestors.len(), "invalid GDN fork");
+            (fork.rows, fork.ancestors.as_ptr().wrapping_add(fork.request))
+        } else {
+            (0, std::ptr::null())
+        };
+        let end = offset + rows + fork_rows;
         ensure!(
-            (1..=MAX_ROWS).contains(&rows) && end <= scratch.rows && end <= verified.rows
+            (1..=MAX_ROWS).contains(&(rows + fork_rows)) && end <= scratch.rows && end <= verified.rows
                 && slot < state.rows && qkvz.len() >= end * QKVZ_WIDTH && ba.len() >= end * BA_WIDTH,
             "incompatible Gated DeltaNet verification inputs"
         );
-        let (history, ancestor_updates, ancestor_rows) = if let Some(fork) = fork {
-            ensure!(
-                fork.parent < offset && fork.request < fork.ancestors.len(),
-                "invalid GDN fork"
-            );
-            (
-                verified
-                    .history
-                    .as_ptr()
-                    .wrapping_add(fork.parent * HISTORY_ELEMENTS),
-                verified
-                    .updates
-                    .as_ptr()
-                    .wrapping_add(fork.parent * UPDATE_ELEMENTS),
-                fork.ancestors.as_ptr().wrapping_add(fork.request),
-            )
-        } else {
-            (
-                state.history.as_ptr().wrapping_add(slot * HISTORY_ELEMENTS),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        };
         // SAFETY: The source slot and chronological updates fit separate
         // allocations. Projection and scratch buffers cover the entire suffix.
         let code = unsafe {
@@ -351,14 +334,14 @@ impl GdnLayer {
                 self.a_log.as_ptr(),
                 self.dt_bias.as_ptr(),
                 self.norm.as_ptr(),
-                history,
+                state.history.as_ptr().wrapping_add(slot * HISTORY_ELEMENTS),
                 state.recurrent.as_ptr().wrapping_add(slot * STATE_ELEMENTS),
                 verified.history.as_mut_ptr().wrapping_add(offset * HISTORY_ELEMENTS),
                 verified.updates.as_mut_ptr().wrapping_add(offset * UPDATE_ELEMENTS),
                 scratch.convolved.as_mut_ptr().wrapping_add(offset * CONV_WIDTH),
                 scratch.output.as_mut_ptr().wrapping_add(offset * qwen35::SSM_INNER_SIZE),
                 i32::try_from(rows)?,
-                ancestor_updates,
+                i32::try_from(fork_rows)?,
                 ancestor_rows,
                 stream.raw(),
             )
@@ -666,7 +649,7 @@ pub(crate) struct GdnVerification {
 }
 
 pub(crate) struct GdnFork<'a> {
-    pub(crate) parent: usize,
+    pub(crate) rows: usize,
     pub(crate) request: usize,
     pub(crate) ancestors: &'a Q35Buf<i32>,
 }

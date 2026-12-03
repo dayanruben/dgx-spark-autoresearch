@@ -80,16 +80,19 @@ template<bool Forked>
 __global__ void convolve_verification(
     const __nv_bfloat16* __restrict__ qkvz, const __nv_bfloat16* __restrict__ weights,
     const __nv_bfloat16* __restrict__ initial, __nv_bfloat16* __restrict__ snapshots,
-    __nv_bfloat16* __restrict__ convolved, const int* ancestor_rows) {
+    __nv_bfloat16* __restrict__ convolved, int primary_rows, const int* ancestor_rows) {
     const int row = blockIdx.y;
     const int channel = blockIdx.x * Threads + threadIdx.x;
-    if constexpr (Forked) initial += (*ancestor_rows - 1) * History * ConvWidth;
+    const bool alternate = Forked && row >= primary_rows;
+    const int shared = alternate ? *ancestor_rows : 0;
+    const int position = alternate ? shared + (row - primary_rows) : row;
     __nv_bfloat16 history[History + 1];
 #pragma unroll
     for (int tap = 0; tap <= History; ++tap) {
-        const int token = row + tap - History;
+        const int token = position + tap - History;
+        const int source = alternate && token >= shared ? primary_rows + token - shared : token;
         history[tap] = token < 0 ? initial[(token + History) * ConvWidth + channel]
-                                 : qkvz[token * QkvzWidth + channel];
+                                 : qkvz[source * QkvzWidth + channel];
     }
     convolved[row * ConvWidth + channel] = convolve_channel(
         weights + channel * (History + 1), history[0], history[1], history[2], history[3]);
@@ -154,8 +157,9 @@ __device__ __forceinline__ float advance_state(
     return delta;
 }
 
-template <bool StreamState, bool Indexed, bool Chronological = false, bool Forked = false>
-__global__ void __launch_bounds__(Threads) recurrent_update(
+template <bool StreamState, bool Indexed, bool Chronological = false,
+          bool Forked = false, int BlockThreads = Threads>
+__global__ void __launch_bounds__(BlockThreads) recurrent_update(
     const __nv_bfloat16* __restrict__ convolved,
     const __nv_bfloat16* __restrict__ qkvz,
     const __nv_bfloat16* __restrict__ ba,
@@ -167,10 +171,9 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
     const int32_t* __restrict__ slots,
     const float* __restrict__ previous,
     RecurrentUpdate* __restrict__ updates,
-    int rows, const RecurrentUpdate* __restrict__ ancestor_updates,
-    const int* ancestor_rows) {
+    int rows, int primary_rows, const int* ancestor_rows) {
     constexpr int WarpWidth = 32;
-    constexpr int ValuesPerBlock = Threads / WarpWidth;
+    constexpr int ValuesPerBlock = BlockThreads / WarpWidth;
     constexpr int NormElements = HeadWidth / WarpWidth;
     constexpr int Tiles = HeadWidth / ValuesPerBlock;
     const int batch_row = blockIdx.y;
@@ -184,6 +187,8 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
     __shared__ float decay, beta;
 
     float4 rolling[Chronological ? Tiles : 1];
+    float4 at_fork[Forked ? Tiles : 1];
+    const int shared_rows = Forked ? *ancestor_rows : 0;
     if constexpr (Chronological) {
         // One CTA keeps this head's FP32 recurrence across the suffix.
         const auto* initial = previous + head * HeadWidth * HeadWidth;
@@ -192,22 +197,20 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
             const int col = tid / WarpWidth + tile * ValuesPerBlock;
             rolling[tile] = load_state(reinterpret_cast<const float4*>(initial + col * HeadWidth) + lane);
         }
-        if constexpr (Forked) {
-            const int shared = *ancestor_rows;
-            for (int step = 0; step < shared; ++step) {
-                const auto& update = ancestor_updates[step * ValueHeads + head];
-                const float4 key = reinterpret_cast<const float4*>(update.key)[lane];
-#pragma unroll
-                for (int tile = 0; tile < Tiles; ++tile) {
-                    const int col = tid / WarpWidth + tile * ValuesPerBlock;
-                    decay_state(rolling[tile], update.decay);
-                    apply_delta(rolling[tile], key, update.delta[col]);
-                }
-            }
-        }
     }
 
     for (int step = 0; step < (Chronological ? rows : 1); ++step) {
+        if constexpr (Forked) {
+            // Snapshot the exact FP32 state after the shared primary rows.
+            if (step == shared_rows) {
+#pragma unroll
+                for (int tile = 0; tile < Tiles; ++tile) at_fork[tile] = rolling[tile];
+            }
+            if (step == primary_rows) {
+#pragma unroll
+                for (int tile = 0; tile < Tiles; ++tile) rolling[tile] = at_fork[tile];
+            }
+        }
         const int row = Chronological ? step : batch_row;
         const auto* q = convolved + row * ConvWidth + key_head * HeadWidth;
         const auto* k = q + KeyWidth;
@@ -592,11 +595,11 @@ static int launch_decode(
     if (stream_state) {
         recurrent_update<true, Indexed><<<grid, Threads, 0, s>>>(
             convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, nullptr,
-            1, nullptr, nullptr);
+            1, 1, nullptr);
     } else {
         recurrent_update<false, Indexed><<<grid, Threads, 0, s>>>(
             convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, nullptr,
-            1, nullptr, nullptr);
+            1, 1, nullptr);
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -628,28 +631,30 @@ extern "C" int qwen38_gdn_verify_fork(
     const float* a_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* norm_weight,
     const __nv_bfloat16* initial_history, const float* initial_state,
     __nv_bfloat16* history_snapshots, float* updates,
-    __nv_bfloat16* convolved, __nv_bfloat16* output, int rows,
-    const float* ancestor_updates, const int* ancestor_rows, void* stream) {
-    if (rows < 1 || rows > MaxRows) return cudaErrorInvalidValue;
-    auto s = static_cast<cudaStream_t>(stream);
-    if (ancestor_rows) {
-        convolve_verification<true><<<dim3(ConvWidth / Threads, rows), Threads, 0, s>>>(
-            qkvz, conv_weights, initial_history, history_snapshots, convolved, ancestor_rows);
+    __nv_bfloat16* convolved, __nv_bfloat16* output, int primary_rows,
+    int fork_rows, const int* ancestor_rows, void* stream) {
+    if (primary_rows < 1 || primary_rows > MaxRows || fork_rows < 0 || fork_rows > MaxRows - primary_rows
+        || (fork_rows != 0 && (!ancestor_rows || primary_rows < 2))) return cudaErrorInvalidValue;
+    const int rows = primary_rows + fork_rows;
+    const auto s = static_cast<cudaStream_t>(stream);
+    const dim3 convolution(ConvWidth / Threads, rows);
+    if (fork_rows) {
+        convolve_verification<true><<<convolution, Threads, 0, s>>>(
+            qkvz, conv_weights, initial_history, history_snapshots, convolved, primary_rows, ancestor_rows);
     } else {
-        convolve_verification<false><<<dim3(ConvWidth / Threads, rows), Threads, 0, s>>>(
-            qkvz, conv_weights, initial_history, history_snapshots, convolved, nullptr);
+        convolve_verification<false><<<convolution, Threads, 0, s>>>(
+            qkvz, conv_weights, initial_history, history_snapshots, convolved, rows, nullptr);
     }
-    const auto status = cudaGetLastError();
-    if (status != cudaSuccess) return status;
-    if (ancestor_rows) {
-        recurrent_update<true, false, true, true><<<ValueHeads, Threads, 0, s>>>(
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    auto* verified = reinterpret_cast<RecurrentUpdate*>(updates);
+    if (fork_rows) {
+        recurrent_update<true, false, true, true, 512><<<ValueHeads, 512, 0, s>>>(
             convolved, qkvz, ba, a_log, dt_bias, norm_weight, nullptr, output,
-            nullptr, initial_state, reinterpret_cast<RecurrentUpdate*>(updates), rows,
-            reinterpret_cast<const RecurrentUpdate*>(ancestor_updates), ancestor_rows);
+            nullptr, initial_state, verified, rows, primary_rows, ancestor_rows);
     } else {
         recurrent_update<true, false, true><<<ValueHeads, Threads, 0, s>>>(
             convolved, qkvz, ba, a_log, dt_bias, norm_weight, nullptr, output,
-            nullptr, initial_state, reinterpret_cast<RecurrentUpdate*>(updates), rows, nullptr, nullptr);
+            nullptr, initial_state, verified, rows, rows, nullptr);
     }
     return cudaGetLastError();
 }
@@ -662,7 +667,7 @@ extern "C" int qwen38_gdn_verify(
     __nv_bfloat16* convolved, __nv_bfloat16* output, int rows, void* stream) {
     return qwen38_gdn_verify_fork(qkvz, ba, conv_weights, a_log, dt_bias, norm_weight,
         initial_history, initial_state, history_snapshots, updates, convolved, output,
-        rows, nullptr, nullptr, stream);
+        rows, 0, nullptr, stream);
 }
 
 extern "C" int qwen38_gdn_commit_path(
