@@ -1,5 +1,83 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Tree verification during single-request serving
+
+This experiment rebased the 21-node DFlash2 tree on the signed
+`3687b44` fused-fork engine. The worker uses the tree while
+serving one request in a busy period. Once a second request
+overlaps or queues behind it, the worker uses the nine-row fork
+until it becomes idle. The tree planner uses the screened
+temperatures 1.25 and 2.25 on either side of the 12,288-token
+attention threshold. The wider tree stayed opt-in for the trial.
+
+The same GB10, NVIDIA Qwen `dbb8f445`, DFlash2 `50307d4c`,
+E4M3 KV, and six 262,144-position slots were used for both native
+builds. Each client ran three turns with a 96-token cap,
+temperature zero and seed 42. The one- and four-client results
+average two opposite-order replays. The eight-client comparison
+uses one pair. All 108 native request and completion checks
+matched. Pinned vLLM used the same requests and returned
+different greedy completions.
+
+| Initial tokens | Clients | Control / candidate / vLLM aggregate tok/s | Control / candidate / vLLM cold decode tok/s per stream |
+| ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 22.04 / 24.02 / 14.30 | 40.81 / 45.64 / 44.20 |
+| 9,122 | 4 | 68.08 / 67.51 / 27.67 | 30.94 / 31.05 / 34.88 |
+| 9,122 | 8 | 93.94 / 96.65 / 29.78 | 24.84 / 24.69 / 14.78 |
+| 18,207 | 1 | 15.87 / 16.85 / 10.81 | 39.31 / 45.54 / 43.05 |
+| 18,207 | 4 | 48.25 / 48.32 / 19.92 | 27.32 / 27.11 / 24.65 |
+| 18,207 | 8 | 69.51 / 68.53 / 29.72 | 20.83 / 22.77 / 14.40 |
+
+Single-client verification rounds fell from 57 to 47 at 9,122
+input tokens and from 52 to 43 at 18,207 in both orders. Warm
+decode reached 33.46 and 38.57 tok/s against vLLM's 31.04 and
+28.92 tok/s. The candidate's cold event-gap p95 was 110.92 and
+116.19 ms. The one-client control measured 106.09 and 110.09 ms,
+and vLLM measured 122.93 and 117.64 ms. An event can contain
+multiple output tokens.
+
+The candidate executed zero tree rounds at four and eight clients.
+Short four-client cold decode remains below pinned vLLM. Long
+eight-client warm decode fell from 16.74 to 16.08 tok/s in the
+single pair. The complete TTFT, event-gap, decode and per-round
+metrics are in `repeat.json`.
+
+At each of the two initial prefix lengths, the 21-node graph
+matched 5,214,720 BF16 logits and another 5,214,720 continuation
+logits after committing each path. The graph took 90.30 and
+95.11 ms against 84.44 and 88.11 ms for the same-binary fork.
+The candidate passed 26 Rust tests, five Responses conformance
+checks, 25 formal cases and 31 expected mutations. The scheduler
+suite checked the existing protocol. Serving replays measured
+the new busy-period guard. GPU clock medians matched within each
+pair at 2,398 or 2,411 MHz in samples with at least 90% utilization.
+Strict Clippy passed after changing a buffer length comparison to
+an emptiness check. Its rebuilt executable had the same SHA-256
+as the benchmarked binary.
+
+Separate real-weight checks crossed a cache-page boundary at
+9,215 tokens, the attention cutoff at 12,287, and page boundaries
+at 65,535 and 131,071. Each check matched 5,214,720 BF16 node
+logits and the same number of post-commit logits. At 131,071
+tokens the tree graph took 158.01 ms and the fork took 128.45 ms.
+The 262,123-token run reached the bounded command deadline before
+printing a parity result.
+
+An offline screen replayed the four captured short cold requests
+with fixed tree widths from 9 through 17 and six temperatures.
+At 14 nodes the lowest median was 19 verification rounds, against
+21.5 for the signed fork. The best 15- and 16-node configurations
+used 18.5 median rounds. The simulated starts were synchronized.
+These counts exclude GPU cost, admission, and serving interleaving.
+
+Raw traces, build fingerprints and source patches are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/exclusive-tree/`.
+The initial parity receipt is `cycle-20261203-181330.json`. The
+boundary receipts are `cycle-20261203-182235.json` and
+`cycle-20261203-182941.json`. The offline screen is
+`concurrent-width-screen.json`. The timeout receipt is
+`cycle-20261203-182413.json`.
+
 ## 2026-12-03 Wider packed projection groups
 
 The projection sweep reused the same physical allocation for each
