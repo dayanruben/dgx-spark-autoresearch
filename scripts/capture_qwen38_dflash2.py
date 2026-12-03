@@ -22,6 +22,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--lengths", type=int, nargs="+", default=[64, 2097])
+    parser.add_argument(
+        "--operators", action="store_true", help="capture per-layer operands and cached FP8 bytes"
+    )
     args = parser.parse_args()
     if any(not 1 <= n <= 4096 - 32 for n in args.lengths):
         parser.error("each fixture must fit in 4,096 tokens including generation")
@@ -43,6 +46,8 @@ def main():
     manifest = {"target": TARGET_REV, "draft": DRAFT_REV, "vllm": vllm.__version__, "cases": []}
     case = None
     trace = None
+    active_layer = None
+    query_slots = None
 
     def record(name, tensor):
         assert trace is not None and name not in trace["tensors"], name
@@ -64,11 +69,73 @@ def main():
         return wrapped
 
     def model_forward(original):
+        contract = inspect.signature(original)
+
         @functools.wraps(original)
         def wrapped(self, *pos, **kw):
-            value = original(self, *pos, **kw)
+            nonlocal query_slots
+            if trace is not None and args.operators:
+                query_slots = contract.bind(self, *pos, **kw).arguments["slot_mappings"]
+            try:
+                value = original(self, *pos, **kw)
+            finally:
+                query_slots = None
             if trace is not None:
                 record("draft_hidden", value[:SPEC_TOKENS + 1])
+            return value
+        return wrapped
+
+    def cache_rows(cache, slots):
+        assert cache.ndim == 4 and cache.dtype == torch.uint8
+        page = cache.shape[2]
+        return cache[slots // page, :, slots % page]
+
+    def decoder_layer(original):
+        @functools.wraps(original)
+        def wrapped(self, *pos, **kw):
+            nonlocal active_layer
+            if trace is None:
+                return original(self, *pos, **kw)
+            prefix = f"layer{len(trace['attention'])}"
+            active_layer = self, prefix
+
+            def capture(name):
+                def hook(_module, _input, result):
+                    if isinstance(result, tuple):
+                        if name in ("input-norm", "middle-norm"):
+                            record(f"{prefix}-{name}-residual", result[1])
+                        result = result[0]
+                    record(f"{prefix}-{name}", result)
+                return hook
+
+            outputs = {
+                "input-norm": self.input_layernorm,
+                "middle-norm": self.post_attention_layernorm,
+                "attn-coefficients": self.attention_conv.kernel_projection,
+                "mlp-coefficients": self.mlp_conv.kernel_projection,
+                "qkv": self.self_attn.qkv_proj,
+                "attn-projected": self.self_attn.o_proj,
+                "gate-up": self.mlp.gate_up_proj,
+                "activated": self.mlp.act_fn,
+                "down": self.mlp.down_proj,
+            }
+            hooks = [module.register_forward_hook(capture(name)) for name, module in outputs.items()]
+            try:
+                return original(self, *pos, **kw)
+            finally:
+                active_layer = None
+                for hook in hooks:
+                    hook.remove()
+        return wrapped
+
+    def convolution(original):
+        @functools.wraps(original)
+        def wrapped(self, states, coefficients, side):
+            value = original(self, states, coefficients, side)
+            if active_layer is not None:
+                layer, prefix = active_layer
+                kind = "attn" if self is layer.attention_conv else "mlp"
+                record(f"{prefix}-{kind}-conv-{side}", value)
             return value
         return wrapped
 
@@ -89,8 +156,14 @@ def main():
             value = original(self, context_states, context_positions, context_slot_mapping)
             if trace is not None:
                 record("context_positions", context_positions)
-                slots = context_slot_mapping
-                record("context_slots", slots if isinstance(slots, torch.Tensor) else slots[0])
+                per_layer = isinstance(context_slot_mapping, (tuple, list))
+                record("context_slots", context_slot_mapping[0] if per_layer else context_slot_mapping)
+                if args.operators:
+                    for layer, attention_layer in enumerate(self.model._attn_layers):
+                        slots = context_slot_mapping[layer] if per_layer else context_slot_mapping
+                        valid = slots >= 0
+                        record(f"layer{layer}-context-cache-positions", context_positions[valid])
+                        record(f"layer{layer}-context-cache", cache_rows(attention_layer.kv_cache, slots[valid]))
             return value
         return wrapped
 
@@ -113,6 +186,10 @@ def main():
 
             def result(_module, _values, value):
                 record(f"{prefix}-attention", value)
+                if args.operators:
+                    slots = query_slots[self.attn.layer_name][:SPEC_TOKENS + 1]
+                    assert torch.all(slots >= 0)
+                    record(f"{prefix}-query-cache", cache_rows(cache, slots))
 
             before = self.attn.register_forward_pre_hook(arguments)
             after = self.attn.register_forward_hook(result)
@@ -159,6 +236,11 @@ def main():
     DFlash2Speculator._score_candidates = score(DFlash2Speculator._score_candidates)
     DFlashQwen3Attention.forward = attention(DFlashQwen3Attention.forward)
     DFlashSpeculator.propose = propose(DFlashSpeculator.propose)
+    if args.operators:
+        from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer, DFlashGroupedConv
+
+        DFlash2Qwen3DecoderLayer.forward = decoder_layer(DFlash2Qwen3DecoderLayer.forward)
+        DFlashGroupedConv._convolve = convolution(DFlashGroupedConv._convolve)
 
     llm = vllm.LLM(model=str(MODEL), tokenizer=str(MODEL), trust_remote_code=True,
                    enforce_eager=True, language_model_only=True, kv_cache_dtype="fp8",
