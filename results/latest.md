@@ -1,5 +1,93 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Intermediate packed verifier widths
+
+The experiment compared 12 and 15 tree nodes per request at
+draft planner temperatures 1.5 and 1.0. The tree ran when
+four requests were ready and none was still prefilling.
+The signed control was the nine-row fork in `3687b44`. Each
+process reserved six 262,144-position slots and used the same
+NVIDIA Qwen `dbb8f445`, DFlash2 `50307d4c`, E4M3 KV,
+9,122-token prompts, three turns, 96-token cap, temperature
+zero, and seed 42.
+
+### Packed ancestry regression
+
+The initial 48- and 60-row trials passed the fixed real-weight
+fixture. The HTTP replay matched 48 request records and differed
+on 31 native completions. The 12-node build differed on 15 of
+24 completions and the 15-node build on 16 of 24. Those replays
+were excluded from the speed comparison. The 15-node binary
+with the tree disabled matched all 12 native completions and
+delivered 68.28 aggregate tok/s.
+
+The exact coding trajectory reproduced the failure in the first
+tree round at a 9,122-token prefix. In slot 1 the root logits
+matched, and the child on the observed path predicted token
+42,029 instead of 1,209. The Gated DeltaNet verifier had applied
+the first request's lineage table to every packed request. The
+fixed fixture assigns distinct parent maps to its four slots
+so a missing lineage offset changes the expected logits.
+
+### Real-weight parity and verifier cost
+
+Each repaired build matched a serial reference on every tested
+verifier logit and on 993,280 BF16 continuation logits after
+committing paths into four separate slots. The coding fixture
+replayed 18 consecutive exact tree rounds for 12 nodes and 17
+for both 15-node variants, ending when the first request hit
+the 96-token reference cap.
+
+| Nodes per request | Target rows | Exact BF16 verifier logits | Tree median (ms) | Paired fork median (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 12 | 48 | 11,919,360 | 107.73 | 100.78 |
+| 15 | 60 | 14,899,200 | 114.81 | 100.84 |
+| 15, batched DeltaNet | 60 | 14,899,200 | 114.31 | 100.68 |
+
+The batched variant used one launch per Gated DeltaNet convolution
+and one per recurrence across four requests. This reduced the
+median target pass by 0.51 ms against the 15-node build. These
+six-sample tests measured elapsed graph time. Register use, spills,
+occupancy, memory bandwidth and stall counters were unmeasured.
+
+### Four-client Responses replays
+
+Two opposite-order replays per build matched all 72 native
+request and completion records. Each replay began with a fresh
+process and retained shared prefixes during the workload. Cold
+decode measures each stream's first turn. The eight bounded
+serving cycles took 26–28 seconds each. Median GPU clocks among
+samples above 2,000 MHz ranged from 2,398 to 2,411 MHz.
+
+| Build | Aggregate tok/s | Cold / warm decode tok/s per stream | Cold / warm TTFT (ms) | Cold / warm SSE event-gap p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Signed fork `3687b44` | 67.93 | 31.53 / 22.42 | 3,930 / 290 | 133.00 / 133.36 |
+| 12-node tree | 69.84 | 29.71 / 22.49 | 3,938 / 246 | 140.58 / 140.85 |
+| 15-node tree | 69.09 | 31.47 / 22.00 | 3,939 / 248 | 147.37 / 147.82 |
+| 15-node tree, batched DeltaNet | 68.14 | 31.04 / 22.40 | 3,945 / 249 | 146.75 / 147.65 |
+| Pinned NVIDIA Sync vLLM | 27.67 | 34.88 / 15.22 | 13,248 / 1,514 | 158.40 / 1,209.37 |
+| Pinned llama.cpp | 22.22 | 19.31 / 16.74 | 24,368 / 1,774 | 179.60 / 182.78 |
+
+An SSE event can carry multiple output tokens. The archived provider
+replays matched the requests and returned different greedy completions.
+llama.cpp used GGUF repacks of the NVIDIA checkpoint and draft model.
+
+The 12-node tree reduced verifier rounds from 63 to 56–57 and
+raised aggregate throughput 2.8%. Its cold per-stream decode fell
+5.8%. The 15-node tree preserved cold decode within 0.3% of the
+control and increased the cold event-gap p95 by 14.37 ms. The
+batched variant saved 0.51 ms in the isolated pass and delivered
+lower aggregate and cold decode rates than the unbatched 15-node
+variant. All three tree variants remained below vLLM on cold
+per-stream decode. The candidates stayed experimental.
+
+`shortlist-study/packed-verifier-stack/packed-middle/repaired-http.json`
+in the resident-admission experiment contains both replay orders.
+The serving receipts span `cycle-20261203-185436.json` through
+`cycle-20261203-185754.json`. The isolated parity receipts are
+`cycle-20261203-185034.json`, `cycle-20261203-185203.json` and
+`cycle-20261203-185334.json`.
+
 ## 2026-12-03 Tree verification during single-request serving
 
 This experiment rebased the 21-node DFlash2 tree on the signed
