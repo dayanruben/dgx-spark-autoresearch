@@ -1,5 +1,83 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 NVIDIA Qwen causal paged prompt attention
+
+The Rust full-attention block can append up to 2,048 chronological tokens
+to the same E4M3 pages used by decode. It uses the existing FP8 and NVFP4
+projections. The prompt attention path fuses BF16 head normalization,
+RoPE, output-gate sigmoid, and FP8 cache writes. Four warps prepare four
+heads per block once the pinned normalization uses one warp per head.
+The Rust page table keeps shared prefix pages immutable, including when
+an append starts inside its first writable page.
+
+Regular attention blocks expand each 64-key tile once into BF16 for all
+four query warps. They start loading the next keys while consuming the
+current tile. QK, the BF16 probability row sum, and PV use SM121 tensor
+cores with FP32 accumulation. The short-query path matches the pinned
+four-warp key reduction and both paths fuse the output gate. Native KV
+splits use the same partition and BF16 merge boundaries as FlashInfer.
+
+The first packed-cache trial differed by one BF16 rounding step in some
+output words. Using the pinned `rcp.approx.ftz.f32` normalization removed
+those differences. Repacking per block beat repeated FP8 expansion inside
+each warp. One- and two-warp query tiling and keeping queries in registers
+lost on the longer cases. The retained pipeline moved the next key copy
+ahead of the current QK contraction and used one matrix load for both
+halves of each 16-key fragment.
+
+The fixed GB10 ran CUDA 13.0.88, the retained NVIDIA checkpoint
+`dbb8f445`, vLLM `0.30.1rc1.dev565+g8e58ac22a.d20261002`, and FlashInfer
+`0.7.1`. The comparison feeds the same layer-three QKV projections and
+permuted 16-token pages into both paths. It runs one request at a time and
+times from QKV preparation to the gated BF16 output. The reference calls
+pinned vLLM normalization, RoPE and cache-write operators and FlashInfer
+FA2, with the gate applied in BF16. Each median uses 12 interleaved samples
+from warm CUDA graphs of five operations, or three for contexts of at
+least 32,768 tokens. This operator harness uses eager PyTorch operators
+inside the captured graph. It excludes the server's Inductor compilation,
+projections, tokenization and scheduling.
+
+| Chunk tokens | Prefix tokens | Native (µs) | vLLM operators (µs) | Latency reduction |
+| ---: | ---: | ---: | ---: | ---: |
+| 17 | 0 | 15.20 | 41.54 | 63.4% |
+| 128 | 0 | 26.24 | 125.68 | 79.1% |
+| 512 | 0 | 270.34 | 635.32 | 57.4% |
+| 2,048 | 0 | 2,086.21 | 4,340.22 | 51.9% |
+| 17 | 63 | 19.74 | 45.23 | 56.3% |
+| 65 | 64 | 24.06 | 76.55 | 68.6% |
+| 64 | 8,192 | 335.51 | 324.75 | −3.3% |
+| 512 | 8,192 | 2,708.76 | 2,498.28 | −8.4% |
+| 2 | 32,768 | 304.74 | 337.29 | 9.7% |
+| 2 | 262,142 | 2,283.21 | 2,321.19 | 1.6% |
+
+Fourteen of the 16 preparation and attention cases ran faster. The
+isolated attention kernel still trailed FA2 on larger chunks, including
+1.586 ms versus 1.394 ms for 2,048 fresh tokens. Every BF16 comparison
+matched bit for bit across 125,487,104 values, including randomized
+query and KV inputs. The 646,250,496 FP8 cache bytes compared during
+preparation also matched, including cached and unused pages. The
+262,144-token test covers a two-token append through one layer.
+Whole-model prompt execution and end-to-end serving remain open.
+
+Strict Clippy, 22 library tests, and nine real-weight integration tests
+passed. The Rust test covers permuted pages, shared-prefix write rejection,
+an append inside a partial page, CUDA graph replay, and the next decode
+step from the prompt's KV cache. The audit compiled 289 kernels across
+14 SM121a translation units. The regular and short-query kernels used
+236 and 226 registers per thread with zero spills and 96 and 64.5 KiB
+of dynamic shared memory per block. Performance counters are restricted
+by the Spark's driver settings.
+
+Reproduce with `scripts/bench_qwen38_attention_prefill.py --prepare
+--require-exact` and the layer-three capture from
+`scripts/capture_qwen38_layer3.py`. Omit `--prepare` and use `--random`
+for the isolated attention probe. The raw samples and retained trials
+are under `results/autoresearch-qwen38-attention-prefill-20261202/`.
+The prepared, long-prefix and randomized receipts are
+`cycle-20261202-234522.json`, `cycle-20261202-234543.json`, and
+`cycle-20261202-234557.json`. The Rust and static audit receipts are
+`cycle-20261202-234659.json` and `cycle-20261202-234814.json`.
+
 ## 2026-12-02 NVIDIA Qwen recurrent transformer block prefill
 
 The native Rust block advances a request slot with up to 2,048 chronological

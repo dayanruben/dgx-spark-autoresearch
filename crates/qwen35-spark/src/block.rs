@@ -11,7 +11,8 @@ use ds_config::qwen35::{HIDDEN_SIZE, SSM_INNER_SIZE, SSM_TIME_STEP_RANK, VOCAB_S
 use crate::{
     QWEN38_PREFILL_CHUNK_ROWS,
     attention::{
-        AttentionBatch, AttentionCache, AttentionRope, AttentionScratch, PagedAttention, QKV_WIDTH,
+        AttentionBatch, AttentionCache, AttentionChunk, AttentionPrefillScratch, AttentionRope,
+        AttentionScratch, PagedAttention, QKV_WIDTH,
     },
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     fp8::Fp8Linear,
@@ -615,6 +616,59 @@ impl FullAttentionBlock {
             rows,
             stream,
         )
+    }
+
+    /// Advance a prompt chunk using the same paged cache as decode.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible buffers or a failed CUDA operation.
+    pub fn prefill(
+        &self,
+        activations: &mut DecodeActivations,
+        chunk: &AttentionChunk<'_>,
+        rope: &AttentionRope,
+        cache: &mut AttentionCache,
+        scratch: &mut FullAttentionPrefillBlockScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        chunk.validate_buffers(&scratch.projections.qkv, rope, cache, &scratch.attention)?;
+        self.projections
+            .prepare(activations, &mut scratch.projections, chunk.rows(), stream)?;
+        self.attention.prefill(
+            &scratch.projections.qkv,
+            chunk,
+            rope,
+            cache,
+            &mut scratch.attention,
+            stream,
+        )?;
+        self.projections.finish(
+            scratch.attention.output(),
+            activations,
+            &mut scratch.projections,
+            chunk.rows(),
+            stream,
+        )
+    }
+}
+
+/// Scratch shared by full-attention layers during prompt processing.
+#[derive(Debug)]
+pub struct FullAttentionPrefillBlockScratch {
+    projections: ProjectionScratch,
+    attention: AttentionPrefillScratch,
+}
+
+impl FullAttentionPrefillBlockScratch {
+    /// Allocate scratch for one prompt chunk on the initialized GB10.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported dimensions or a failed allocation.
+    pub fn alloc(rows: usize) -> Result<Self> {
+        Ok(Self {
+            attention: AttentionPrefillScratch::alloc(rows)?,
+            projections: ProjectionScratch::alloc(rows, QKV_WIDTH)?,
+        })
     }
 }
 

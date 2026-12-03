@@ -1,4 +1,4 @@
-//! Text decode with BF16 queries and paged E4M3 KV on GB10.
+//! Text attention with BF16 queries and paged E4M3 KV on GB10.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -12,6 +12,7 @@ use ds_config::qwen35::{
 };
 
 use crate::{
+    QWEN38_PREFILL_CHUNK_ROWS,
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     nvfp4::Qwen38Checkpoint,
 };
@@ -29,6 +30,12 @@ const MAX_ROWS: usize = 16;
 pub(crate) const MAX_PAGES: usize = MAX_ROWS * CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
 const MAX_SPLITS: usize = ds_config::hw::SM_COUNT / NUM_KEY_VALUE_HEADS;
 const SPLIT_TILE: usize = 256;
+const QUERY_GROUP: usize = NUM_ATTENTION_HEADS / NUM_KEY_VALUE_HEADS;
+const PREFILL_SPLITS: usize = 2 * MAX_SPLITS;
+const MIN_PREFILL_SPLIT_PAGES: usize = 128 / PAGE_TOKENS;
+// The reference creates at most PREFILL_SPLITS groups of 64 packed queries
+// when partitioning KV across blocks.
+const PREFILL_PARTIAL_ROWS: usize = PREFILL_SPLITS * 64 / QUERY_GROUP;
 
 unsafe extern "C" {
     fn qwen38_attention_rope(out: *mut u16, positions: i32, stream: Qwen35Stream) -> i32;
@@ -60,6 +67,36 @@ unsafe extern "C" {
         rows: i32,
         splits: i32,
         context: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_configure_paged_prefill() -> i32;
+    fn qwen38_prepare_attention_prefill(
+        qkv: *const u16,
+        q_weight: *const u16,
+        k_weight: *const u16,
+        cos_sin: *const u16,
+        pages: *const i32,
+        prefix: i32,
+        q: *mut u16,
+        gate: *mut u16,
+        kv: *mut u8,
+        debug_k: *mut u16,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_paged_prefill(
+        q: *const u16,
+        gate: *const u16,
+        kv: *const u8,
+        pages: *const i32,
+        output: *mut u16,
+        debug_out: *mut u16,
+        partials: *mut u16,
+        lse: *mut f32,
+        rows: i32,
+        prefix: i32,
+        chunk: i32,
+        splits: i32,
         stream: Qwen35Stream,
     ) -> i32;
 }
@@ -291,6 +328,133 @@ impl AttentionBatch {
     }
 }
 
+/// Chronological prompt rows for one request in an existing page table.
+#[derive(Debug)]
+pub struct AttentionChunk<'batch> {
+    batch: &'batch AttentionBatch,
+    slot: usize,
+    prefix: usize,
+    rows: usize,
+    chunk: usize,
+    splits: usize,
+}
+
+impl<'batch> AttentionChunk<'batch> {
+    /// Select contiguous writable KV positions following a populated prefix.
+    ///
+    /// The same physical pages can be used by the next prompt or decode call.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid row or chunk, or if any writes would
+    /// exceed the context or touch a shared prefix page.
+    pub fn new(
+        batch: &'batch AttentionBatch,
+        slot: usize,
+        prefix: usize,
+        rows: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows),
+            "invalid attention prompt row count {rows}"
+        );
+        let &(min, max) = batch
+            .ranges
+            .get(slot)
+            .ok_or_else(|| anyhow::anyhow!("invalid attention prompt slot {slot}"))?;
+        ensure!(
+            prefix >= min - 1 && prefix <= max && rows <= max - prefix,
+            "attention prompt cannot append {rows} tokens after position {prefix} in slot {slot}"
+        );
+        let (chunk, splits) = prefill_partition(rows, prefix + rows);
+        Ok(Self {
+            batch,
+            slot,
+            prefix,
+            rows,
+            chunk,
+            splits,
+        })
+    }
+
+    /// Number of new tokens in the chunk.
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn validate_buffers(
+        &self,
+        qkv: &Q35Buf<u16>,
+        rope: &AttentionRope,
+        cache: &AttentionCache,
+        scratch: &AttentionPrefillScratch,
+    ) -> Result<()> {
+        ensure!(
+            self.rows <= scratch.rows
+                && qkv.len() >= self.rows * QKV_WIDTH
+                && cache.pages == self.batch.arena_pages
+                && rope.positions >= self.batch.context,
+            "attention buffers are incompatible with the prompt chunk"
+        );
+        Ok(())
+    }
+}
+
+fn prefill_partition(rows: usize, end: usize) -> (usize, usize) {
+    // Match the pinned short and regular FA2 query packing and split boundary.
+    let query_tile = if rows <= 2 { 16 } else { 64 };
+    let query_tiles = (rows * QUERY_GROUP).div_ceil(query_tile);
+    let max_splits = (PREFILL_SPLITS / query_tiles).max(1);
+    let pages = end.div_ceil(PAGE_TOKENS);
+    let pages_per_split = pages.div_ceil(max_splits).max(MIN_PREFILL_SPLIT_PAGES);
+    (
+        pages_per_split * PAGE_TOKENS,
+        pages.div_ceil(pages_per_split),
+    )
+}
+
+/// Reusable query, output, and split-KV buffers for one prompt chunk.
+#[derive(Debug)]
+pub struct AttentionPrefillScratch {
+    q: Q35Buf<u16>,
+    gate: Q35Buf<u16>,
+    output: Q35Buf<u16>,
+    partial: Q35Buf<u16>,
+    lse: Q35Buf<f32>,
+    rows: usize,
+}
+
+impl AttentionPrefillScratch {
+    /// Reserve prompt buffers on the initialized GB10 before graph capture.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid capacity or failed CUDA operation.
+    pub fn alloc(rows: usize) -> Result<Self> {
+        ensure!(
+            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows),
+            "invalid attention prompt scratch row count {rows}"
+        );
+        // SAFETY: Like the allocations below, this requires Q35Device::init.
+        let code = unsafe { qwen38_configure_paged_prefill() };
+        check_cuda(code, "configure NVIDIA Qwen prompt attention kernels")?;
+        let partial_rows = (rows * PREFILL_SPLITS).min(PREFILL_PARTIAL_ROWS);
+        Ok(Self {
+            q: Q35Buf::alloc(rows * ATTENTION_WIDTH)?,
+            gate: Q35Buf::alloc(rows * ATTENTION_WIDTH)?,
+            output: Q35Buf::alloc(rows * ATTENTION_WIDTH)?,
+            partial: Q35Buf::alloc(partial_rows * ATTENTION_WIDTH)?,
+            lse: Q35Buf::alloc(partial_rows * NUM_ATTENTION_HEADS)?,
+            rows,
+        })
+    }
+
+    /// Gated BF16 attention output for the chunk.
+    #[must_use]
+    pub fn output(&self) -> &Q35Buf<u16> {
+        &self.output
+    }
+}
+
 /// BF16 preparation and intermediate reduction buffers shared by full-attention layers.
 #[derive(Debug)]
 pub struct AttentionScratch {
@@ -412,5 +576,86 @@ impl PagedAttention {
             )
         };
         check_cuda(code, "compute Qwen paged FP8 attention")
+    }
+
+    /// Append a chronological prompt chunk and compute causal grouped-query attention.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible buffers or a failed CUDA launch.
+    pub fn prefill(
+        &self,
+        qkv: &Q35Buf<u16>,
+        chunk: &AttentionChunk<'_>,
+        rope: &AttentionRope,
+        cache: &mut AttentionCache,
+        scratch: &mut AttentionPrefillScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        chunk.validate_buffers(qkv, rope, cache, scratch)?;
+        let table = chunk
+            .batch
+            .table
+            .as_ptr()
+            .wrapping_add(chunk.slot * chunk.batch.stride);
+        let prefix = i32::try_from(chunk.prefix)?;
+        let rows = i32::try_from(chunk.rows)?;
+        // SAFETY: The chunk restricts all writes to this slot's private pages.
+        // The table, weights and scratch cover every element used by the launch.
+        let code = unsafe {
+            qwen38_prepare_attention_prefill(
+                qkv.as_ptr(),
+                self.q_weight.as_ptr(),
+                self.k_weight.as_ptr(),
+                rope.table.as_ptr(),
+                table,
+                prefix,
+                scratch.q.as_mut_ptr(),
+                scratch.gate.as_mut_ptr(),
+                cache.data.as_mut_ptr(),
+                null_mut(),
+                rows,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "prepare Qwen prompt queries and append FP8 KV")?;
+        // SAFETY: The same stream sees the prepared queries and KV. The split
+        // capacity covers the plan for the validated chunk and page table.
+        let code = unsafe {
+            qwen38_paged_prefill(
+                scratch.q.as_ptr(),
+                scratch.gate.as_ptr(),
+                cache.data.as_ptr(),
+                table,
+                scratch.output.as_mut_ptr(),
+                null_mut(),
+                scratch.partial.as_mut_ptr(),
+                scratch.lse.as_mut_ptr(),
+                rows,
+                prefix,
+                i32::try_from(chunk.chunk)?,
+                i32::try_from(chunk.splits)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "compute Qwen causal paged prompt attention")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefill_partition;
+
+    #[test]
+    fn prompt_partition_matches_pinned_fa2_plans() {
+        for (rows, end, expected) in [
+            (1, 1, (128, 1)),
+            (17, 17, (128, 1)),
+            (65, 129, (128, 2)),
+            (64, 8256, (2064, 4)),
+            (512, 8704, (8704, 1)),
+            (2, 32770, (1376, 24)),
+        ] {
+            assert_eq!(prefill_partition(rows, end), expected);
+        }
     }
 }
