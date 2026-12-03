@@ -1,5 +1,81 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Wider packed projection groups
+
+The projection sweep reused the same physical allocation for each
+packing layout, repacked before each sample, evicted 64 MiB from L2
+and rotated the measurement order. The native control grouped eight
+output tiles with 128 input elements. The sweep tested 16- and
+32-tile output groups and a 512-input group. All three layouts
+matched 255,248,608 BF16 output words each over 54 cases.
+
+| Synthetic NVFP4 projection | 128 inputs | 512 inputs |
+| --- | ---: | ---: |
+| Down, 9 rows | 270.3 µs | 248.8 µs |
+| Down, 36 rows | 259.1 µs | 250.8 µs |
+| Gate and up, 36 rows | 454.7 µs | 457.7 µs |
+| Vocabulary, 36 rows | 3,182.6 µs | 3,206.1 µs |
+
+Applying the 512-input layout to all NVFP4 projections matched
+22,348,800 verifier logits and 2,483,200 continuation logits bit
+for bit. Median target graph time changed from 101.13 to 101.25 ms
+at 36 rows and from 113.04 to 113.07 ms at 54 rows.
+The two-token-tile NVFP4 decode kernel used 80 registers per
+thread, up from 76. The 128-column verifier kernel used 126 in
+both builds. Compiler spill counts were zero. Achieved bandwidth,
+active warps and hardware stall counters remain unmeasured.
+
+The short coding replays started at signed engine `3687b44`, with
+the NVIDIA Qwen checkpoint `dbb8f445`, DFlash2 `50307d4c`, E4M3
+KV and six 262,144-position slots. They ran three turns per client
+starting at 9,122 tokens, with a 96-token output cap, temperature
+zero, and seed 42. All 30 native request and completion records
+matched across the two opposite-order pairs.
+
+| Clients | Engine | Aggregate tok/s | Cold / warm decode tok/s per stream | Cold / warm TTFT | Cold SSE-gap p95 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Native control | 21.71 | 40.21 / 27.81 | 3,520 / 126 ms | 108.20 ms |
+| 1 | All NVFP4, 512 inputs | 21.93 | 40.74 / 28.11 | 3,497 / 126 ms | 106.38 ms |
+| 1 | Pinned Sync vLLM | 14.30 | 44.20 / 31.04 | 6,780 / 1,412 ms | 122.93 ms |
+| 4 | Native control | 67.37 | 31.41 / 20.74 | 4,027 / 252 ms | 135.03 ms |
+| 4 | All NVFP4, 512 inputs | 67.40 | 31.08 / 21.45 | 3,990 / 300 ms | 133.82 ms |
+| 4 | Pinned Sync vLLM | 27.67 | 34.88 / 15.22 | 13,248 / 1,514 ms | 158.40 ms |
+
+Native values average each arm's two replays. An SSE event can
+carry multiple output tokens. The pinned vLLM run used the same
+requests and returned different greedy completions.
+
+### 512 inputs on the down projection
+
+The selective build kept the original packing for gate/up,
+vocabulary, and FP8 projections. Its 36- and 54-row graph
+medians were 101.08 and 113.68 ms. It matched the same verifier
+and continuation logits and all 30 native request and completion
+records from its two opposite-order replay pairs.
+The selective two-token-tile kernel used 52 registers and zero
+spills in the compiler audit. The 128-column verifier kernel
+used 126 registers and zero spills.
+
+| Clients | Control / selective aggregate tok/s | Control / selective cold decode tok/s per stream | Control / selective cold TTFT |
+| ---: | ---: | ---: | ---: |
+| 1 | 21.99 / 21.61 | 40.77 / 39.94 | 3,492 / 3,533 ms |
+| 4 | 69.42 / 67.53 | 31.26 / 31.36 | 3,931 / 4,014 ms |
+
+Four-client aggregate throughput fell in both pairs. The broad
+layout improved single-client decode in both pairs and increased
+four-client warm TTFT by 48 ms on average. Both layouts were
+rejected for serving.
+
+The allocation sweep, isolated patches, GPU clock samples and
+receipts are in
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/wider-weight-groups/`.
+The allocation sweep is `results.jsonl` from
+`cycle-20261203-175945.json`. The serving comparison is
+`comparison.json`. The selective proof is
+`down-only/parity-36.json`, `down-only/parity-54.json` and
+`down-only/comparison.json`. The two parity cycle receipts
+are `cycle-20261203-180446.json` and `cycle-20261203-180517.json`.
+
 ## 2026-12-03 Bulk weight copies on GB10
 
 The experiments started from `3687b44` and used the NVIDIA Qwen
