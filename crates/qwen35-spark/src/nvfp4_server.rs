@@ -347,6 +347,11 @@ impl PromptCheckpoint {
         self.tokens.extend_from_slice(tokens);
         self.shape_end = shape_end;
     }
+
+    fn reusable_for(&self, prompt: &[u32]) -> bool {
+        can_resume_prompt_checkpoint(self.tokens.len(), self.shape_end, prompt.len())
+            && prompt.starts_with(&self.tokens)
+    }
 }
 
 #[derive(Default)]
@@ -359,10 +364,7 @@ struct Slot {
 impl Slot {
     fn reusable(&self, prompt: &[u32]) -> usize {
         let checkpoint = self.checkpoint.tokens.len();
-        if checkpoint > self.prefix.len()
-            && prompt.starts_with(&self.checkpoint.tokens)
-            && can_resume_prompt_checkpoint(checkpoint, self.checkpoint.shape_end, prompt.len())
-        {
+        if checkpoint > self.prefix.len() && self.checkpoint.reusable_for(prompt) {
             checkpoint
         } else if self.prefix.len() < prompt.len() && prompt.starts_with(&self.prefix) {
             self.prefix.len()
@@ -414,11 +416,42 @@ impl Slot {
     }
 }
 
+fn select_shared_prompt_boundary<'a>(
+    slot: &Slot,
+    job: &Job,
+    peers: impl Iterator<Item = (&'a [u32], bool)>,
+) -> Option<usize> {
+    let prompt = &job.request.prompt;
+    let end = job.chunk_end();
+    if end != prompt.len() {
+        return None;
+    }
+    let mut best = None;
+    for (peer, is_queued) in peers {
+        if is_queued
+            && job.position == slot.checkpoint.tokens.len()
+            && slot.checkpoint.reusable_for(peer)
+        {
+            // Prefill only writes the suffix from this boundary, so keep the
+            // snapshot and its original reduction shape for the waiting peer.
+            return Some(job.position);
+        }
+        let shared = prompt.iter().zip(peer).take_while(|(a, b)| a == b).count();
+        let checkpoint = shared.min(end.saturating_sub(MIN_CHECKPOINT_SUFFIX))
+            / PREFILL_TILE_ROWS
+            * PREFILL_TILE_ROWS;
+        if checkpoint > job.position && can_resume_prompt_checkpoint(checkpoint, end, peer.len()) {
+            best = best.max(Some(checkpoint));
+        }
+    }
+    best
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PrefixState {
     Live,
     Coarse,
-    Checkpoint,
+    Checkpoint(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -454,12 +487,11 @@ fn best_import(slots: &[Slot], index: usize) -> Option<PrefixImport> {
         };
         consider(&source.prefix, PrefixState::Coarse);
         let candidate = &source.checkpoint.tokens;
-        let length = job.request.prompt.len();
-        if source.checkpoint.shape_end == length
-            && job.position == length.saturating_sub(1) / CHUNK * CHUNK
-            && can_resume_prompt_checkpoint(candidate.len(), length, length)
+        let shape_end = source.checkpoint.shape_end;
+        if job.position == shape_end.saturating_sub(1) / CHUNK * CHUNK
+            && can_resume_prompt_checkpoint(candidate.len(), shape_end, job.request.prompt.len())
         {
-            consider(candidate, PrefixState::Checkpoint);
+            consider(candidate, PrefixState::Checkpoint(shape_end));
         }
         if let Some(active) = &source.job
             && active.next.is_none()
@@ -644,7 +676,7 @@ impl Worker {
         self.next_prefill = (index + 1) % count;
         if let Some(import) = best_import(&self.slots, index) {
             self.import_prefix(index, import)?;
-            if import.state != PrefixState::Checkpoint {
+            if !matches!(import.state, PrefixState::Checkpoint(_)) {
                 return Ok(());
             }
         }
@@ -756,32 +788,21 @@ impl Worker {
     }
 
     fn shared_prompt_boundary(&self, index: usize) -> Option<usize> {
-        let job = self.slots[index].job.as_ref()?;
-        let prompt = &job.request.prompt;
-        let end = job.chunk_end();
-        if end != prompt.len() {
-            return None;
-        }
-        self.slots
+        let slot = &self.slots[index];
+        let job = slot.job.as_ref()?;
+        let prefilling = self.slots.iter().enumerate().filter_map(|(other, slot)| {
+            let sibling = slot.job.as_ref()?;
+            (index != other && sibling.next.is_none()).then_some(&sibling.request)
+        });
+        let queued = self
+            .queue
             .iter()
-            .enumerate()
-            .filter_map(|(other, slot)| {
-                let sibling = slot.job.as_ref()?;
-                let other_prompt = &sibling.request.prompt;
-                if index == other || sibling.next.is_some() || prompt.len() != other_prompt.len() {
-                    return None;
-                }
-                let shared = prompt
-                    .iter()
-                    .zip(other_prompt)
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                let checkpoint = shared.min(end.saturating_sub(MIN_CHECKPOINT_SUFFIX))
-                    / PREFILL_TILE_ROWS
-                    * PREFILL_TILE_ROWS;
-                (checkpoint > job.position && checkpoint >= CHUNK).then_some(checkpoint)
-            })
-            .max()
+            .filter(|request| !request.cancelled.load(Ordering::Relaxed))
+            .take(self.slots.len());
+        let peers = prefilling
+            .map(|peer| (peer.prompt.as_slice(), false))
+            .chain(queued.map(|peer| (peer.prompt.as_slice(), true)));
+        select_shared_prompt_boundary(slot, job, peers)
     }
 
     fn import_prefix(&mut self, index: usize, import: PrefixImport) -> Result<()> {
@@ -790,7 +811,7 @@ impl Worker {
         let state = match import.state {
             PrefixState::Live => None,
             PrefixState::Coarse => Some(&self.snapshots),
-            PrefixState::Checkpoint => Some(
+            PrefixState::Checkpoint(_) => Some(
                 self.prompt_snapshots
                     .as_ref()
                     .context("prompt checkpoint cache is disabled")?,
@@ -802,11 +823,11 @@ impl Worker {
             let prefix = match import.state {
                 PrefixState::Live => DraftPrefix::Live(import.slot),
                 PrefixState::Coarse => DraftPrefix::Saved(import.slot),
-                PrefixState::Checkpoint => DraftPrefix::Checkpoint(import.slot),
+                PrefixState::Checkpoint(_) => DraftPrefix::Checkpoint(import.slot),
             };
             draft.import(prefix, index, import.end, self.model.stream())?;
         }
-        if import.state == PrefixState::Checkpoint {
+        if let PrefixState::Checkpoint(shape_end) = import.state {
             let checkpoints = self
                 .prompt_snapshots
                 .as_mut()
@@ -814,7 +835,7 @@ impl Worker {
             self.model.save_prefix(index, checkpoints)?;
             self.model.stream().sync()?;
             slot.checkpoint
-                .record(&job.request.prompt[..import.end], job.request.prompt.len());
+                .record(&job.request.prompt[..import.end], shape_end);
             return slot.commit_import(import.end, SnapshotAction::Keep);
         }
         let snapshot = job.snapshot_action(import.end);
@@ -1344,19 +1365,47 @@ mod tests {
         let mut foreign = request(1, BEFORE);
         foreign.prompt[CHECKPOINT - 1] = 2;
         ensure!(slots[0].reusable(&foreign.prompt) == CHUNK);
-        ensure!(slots[1].start(request(1, BEFORE)) == 0);
+        ensure!(slots[1].start(request(1, AFTER)) == 0);
         trace.push(state(&slots));
         let coarse = best_import(&slots, 1).context("missing coarse restore")?;
         ensure!(coarse.state == PrefixState::Coarse && coarse.end == CHUNK);
         slots[1].commit_import(coarse.end, SnapshotAction::Replace)?;
         trace.push(state(&slots));
-        let fine = best_import(&slots, 1).context("missing same-shape checkpoint")?;
-        ensure!(fine.state == PrefixState::Checkpoint && fine.end == CHECKPOINT);
+        let fine = best_import(&slots, 1).context("missing compatible cross-slot checkpoint")?;
+        ensure!(fine.state == PrefixState::Checkpoint(BEFORE) && fine.end == CHECKPOINT);
         let resume = checkpoint_state(&slots[0].checkpoint);
         slots[1].checkpoint.record(&vec![1; CHECKPOINT], BEFORE);
         slots[1].commit_import(fine.end, SnapshotAction::Keep)?;
         let reused = [None, Some(&resume)];
         trace.push(state_with_resumes(&slots, &reused));
+        let waiting = request(1, BEFORE);
+        let job = slots[1].job.as_ref().context("checkpoint consumer")?;
+        ensure!(
+            select_shared_prompt_boundary(
+                &slots[1],
+                job,
+                [(waiting.prompt.as_slice(), true)].into_iter(),
+            ) == Some(CHECKPOINT),
+            "a compatible waiting prompt should keep the original checkpoint"
+        );
+        ensure!(
+            select_shared_prompt_boundary(
+                &slots[1],
+                job,
+                [(foreign.prompt.as_slice(), true)].into_iter(),
+            )
+            .is_none(),
+            "a foreign prefix should not keep the checkpoint"
+        );
+        ensure!(
+            select_shared_prompt_boundary(
+                &slots[1],
+                job,
+                [(waiting.prompt.as_slice(), false)].into_iter(),
+            )
+            .is_none(),
+            "an admitted peer should not pin an existing checkpoint"
+        );
         prefill(&mut slots[1])?;
         trace.push(state_with_resumes(&slots, &reused));
         slots[1].job = None;

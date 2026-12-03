@@ -114,10 +114,9 @@ ImportCheckpoint(i, j) ==
     IN  /\ i # j
         /\ dst.stage = "prefill"
         /\ cp.pos > dst.pos
-        /\ dst.pos = ChunkStart(dst.len)
-        /\ cp.shape = dst.len
+        /\ dst.pos = ChunkStart(cp.shape)
         /\ cp.key = dst.key
-        /\ CheckpointCompatible(cp, dst.len)
+        /\ (CheckpointCompatible(cp, dst.len) \/ AllowIncompatibleCheckpoint)
         /\ arena' = [arena EXCEPT ![i] =
             [dst EXCEPT !.pos = cp.pos, !.restoredKey = cp.key,
                 !.checkpoint = cp, !.resumed = cp]]
