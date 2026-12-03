@@ -10,11 +10,13 @@ use crate::{
     QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     cuda::{Q35Graph, check_cuda, ffi},
     decode::{PromptOutput, Qwen38PromptScratch},
-    dflash2::{DFlash2Context, DFlash2Draft, DRAFT_TOKENS},
+    dflash2::{DFlash2Context, DFlash2Draft, DFlashForkOutput, DRAFT_TOKENS},
     engine::MAX_DECODE_BATCH,
 };
 
 const WIDTH: usize = DRAFT_TOKENS + 1;
+const FORK_ROWS: usize = 2;
+const PRIMARY_ROWS: usize = WIDTH - FORK_ROWS;
 const SPECULATIVE_GRAPH: u16 = 1 << MAX_DECODE_BATCH;
 const OVERLAP_GRAPH: u16 = SPECULATIVE_GRAPH << 1;
 
@@ -59,6 +61,8 @@ pub(crate) struct Qwen38Speculation {
     anchors: Q35Buf<u32>,
     positions: Q35Buf<i32>,
     sampled: Q35Buf<i32>,
+    fork_features: DFlash2Features,
+    selected_ancestors: [usize; MAX_DECODE_BATCH],
 }
 
 impl Qwen38Speculation {
@@ -83,6 +87,8 @@ impl Qwen38Speculation {
             anchors: Q35Buf::alloc(slots)?,
             positions: Q35Buf::alloc(slots)?,
             sampled: Q35Buf::alloc(WIDTH * slots)?,
+            fork_features: DFlash2Features::alloc(WIDTH)?,
+            selected_ancestors: [0; MAX_DECODE_BATCH],
         })
     }
 
@@ -283,10 +289,17 @@ impl Qwen38Speculation {
 
     fn forward(&mut self, model: &mut Qwen38Decode, layout: &VerificationLayout<'_>) -> Result<()> {
         self.propose(model, layout)?;
-        for (row, span) in layout.spans().iter().enumerate() {
-            self.draft
-                .copy_suffix(&mut self.scratch.tokens, span.offset, row, model.stream())?;
-        }
+        self.draft.plan_forks(
+            &self.positions,
+            layout.spans().len(),
+            PRIMARY_ROWS,
+            DFlashForkOutput {
+                tokens: &mut self.scratch.tokens,
+                lengths: &mut self.scratch.lengths,
+                ancestors: &mut self.scratch.ancestors,
+            },
+            model.stream(),
+        )?;
         model.forward_verifications(layout, &mut self.scratch, Some(&mut self.features))?;
         for row in 0..layout.rows {
             // SAFETY: Each logits row and output ID are within the fixed verifier allocations.
@@ -315,7 +328,7 @@ impl Qwen38Speculation {
         chunks: &[AttentionChunk<'_>],
         anchors: &[u32],
     ) -> Result<[ScoredSuffix; MAX_DECODE_BATCH]> {
-        let layout = VerificationLayout::new(chunks)?;
+        let layout = VerificationLayout::new(chunks)?.with_forks(PRIMARY_ROWS, FORK_ROWS)?;
         ensure!(
             chunks.len() == anchors.len() && layout.rows <= self.scratch.tokens.len(),
             "invalid draft verification batch"
@@ -336,16 +349,21 @@ impl Qwen38Speculation {
             .copy_from_host(&positions[..chunks.len()], stream)?;
         layout.stage(&mut self.scratch.lengths, stream)?;
         self.launch(model, &layout, Replay::Draft)?;
-        self.read_scores(layout.rows, model.stream())
+        self.read_scores(&layout, model.stream())
     }
 
     fn read_scores(
-        &self,
-        rows: usize,
+        &mut self,
+        layout: &VerificationLayout<'_>,
         stream: &Q35Stream,
     ) -> Result<[ScoredSuffix; MAX_DECODE_BATCH]> {
         let mut samples = [0_i32; QWEN38_VERIFICATION_ROWS];
         let mut drafted = [0_u32; QWEN38_VERIFICATION_ROWS];
+        let mut ancestors = [0_i32; MAX_DECODE_BATCH];
+        let rows = layout.rows;
+        self.scratch
+            .ancestors
+            .copy_to_host(&mut ancestors[..layout.spans().len()], stream)?;
         self.sampled.copy_to_host(&mut samples[..rows], stream)?;
         self.scratch
             .tokens
@@ -356,21 +374,33 @@ impl Qwen38Speculation {
             "negative verified sample ID"
         );
         let mut result = [ScoredSuffix::default(); MAX_DECODE_BATCH];
-        for ((result, sample), proposals) in result
+        self.selected_ancestors.fill(0);
+        for (index, ((result, sample), proposals)) in result
             .iter_mut()
             .zip(samples[..rows].as_chunks::<WIDTH>().0)
             .zip(drafted[..rows].as_chunks::<WIDTH>().0)
+            .enumerate()
         {
             let ids = sample.map(i32::cast_unsigned);
-            let matched = proposals[1..]
-                .iter()
-                .zip(ids)
-                .take_while(|&(a, b)| *a == b)
-                .count();
-            *result = ScoredSuffix {
-                ids,
-                count: matched + 1,
-            };
+            *result = score_path(&ids[..PRIMARY_ROWS], &proposals[..PRIMARY_ROWS]);
+            let shared = usize::try_from(ancestors[index])?;
+            ensure!(
+                (1..PRIMARY_ROWS).contains(&shared),
+                "invalid DFlash2 ancestor count"
+            );
+            if result.count < shared {
+                continue;
+            }
+            let end = shared + FORK_ROWS;
+            let mut fork_ids = ids;
+            let mut fork_inputs = *proposals;
+            fork_ids[shared..end].copy_from_slice(&ids[PRIMARY_ROWS..]);
+            fork_inputs[shared..end].copy_from_slice(&proposals[PRIMARY_ROWS..]);
+            let alternate = score_path(&fork_ids[..end], &fork_inputs[..end]);
+            if alternate.count > result.count {
+                self.selected_ancestors[index] = shared;
+                *result = alternate;
+            }
         }
         Ok(result)
     }
@@ -381,15 +411,45 @@ impl Qwen38Speculation {
         chunks: &[AttentionChunk<'_>],
         counts: &[usize],
     ) -> Result<()> {
-        let layout = VerificationLayout::new(chunks)?;
-        model.commit_verifications(&layout, counts, &self.scratch.updates)?;
-        for ((chunk, span), &count) in chunks.iter().zip(layout.spans()).zip(counts) {
-            if count != 0 {
+        let layout = VerificationLayout::new(chunks)?.with_forks(PRIMARY_ROWS, FORK_ROWS)?;
+        model.commit_forks(
+            &layout,
+            counts,
+            &self.selected_ancestors,
+            &self.scratch.updates,
+        )?;
+        for (request, ((chunk, span), &count)) in
+            chunks.iter().zip(layout.spans()).zip(counts).enumerate()
+        {
+            if count == 0 {
+                continue;
+            }
+            let ancestor = self.selected_ancestors[request];
+            if ancestor == 0 {
                 self.append(
                     model,
                     span.slot,
                     chunk.prefix(),
                     span.offset..span.offset + span.rows,
+                    count,
+                )?;
+            } else {
+                let features = &mut self.fork_features;
+                let stream = model.stream();
+                features.copy_rows(&self.features, span.offset, ancestor, 0, stream)?;
+                features.copy_rows(
+                    &self.features,
+                    span.offset + span.rows,
+                    count - ancestor,
+                    ancestor,
+                    stream,
+                )?;
+                self.draft.append_context_rows(
+                    &mut self.live[span.slot],
+                    model,
+                    chunk.prefix(),
+                    features.data(),
+                    0..count,
                     count,
                 )?;
             }
@@ -401,4 +461,20 @@ impl Qwen38Speculation {
     pub(super) fn captured_graphs(&self) -> usize {
         self.graphs.len()
     }
+
+    #[cfg(test)]
+    pub(super) fn selected_ancestor(&self) -> usize {
+        self.selected_ancestors[0]
+    }
+}
+
+fn score_path(samples: &[u32], proposals: &[u32]) -> ScoredSuffix {
+    let count = 1 + proposals[1..]
+        .iter()
+        .zip(samples)
+        .take_while(|&(a, b)| a == b)
+        .count();
+    let mut ids = [0; WIDTH];
+    ids[..samples.len()].copy_from_slice(samples);
+    ScoredSuffix { ids, count }
 }

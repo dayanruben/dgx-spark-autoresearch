@@ -10,7 +10,7 @@ use crate::{
     QWEN38_PREFILL_CHUNK_ROWS,
     attention::{
         AttentionBatch, AttentionCache, AttentionChunk, AttentionRope, MAX_PAGES, PAGE_BYTES,
-        PAGE_TOKENS,
+        PAGE_TOKENS, VERIFICATION_SHADOW_PAGES,
     },
     block::{
         DecodeActivations, FullAttentionBlock, FullAttentionBlockScratch,
@@ -121,8 +121,8 @@ impl Qwen38Decode {
         )?;
         let final_weights =
             checkpoint.bf16_tensor("model.language_model.norm.weight", &[HIDDEN_SIZE])?;
-        let state_bytes =
-            ATTENTION_LAYERS * pages * PAGE_BYTES + RECURRENT_LAYERS * GdnState::bytes(rows);
+        let state_bytes = ATTENTION_LAYERS * (pages + VERIFICATION_SHADOW_PAGES) * PAGE_BYTES
+            + RECURRENT_LAYERS * GdnState::bytes(rows);
         let required = checkpoint
             .text_weight_bytes()?
             .checked_add(state_bytes + RUNTIME_HEADROOM_BYTES + SCRATCH_BUDGET_BYTES)

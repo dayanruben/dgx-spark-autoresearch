@@ -137,6 +137,29 @@ unsafe extern "C" {
         requests: i32,
         stream: Qwen35Stream,
     ) -> i32;
+    fn qwen38_dflash2_fork(
+        projected: *const u16,
+        predecessor: *const u16,
+        successor: *const u16,
+        unary: *const f32,
+        ids: *const i32,
+        query_ids: *const u32,
+        greedy: *const u32,
+        positions: *const i32,
+        requests: i32,
+        primary_rows: i32,
+        edges: *mut f32,
+        tokens: *mut u32,
+        lengths: *mut i32,
+        ancestors: *mut i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+}
+
+pub(crate) struct DFlashForkOutput<'a> {
+    pub(crate) tokens: &'a mut Q35Buf<u32>,
+    pub(crate) lengths: &'a mut Q35Buf<i32>,
+    pub(crate) ancestors: &'a mut Q35Buf<i32>,
 }
 
 /// Concatenated BF16 auxiliary states from one target prefill or verification pass.
@@ -164,6 +187,23 @@ impl DFlash2Features {
     #[must_use]
     pub fn data(&self) -> &Q35Buf<u16> {
         &self.data
+    }
+
+    pub(crate) fn copy_rows(
+        &mut self,
+        source: &Self,
+        start: usize,
+        count: usize,
+        output: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        self.data.copy_range_from_device(
+            output * TARGET_FEATURE_WIDTH,
+            &source.data,
+            start * TARGET_FEATURE_WIDTH,
+            count * TARGET_FEATURE_WIDTH,
+            stream,
+        )
     }
 
     pub(crate) fn require_rows(&self, rows: usize) -> Result<()> {
@@ -573,6 +613,7 @@ struct Buffers {
     candidate_ids: Q35Buf<i32>,
     selection: Q35Buf<u16>,
     proposals: Q35Buf<u32>,
+    fork_edges: Q35Buf<f32>,
 }
 
 impl Buffers {
@@ -605,6 +646,7 @@ impl Buffers {
             candidate_ids: Q35Buf::alloc(candidate_slots)?,
             selection: Q35Buf::alloc(samples * RANK)?,
             proposals: Q35Buf::alloc(samples)?,
+            fork_edges: Q35Buf::alloc(samples * CANDIDATES * CANDIDATES)?,
         })
     }
 }
@@ -1001,6 +1043,55 @@ impl DFlash2Draft {
         Ok(output)
     }
 
+    pub(crate) fn plan_forks(
+        &mut self,
+        positions: &Q35Buf<i32>,
+        requests: usize,
+        primary_rows: usize,
+        output: DFlashForkOutput<'_>,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let b = &mut self.buffers;
+        let DFlashForkOutput {
+            tokens,
+            lengths,
+            ancestors,
+        } = output;
+        ensure!(
+            primary_rows + 2 == QUERIES
+                && requests > 0
+                && requests <= b.position.len()
+                && requests <= positions.len()
+                && requests <= ancestors.len()
+                && requests * QUERIES <= tokens.len()
+                && requests * QUERIES <= lengths.len(),
+            "invalid DFlash2 fork buffers"
+        );
+        // SAFETY: The preceding DFlash launch populated the vocabulary IDs,
+        // per-position hidden states, and greedy proposals for every request.
+        let code = unsafe {
+            qwen38_dflash2_fork(
+                b.selection.as_ptr(),
+                self.predecessor.as_ptr(),
+                self.successor.as_ptr(),
+                b.unary.as_ptr(),
+                b.candidate_ids.as_ptr(),
+                b.query_ids.as_ptr(),
+                b.proposals.as_ptr(),
+                positions.as_ptr(),
+                i32::try_from(requests)?,
+                i32::try_from(primary_rows)?,
+                b.fork_edges.as_mut_ptr(),
+                tokens.as_mut_ptr(),
+                lengths.as_mut_ptr(),
+                ancestors.as_mut_ptr(),
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "plan the DFlash2 verification fork")
+    }
+
+    #[cfg(test)]
     pub(crate) fn copy_suffix(
         &self,
         tokens: &mut Q35Buf<u32>,

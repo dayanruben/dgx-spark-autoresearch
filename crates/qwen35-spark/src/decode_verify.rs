@@ -1,7 +1,12 @@
 //! Verify a chronological suffix while reusing each layer's weight reads.
 
+use std::ops::Range;
+
 use crate::{
-    QWEN38_VERIFICATION_ROWS, attention::VerificationLayout, dflash2::DFlash2Features,
+    QWEN38_VERIFICATION_ROWS,
+    attention::{PAGE_TOKENS, VerificationLayout},
+    dflash2::DFlash2Features,
+    engine::MAX_DECODE_BATCH,
     gdn::GdnVerification,
 };
 use anyhow::{Context, Result, ensure};
@@ -17,6 +22,8 @@ use super::{
 pub struct Qwen38VerificationScratch {
     tokens: Q35Buf<u32>,
     lengths: Q35Buf<i32>,
+    ancestors: Q35Buf<i32>,
+    shadow: Q35Buf<i32>,
     activations: DecodeActivations,
     recurrent: GdnBlockScratch,
     attention: FullAttentionBlockScratch,
@@ -85,8 +92,12 @@ impl Qwen38VerifiedSuffix<'_> {
             self.rows
         );
         if accepted != 0 {
-            self.model
-                .commit_verified_state(self.slot, 0, accepted, &self.scratch.updates)?;
+            self.model.commit_verified_state(
+                self.slot,
+                0..accepted,
+                0..0,
+                &self.scratch.updates,
+            )?;
         }
         Ok(())
     }
@@ -143,6 +154,8 @@ impl Qwen38Decode {
         Ok(Qwen38VerificationScratch {
             tokens: Q35Buf::alloc(capacity)?,
             lengths: Q35Buf::alloc(capacity)?,
+            ancestors: Q35Buf::alloc(MAX_DECODE_BATCH)?,
+            shadow: Q35Buf::alloc(self.rows * self.positions.div_ceil(PAGE_TOKENS))?,
             activations: DecodeActivations::alloc(capacity, stream)?,
             recurrent: GdnBlockScratch::alloc_verification(capacity)?,
             attention: FullAttentionBlockScratch::alloc_verification(capacity)?,
@@ -267,7 +280,12 @@ impl Qwen38Decode {
         if let Some(features) = &features {
             features.require_rows(rows)?;
         }
-        let plan = layout.attention(&scratch.lengths);
+        let plan = layout.prepare(
+            &scratch.lengths,
+            &scratch.ancestors,
+            &mut scratch.shadow,
+            stream,
+        )?;
         scratch
             .activations
             .begin_tokens(&self.embeddings, &scratch.tokens, rows, stream)?;
@@ -281,7 +299,7 @@ impl Qwen38Decode {
                         .next()
                         .context("missing verified GDN updates")?,
                     &mut scratch.recurrent,
-                    layout,
+                    &plan,
                     stream,
                 )?,
                 Layer::Attention(block, cache) => block.verify(
@@ -326,7 +344,70 @@ impl Qwen38Decode {
         );
         for (span, &count) in spans.iter().zip(accepted) {
             if count != 0 {
-                self.commit_verified_state(span.slot, span.offset, count, updates)?;
+                self.commit_verified_state(
+                    span.slot,
+                    span.offset..span.offset + count,
+                    0..0,
+                    updates,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_forks(
+        &mut self,
+        layout: &VerificationLayout<'_>,
+        accepted: &[usize],
+        shared: &[usize],
+        updates: &[GdnVerification],
+    ) -> Result<()> {
+        let spans = layout.spans();
+        ensure!(
+            layout.fork_rows != 0
+                && spans.len() == accepted.len()
+                && shared.len() >= accepted.len()
+        );
+        for (index, (span, &count)) in spans.iter().zip(accepted).enumerate() {
+            let ancestor = shared[index];
+            ensure!(
+                count == 0
+                    || if ancestor == 0 {
+                        count <= span.rows
+                    } else {
+                        ancestor < span.rows
+                            && count > ancestor
+                            && count - ancestor <= layout.fork_rows
+                    },
+                "invalid forked verification acceptance"
+            );
+        }
+        for (index, (span, &count)) in spans.iter().zip(accepted).enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let ancestor = shared[index];
+            if ancestor == 0 {
+                self.commit_verified_state(
+                    span.slot,
+                    span.offset..span.offset + count,
+                    0..0,
+                    updates,
+                )?;
+            } else {
+                let branch = count - ancestor;
+                let start = span.offset + span.rows;
+                self.commit_verified_state(
+                    span.slot,
+                    span.offset..span.offset + ancestor,
+                    start..start + branch,
+                    updates,
+                )?;
+                for layer in &mut self.layers {
+                    if let Layer::Attention(_, cache) = layer {
+                        cache.commit_fork(layout, index, ancestor, branch, &self.stream)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -335,8 +416,8 @@ impl Qwen38Decode {
     fn commit_verified_state(
         &mut self,
         slot: usize,
-        offset: usize,
-        count: usize,
+        primary: Range<usize>,
+        fork: Range<usize>,
         updates: &[GdnVerification],
     ) -> Result<()> {
         let states = self.layers.iter_mut().filter_map(|layer| match layer {
@@ -344,7 +425,7 @@ impl Qwen38Decode {
             Layer::Attention(..) => None,
         });
         for (state, verified) in states.zip(updates) {
-            verified.commit(state, slot, offset, count, &self.stream)?;
+            verified.commit(state, slot, primary.clone(), fork.clone(), &self.stream)?;
         }
         Ok(())
     }

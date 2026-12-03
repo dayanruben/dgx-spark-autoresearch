@@ -223,3 +223,128 @@ fn packed_suffixes_match_independent_verification_and_rollback() -> Result<()> {
     eprintln!("{receipt}");
     Ok(())
 }
+
+fn stage_fork_inputs(
+    model: &Qwen38Decode,
+    layout: &VerificationLayout<'_>,
+    chunks: &[AttentionChunk<'_>],
+    scratch: &mut Qwen38VerificationScratch,
+    tokens: &[u32],
+    shared: [usize; SLOTS],
+) -> Result<()> {
+    model.stage_verifications(layout, scratch, tokens)?;
+    let mut lengths = [0; SLOTS * WIDTH];
+    for ((span, chunk), shared) in layout.spans().iter().zip(chunks).zip(shared) {
+        for (row, length) in lengths[span.offset..span.offset + WIDTH].iter_mut().enumerate() {
+            let offset = if row < span.rows {
+                row
+            } else {
+                shared + row - span.rows
+            };
+            *length = i32::try_from(chunk.prefix() + offset + 1)?;
+        }
+    }
+    let ancestors = shared.map(|value| i32::try_from(value).expect("test ancestor fits i32"));
+    scratch.lengths.copy_from_host(&lengths, model.stream())?;
+    scratch.ancestors.copy_from_host(&ancestors, model.stream())?;
+    model.stream().sync()
+}
+
+#[test]
+#[ignore = "requires the idle fixed GB10 and the long QWEN38_FULL_PREFILL_REFERENCE_DIR"]
+fn shared_forks_match_independent_causal_verification() -> Result<()> {
+    const SHARED: [usize; SLOTS] = [2, 4, 1, 6];
+    const ACCEPTED_FORK_ROWS: [usize; SLOTS] = [2, 1, 1, 2];
+    const FORK: usize = 2;
+    const PRIMARY: usize = WIDTH - FORK;
+    let reference = load_reference()?;
+    let case = reference
+        .cases
+        .iter()
+        .find(|c| c.chunks == [2048, 2048, 2048, 2048, 65])
+        .context("missing long Qwen verifier input")?;
+    let stride = CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
+    let pages: Vec<Vec<_>> = (0..SLOTS)
+        .map(|i| (i * stride + 1..=(i + 1) * stride).collect())
+        .collect();
+    let mut model = Qwen38Decode::load(SLOTS, SLOTS * stride + 1, CONTEXT_LENGTH)?;
+    let rows: Vec<_> = pages
+        .iter()
+        .map(|pages| AttentionRow {
+            pages,
+            shared_prefix_pages: 0,
+            length: 1,
+        })
+        .collect();
+    let batch = AttentionBatch::upload(&rows, model.pages, model.positions, model.stream())?;
+    let saved = seed(&mut model, &batch, &case.tokens)?;
+    let mut packed = model.verification_scratch(SLOTS * WIDTH)?;
+    let mut reference_scratch = model.verification_scratch(WIDTH)?;
+    let mut expected = Vec::new();
+    let mut packed_ids = Vec::new();
+    let mut chunks = Vec::new();
+    let vocab = u32::try_from(VOCAB_SIZE)?;
+    for (slot, (&tail, &shared)) in TAILS.iter().zip(&SHARED).enumerate() {
+        let prefix = SAVED_PREFIX + tail;
+        let main = &case.tokens[prefix..prefix + PRIMARY];
+        let fork = [(main[shared] + 1) % vocab, case.tokens[prefix + PRIMARY]];
+        let mut joined = Vec::from(&main[..shared]);
+        joined.extend(fork);
+        let primary_chunk = AttentionChunk::new(&batch, slot, prefix, PRIMARY)?;
+        let result = model.verify_suffix(&primary_chunk, &mut reference_scratch, main)?;
+        let primary = read_logits(result.logits(), result.stream(), PRIMARY * VOCAB_SIZE)?;
+        let fork_chunk = AttentionChunk::new(&batch, slot, prefix, joined.len())?;
+        let result = model.verify_suffix(&fork_chunk, &mut reference_scratch, &joined)?;
+        let logits = read_logits(result.logits(), result.stream(), joined.len() * VOCAB_SIZE)?;
+        let alternate = logits[shared * VOCAB_SIZE..].to_vec();
+        let retained = shared + ACCEPTED_FORK_ROWS[slot];
+        result.commit(retained)?;
+        let token = case.tokens[prefix + PRIMARY + 1];
+        let next = AttentionChunk::new(&batch, slot, prefix + retained, 1)?;
+        let result = model.verify_suffix(&next, &mut reference_scratch, &[token])?;
+        let continuation = read_logits(result.logits(), result.stream(), VOCAB_SIZE)?;
+        expected.push((primary, alternate, continuation, token));
+        model.restore_prefix(slot, &saved)?;
+        packed_ids.extend(main);
+        packed_ids.extend(fork);
+        chunks.push(AttentionChunk::new(&batch, slot, prefix, WIDTH)?);
+    }
+    let layout = VerificationLayout::new(&chunks)?.with_forks(PRIMARY, FORK)?;
+    stage_fork_inputs(&model, &layout, &chunks, &mut packed, &packed_ids, SHARED)?;
+    let graph = capture(&mut model, |model| {
+        model.forward_verifications(&layout, &mut packed, None)
+    })?;
+    let actual = read_logits(&packed.logits, model.stream(), SLOTS * WIDTH * VOCAB_SIZE)?;
+    for (slot, (primary, alternate, ..)) in expected.iter().enumerate() {
+        let start = slot * WIDTH * VOCAB_SIZE;
+        let split = start + PRIMARY * VOCAB_SIZE;
+        compare(&actual[start..split], primary, "fork's primary logits")?;
+        compare(
+            &actual[split..split + FORK * VOCAB_SIZE],
+            alternate,
+            "fork's alternate logits",
+        )?;
+    }
+    let mut times = Vec::new();
+    for _ in 0..6 {
+        times.push(replay(&graph, &model)?);
+    }
+    let retained =
+        std::array::from_fn::<_, SLOTS, _>(|slot| SHARED[slot] + ACCEPTED_FORK_ROWS[slot]);
+    model.commit_forks(&layout, &retained, &SHARED, &packed.updates)?;
+    for (slot, (_, _, continuation, token)) in expected.iter().enumerate() {
+        let prefix = SAVED_PREFIX + TAILS[slot] + retained[slot];
+        let next = AttentionChunk::new(&batch, slot, prefix, 1)?;
+        let result = model.verify_suffix(&next, &mut reference_scratch, &[*token])?;
+        let actual = read_logits(result.logits(), result.stream(), VOCAB_SIZE)?;
+        compare(&actual, continuation, "continuation after fork commit")?;
+    }
+    let receipt = json!({"queries": SLOTS * WIDTH, "shared_rows": SHARED, "accepted_fork_rows": ACCEPTED_FORK_ROWS,
+        "matched_logits": actual.len(), "matched_continuations": SLOTS * VOCAB_SIZE,
+        "graph_ms": times});
+    if let Some(path) = std::env::var_os("QWEN38_FORK_RECEIPT") {
+        fs::write(path, serde_json::to_vec_pretty(&receipt)?)?;
+    }
+    eprintln!("{receipt}");
+    Ok(())
+}

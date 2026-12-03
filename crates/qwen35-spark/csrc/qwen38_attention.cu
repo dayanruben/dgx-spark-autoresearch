@@ -37,6 +37,43 @@ __device__ __forceinline__ size_t kv_offset(uint32_t page, int head, int token) 
     return ((static_cast<size_t>(page) * KVH + head) * PAGE + token) * (2 * D);
 }
 
+__global__ void branch_page_table(const int32_t* table, const int32_t* lengths, int stride,
+                                  int first_shadow, int32_t* shadow) {
+    const int page = blockIdx.x * blockDim.x + threadIdx.x;
+    if (page >= stride) return;
+    const int first_page = (lengths[0] - 1) / PAGE;
+    const int offset = page - first_page;
+    shadow[page] = offset >= 0 && offset < 2 ? first_shadow + offset : table[page];
+}
+
+__global__ void branch_copy_prefix(uint8_t* kv, const int32_t* table, const int32_t* lengths,
+                                   int first_shadow) {
+    constexpr int vectors = 2 * D / sizeof(uint4);
+    const int element = blockIdx.x * blockDim.x + threadIdx.x;
+    const int token = element / vectors;
+    const int prefix = lengths[0] - 1;
+    if (token >= prefix % PAGE) return;
+    const int head = blockIdx.y;
+    const size_t source = kv_offset(table[prefix / PAGE], head, token);
+    const size_t target = kv_offset(first_shadow, head, token);
+    reinterpret_cast<uint4*>(kv + target)[element % vectors] =
+        reinterpret_cast<const uint4*>(kv + source)[element % vectors];
+}
+
+__global__ void branch_commit(uint8_t* kv, const int32_t* table, int prefix, int count, int first_shadow) {
+    constexpr int vectors = 2 * D / sizeof(uint4);
+    const int element = blockIdx.x * blockDim.x + threadIdx.x;
+    const int token = element / vectors;
+    if (token >= count) return;
+    const int pos = prefix + token;
+    const int page = pos / PAGE;
+    const int head = blockIdx.y;
+    const size_t source = kv_offset(first_shadow + page - prefix / PAGE, head, pos % PAGE);
+    const size_t target = kv_offset(table[page], head, pos % PAGE);
+    reinterpret_cast<uint4*>(kv + target)[element % vectors] =
+        reinterpret_cast<const uint4*>(kv + source)[element % vectors];
+}
+
 template <int Width>
 __device__ __forceinline__ float head_square(const BF* values, int thread) {
     float squares[4]{};
@@ -782,6 +819,29 @@ __global__ void match_reference_rope_rounding(BF* table, int positions) {
 }
 
 }  // namespace
+
+extern "C" int qwen38_branch_page_table(const int32_t* table, const int32_t* lengths,
+    int stride, int first_shadow, int32_t* shadow, void* stream) {
+    branch_page_table<<<(stride + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        table, lengths, stride, first_shadow, shadow);
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_branch_copy_prefix(void* kv, const int32_t* table, const int32_t* lengths,
+    int first_shadow, void* stream) {
+    constexpr int blocks = PAGE * (2 * D / sizeof(uint4)) / THREADS;
+    branch_copy_prefix<<<dim3(blocks, KVH), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<uint8_t*>(kv), table, lengths, first_shadow);
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_branch_commit(void* kv, const int32_t* table, int prefix,
+    int count, int first_shadow, void* stream) {
+    const int blocks = (count * static_cast<int>(2 * D / sizeof(uint4)) + THREADS - 1) / THREADS;
+    branch_commit<<<dim3(blocks, KVH), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<uint8_t*>(kv), table, prefix, count, first_shadow);
+    return cudaGetLastError();
+}
 
 extern "C" int qwen38_dflash2_attend(const void* query, const uint8_t* cache, const int* position,
     void* output, float* partials, void* stream) {

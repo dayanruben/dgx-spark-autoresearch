@@ -223,7 +223,109 @@ __global__ void select_candidates(
     }
 }
 
+__global__ void fork_candidate_edges(
+    const BF* __restrict__ projected, const BF* __restrict__ predecessor,
+    const BF* __restrict__ successor, const float* __restrict__ unary,
+    const int* __restrict__ ids, const uint32_t* query_ids, float* __restrict__ edges) {
+    const int lane = threadIdx.x & 31;
+    const int candidate = threadIdx.x / 32;
+    const int step = blockIdx.x;
+    const int incoming = blockIdx.y;
+    const int request = blockIdx.z;
+    const int row = request * (Queries - 1) + step;
+    const int previous = step == 0 ? query_ids[request * Queries]
+                                   : ids[(row - 1) * Candidates + incoming];
+    const int entry = row * Candidates + candidate;
+    const auto* lhs = predecessor + previous * Rank;
+    const auto* rhs = successor + ids[entry] * Rank;
+    const auto* h = projected + row * Rank;
+    float dot = 0.0f;
+#pragma unroll
+    for (int i = lane; i < Rank; i += 32) {
+        dot = fmaf(fp32(__hmul(lhs[i], h[i])), fp32(rhs[i]), dot);
+    }
+    dot = warp_sum(dot);
+    if (lane == 0) edges[(row * Candidates + incoming) * Candidates + candidate] =
+        unary[entry] + fp32(bf16(dot));
+}
+
+struct RankedFork {
+    int first;
+    int second;
+    float first_probability;
+    float second_probability;
+};
+
+__device__ __forceinline__ RankedFork rank_fork(const float* logits) {
+    int first = 0;
+    for (int i = 1; i < Candidates; ++i) {
+        if (logits[i] > logits[first]) first = i;
+    }
+    int second = first == 0 ? 1 : 0;
+    for (int i = 0; i < Candidates; ++i) {
+        if (i != first && logits[i] > logits[second]) second = i;
+    }
+    constexpr float inverse_temperature = 1.0f / 1.5f;
+    float total = 0.0f;
+    for (int i = 0; i < Candidates; ++i) {
+        total += __expf((logits[i] - logits[first]) * inverse_temperature);
+    }
+    const float inv = 1.0f / total;
+    return {first, second, inv, __expf((logits[second] - logits[first]) * inverse_temperature) * inv};
+}
+
+__global__ void plan_fork(
+    const float* __restrict__ edges, const int* __restrict__ ids,
+    const uint32_t* __restrict__ anchors, const uint32_t* __restrict__ greedy,
+    const int* __restrict__ positions, int primary_rows, uint32_t* __restrict__ tokens,
+    int* __restrict__ lengths, int* __restrict__ ancestor_rows) {
+    const int request = blockIdx.x;
+    const int base = request * (Queries - 1);
+    const int target = request * Queries;
+    tokens[target] = anchors[request * Queries];
+    for (int i = 1; i < primary_rows; ++i) tokens[target + i] = greedy[base + i - 1];
+
+    int source = 0;
+    float survival = 1.0f;
+    float best = -1.0f;
+    // Estimate the verified tokens gained from a second choice and its tail,
+    // discounted by the probability that the shared prefix survives.
+    for (int step = 0; step < primary_rows - 1; ++step) {
+        const int row = base + step;
+        const auto prefix = rank_fork(edges + (row * Candidates + source) * Candidates);
+        const auto tail = rank_fork(edges + ((row + 1) * Candidates + prefix.second) * Candidates);
+        const float value = survival * prefix.second_probability * (1.0f + tail.first_probability);
+        if (step == 0 || value > best) {
+            best = value;
+            ancestor_rows[request] = step + 1;
+            tokens[target + primary_rows] = ids[row * Candidates + prefix.second];
+            tokens[target + primary_rows + 1] = ids[(row + 1) * Candidates + tail.first];
+        }
+        survival *= prefix.first_probability;
+        source = prefix.first;
+    }
+    const int first = positions[request] + ancestor_rows[request] + 1;
+    lengths[target + primary_rows] = first;
+    lengths[target + primary_rows + 1] = first + 1;
+}
+
 }  // namespace
+
+extern "C" int qwen38_dflash2_fork(
+    const BF* projected, const BF* predecessor, const BF* successor, const float* unary,
+    const int* ids, const uint32_t* anchors, const uint32_t* greedy, const int* positions,
+    int requests, int primary_rows, float* edges, uint32_t* tokens, int* lengths,
+    int* ancestor_rows, void* stream) {
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (primary_rows + 2 != Queries || requests <= 0) return cudaErrorInvalidValue;
+    fork_candidate_edges<<<dim3(Queries - 1, Candidates, requests), Candidates * 32, 0, s>>>(
+        projected, predecessor, successor, unary, ids, anchors, edges);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    plan_fork<<<requests, 1, 0, s>>>(edges, ids, anchors, greedy, positions, primary_rows,
+        tokens, lengths, ancestor_rows);
+    return cudaGetLastError();
+}
 
 extern "C" int qwen38_dflash2_linear(void* handle, const BF* weight, const BF* input, BF* output,
     int rows, int n, int k, void* workspace, size_t workspace_bytes, void* stream) {

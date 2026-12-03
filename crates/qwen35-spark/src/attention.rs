@@ -25,6 +25,7 @@ use crate::{
 pub const PAGE_TOKENS: usize = 16;
 /// E4M3 bytes per page and layer, storing K and V together for each head and token.
 pub const PAGE_BYTES: usize = 2 * NUM_KEY_VALUE_HEADS * PAGE_TOKENS * HEAD_DIM;
+pub(crate) const VERIFICATION_SHADOW_PAGES: usize = 2 * MAX_DECODE_BATCH;
 /// BF16 width of the attention result.
 pub const ATTENTION_WIDTH: usize = NUM_ATTENTION_HEADS * HEAD_DIM;
 /// BF16 width of the merged query, output gate, key, and value projection.
@@ -44,6 +45,29 @@ const MIN_PREFILL_SPLIT_PAGES: usize = 128 / PAGE_TOKENS;
 const PREFILL_PARTIAL_ROWS: usize = PREFILL_SPLITS * 64 / QUERY_GROUP;
 
 unsafe extern "C" {
+    fn qwen38_branch_page_table(
+        table: *const i32,
+        lengths: *const i32,
+        stride: i32,
+        first_shadow: i32,
+        shadow: *mut i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_branch_copy_prefix(
+        kv: *mut std::ffi::c_void,
+        table: *const i32,
+        lengths: *const i32,
+        first_shadow: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_branch_commit(
+        kv: *mut std::ffi::c_void,
+        table: *const i32,
+        prefix: i32,
+        count: i32,
+        first_shadow: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
     fn qwen38_attention_rope(out: *mut u16, positions: i32, stream: Qwen35Stream) -> i32;
     fn qwen38_prepare_attention(
         qkv: *const u16,
@@ -166,9 +190,44 @@ impl AttentionCache {
             "invalid Qwen attention arena size {pages} pages"
         );
         Ok(Self {
-            data: Q35Buf::alloc_zeroed(pages * PAGE_BYTES, stream)?,
+            data: Q35Buf::alloc_zeroed((pages + VERIFICATION_SHADOW_PAGES) * PAGE_BYTES, stream)?,
             pages,
         })
+    }
+
+    pub(crate) fn commit_fork(
+        &mut self,
+        layout: &VerificationLayout<'_>,
+        index: usize,
+        shared: usize,
+        count: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let batch = layout.batch;
+        let span = layout
+            .spans()
+            .get(index)
+            .context("missing forked attention span")?;
+        ensure!(
+            batch.arena_pages == self.pages
+                && (1..=span.rows).contains(&shared)
+                && (1..=layout.fork_rows).contains(&count)
+                && index < MAX_DECODE_BATCH,
+            "invalid forked attention commit"
+        );
+        // SAFETY: The checked arena slot owns the destination. The two extra
+        // physical pages hold only this fork's tentative KV data.
+        let code = unsafe {
+            qwen38_branch_commit(
+                self.data.as_mut_ptr().cast(),
+                batch.table.as_ptr().wrapping_add(span.slot * batch.stride),
+                i32::try_from(span.prefix + shared)?,
+                i32::try_from(count)?,
+                i32::try_from(self.pages + 2 * index)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "retain forked Qwen attention cache")
     }
 
     pub(crate) fn copy_pages(
@@ -454,6 +513,7 @@ pub(crate) struct VerificationLayout<'a> {
     spans: [VerificationSpan; MAX_DECODE_BATCH],
     count: usize,
     pub(crate) rows: usize,
+    pub(crate) fork_rows: usize,
 }
 
 impl<'a> VerificationLayout<'a> {
@@ -473,8 +533,76 @@ impl<'a> VerificationLayout<'a> {
             *span = VerificationSpan { slot, offset: rows, rows: chunk.rows, prefix: chunk.prefix };
             rows += chunk.rows;
         }
-        ensure!(rows <= QWEN38_VERIFICATION_ROWS, "verification batch exceeds its row limit");
-        Ok(Self { batch: first.batch, spans, count: chunks.len(), rows })
+        ensure!(
+            rows <= QWEN38_VERIFICATION_ROWS,
+            "verification batch exceeds its row limit"
+        );
+        Ok(Self {
+            batch: first.batch,
+            spans,
+            count: chunks.len(),
+            rows,
+            fork_rows: 0,
+        })
+    }
+
+    pub(crate) fn with_forks(mut self, primary_rows: usize, fork_rows: usize) -> Result<Self> {
+        ensure!(
+            self.fork_rows == 0
+                && primary_rows >= 2
+                && (1..=PAGE_TOKENS).contains(&fork_rows)
+                && self
+                    .spans()
+                    .iter()
+                    .all(|span| span.rows == primary_rows + fork_rows),
+            "invalid Qwen fork geometry"
+        );
+        // Keep packed offsets and the total row budget. The last rows in each
+        // span hold the private continuation of the shared prefix.
+        for span in &mut self.spans[..self.count] {
+            span.rows = primary_rows;
+        }
+        self.fork_rows = fork_rows;
+        Ok(self)
+    }
+
+    pub(crate) fn prepare<'b>(
+        &'b self,
+        lengths: &'b Q35Buf<i32>,
+        ancestors: &'b Q35Buf<i32>,
+        shadow: &'b mut Q35Buf<i32>,
+        stream: &Q35Stream,
+    ) -> Result<VerificationPlan<'b, 'a>> {
+        if self.fork_rows != 0 {
+            let batch = self.batch;
+            ensure!(
+                shadow.len() >= self.count * batch.stride
+                    && lengths.len() >= self.rows
+                    && ancestors.len() >= self.count,
+                "incomplete forked verification workspace"
+            );
+            for (request, span) in self.spans().iter().enumerate() {
+                // SAFETY: The draft selector populated the fork lengths.
+                // Each request has a private copy of its page table.
+                let code = unsafe {
+                    qwen38_branch_page_table(
+                        batch.table.as_ptr().wrapping_add(span.slot * batch.stride),
+                        lengths.as_ptr().wrapping_add(span.offset + span.rows),
+                        i32::try_from(batch.stride)?,
+                        i32::try_from(batch.arena_pages + 2 * request)?,
+                        shadow.as_mut_ptr().wrapping_add(request * batch.stride),
+                        stream.raw(),
+                    )
+                };
+                check_cuda(code, "stage forked Qwen attention pages")?;
+            }
+        }
+        Ok(VerificationPlan {
+            layout: self,
+            lengths,
+            shadow,
+            ancestors,
+        })
     }
 
     pub(crate) fn validate_arena(&self, slots: usize, pages: usize, context: usize) -> Result<()> {
@@ -488,7 +616,7 @@ impl<'a> VerificationLayout<'a> {
     pub(crate) fn uses_overlap(&self) -> bool {
         self.spans()
             .iter()
-            .all(|span| span.prefix + span.rows <= OVERLAP_CONTEXT_TOKENS)
+            .all(|span| span.prefix + span.rows + self.fork_rows <= OVERLAP_CONTEXT_TOKENS)
     }
 
     pub(crate) fn stage(&self, lengths: &mut Q35Buf<i32>, stream: &Q35Stream) -> Result<()> {
@@ -500,18 +628,13 @@ impl<'a> VerificationLayout<'a> {
         }
         lengths.copy_from_host(&host[..self.rows], stream)
     }
-
-    pub(crate) fn attention<'b>(&'b self, lengths: &'b Q35Buf<i32>) -> VerificationAttention<'b, 'a> {
-        VerificationAttention {
-            layout: self,
-            lengths,
-        }
-    }
 }
 
-pub(crate) struct VerificationAttention<'a, 'batch> {
+pub(crate) struct VerificationPlan<'a, 'batch> {
     pub(crate) layout: &'a VerificationLayout<'batch>,
     lengths: &'a Q35Buf<i32>,
+    shadow: &'a Q35Buf<i32>,
+    pub(crate) ancestors: &'a Q35Buf<i32>,
 }
 
 struct AttentionQuery {
@@ -675,7 +798,7 @@ impl PagedAttention {
     pub(crate) fn verify(
         &self,
         qkv: &Q35Buf<u16>,
-        plan: &VerificationAttention<'_, '_>,
+        plan: &VerificationPlan<'_, '_>,
         rope: &AttentionRope,
         cache: &mut AttentionCache,
         scratch: &mut AttentionScratch,
@@ -695,7 +818,13 @@ impl PagedAttention {
         } else {
             batch.context
         };
-        for &VerificationSpan { slot, offset, rows, .. } in plan.layout.spans() {
+        for (
+            index,
+            &VerificationSpan {
+                slot, offset, rows, ..
+            },
+        ) in plan.layout.spans().iter().enumerate()
+        {
             let query = AttentionQuery {
                 table: batch.table.as_ptr().wrapping_add(slot * batch.stride),
                 lengths: plan.lengths.as_ptr().wrapping_add(offset),
@@ -708,6 +837,30 @@ impl PagedAttention {
                 pipeline_context,
             };
             self.decode_queries(qkv, &query, rope, cache, scratch, stream)?;
+            if plan.layout.fork_rows != 0 {
+                let offset = offset + rows;
+                let lengths = plan.lengths.as_ptr().wrapping_add(offset);
+                // SAFETY: The primary wrote the shared prefix. Only the two
+                // private branch pages receive copies or appended KV.
+                let code = unsafe {
+                    qwen38_branch_copy_prefix(
+                        cache.data.as_mut_ptr().cast(),
+                        query.table,
+                        lengths,
+                        i32::try_from(cache.pages + 2 * index)?,
+                        stream.raw(),
+                    )
+                };
+                check_cuda(code, "copy the shared Qwen KV page into the fork")?;
+                let fork = AttentionQuery {
+                    table: plan.shadow.as_ptr().wrapping_add(index * batch.stride),
+                    lengths,
+                    offset,
+                    rows: plan.layout.fork_rows,
+                    ..query
+                };
+                self.decode_queries(qkv, &fork, rope, cache, scratch, stream)?;
+            }
         }
         Ok(())
     }

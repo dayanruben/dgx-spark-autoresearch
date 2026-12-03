@@ -1,5 +1,7 @@
 //! Stateful BF16 and FP32 Gated `DeltaNet` for NVIDIA Qwen3.8.
 
+use std::ops::Range;
+
 use anyhow::{Result, ensure};
 use ds_config::{hw, qwen35};
 
@@ -75,7 +77,7 @@ unsafe extern "C" {
         stream_state: bool,
         stream: Qwen35Stream,
     ) -> i32;
-    fn qwen38_gdn_verify(
+    fn qwen38_gdn_verify_fork(
         qkvz: *const u16,
         ba: *const u16,
         conv_weight: *const u16,
@@ -89,14 +91,18 @@ unsafe extern "C" {
         convolved: *mut u16,
         output: *mut u16,
         rows: i32,
+        ancestor_updates: *const f32,
+        ancestor_rows: *const i32,
         stream: Qwen35Stream,
     ) -> i32;
-    fn qwen38_gdn_commit(
+    fn qwen38_gdn_commit_path(
         updates: *const f32,
         history_snapshot: *const u16,
         state: *mut f32,
         history: *mut u16,
         accepted: i32,
+        shared: i32,
+        gap: i32,
         stream: Qwen35Stream,
     ) -> i32;
 }
@@ -285,33 +291,64 @@ impl GdnLayer {
         state: &GdnState,
         verified: &mut GdnVerification,
         scratch: &mut GdnScratch,
-        offset: usize,
+        source: GdnVerificationRows<'_>,
         stream: &Q35Stream,
     ) -> Result<()> {
-        let GdnPrefillInput { qkvz, ba, rows, slot } = *input;
+        let GdnPrefillInput {
+            qkvz,
+            ba,
+            rows,
+            slot,
+        } = *input;
+        let GdnVerificationRows { offset, fork } = source;
         let end = offset + rows;
         ensure!(
             (1..=MAX_ROWS).contains(&rows) && end <= scratch.rows && end <= verified.rows
                 && slot < state.rows && qkvz.len() >= end * QKVZ_WIDTH && ba.len() >= end * BA_WIDTH,
             "incompatible Gated DeltaNet verification inputs"
         );
+        let (history, ancestor_updates, ancestor_rows) = if let Some(fork) = fork {
+            ensure!(
+                fork.parent < offset && fork.request < fork.ancestors.len(),
+                "invalid GDN fork"
+            );
+            (
+                verified
+                    .history
+                    .as_ptr()
+                    .wrapping_add(fork.parent * HISTORY_ELEMENTS),
+                verified
+                    .updates
+                    .as_ptr()
+                    .wrapping_add(fork.parent * UPDATE_ELEMENTS),
+                fork.ancestors.as_ptr().wrapping_add(fork.request),
+            )
+        } else {
+            (
+                state.history.as_ptr().wrapping_add(slot * HISTORY_ELEMENTS),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
         // SAFETY: The source slot and chronological updates fit separate
         // allocations. Projection and scratch buffers cover the entire suffix.
         let code = unsafe {
-            qwen38_gdn_verify(
+            qwen38_gdn_verify_fork(
                 qkvz.as_ptr().wrapping_add(offset * QKVZ_WIDTH),
                 ba.as_ptr().wrapping_add(offset * BA_WIDTH),
                 self.conv.as_ptr(),
                 self.a_log.as_ptr(),
                 self.dt_bias.as_ptr(),
                 self.norm.as_ptr(),
-                state.history.as_ptr().wrapping_add(slot * HISTORY_ELEMENTS),
+                history,
                 state.recurrent.as_ptr().wrapping_add(slot * STATE_ELEMENTS),
                 verified.history.as_mut_ptr().wrapping_add(offset * HISTORY_ELEMENTS),
                 verified.updates.as_mut_ptr().wrapping_add(offset * UPDATE_ELEMENTS),
                 scratch.convolved.as_mut_ptr().wrapping_add(offset * CONV_WIDTH),
                 scratch.output.as_mut_ptr().wrapping_add(offset * qwen35::SSM_INNER_SIZE),
                 i32::try_from(rows)?,
+                ancestor_updates,
+                ancestor_rows,
                 stream.raw(),
             )
         };
@@ -579,6 +616,17 @@ pub(crate) struct GdnVerification {
     rows: usize,
 }
 
+pub(crate) struct GdnFork<'a> {
+    pub(crate) parent: usize,
+    pub(crate) request: usize,
+    pub(crate) ancestors: &'a Q35Buf<i32>,
+}
+
+pub(crate) struct GdnVerificationRows<'a> {
+    pub(crate) offset: usize,
+    pub(crate) fork: Option<GdnFork<'a>>,
+}
+
 impl GdnVerification {
     pub(crate) const fn bytes(rows: usize) -> usize {
         rows * (HISTORY_ELEMENTS * size_of::<u16>() + UPDATE_ELEMENTS * size_of::<f32>())
@@ -600,27 +648,37 @@ impl GdnVerification {
         &self,
         state: &mut GdnState,
         slot: usize,
-        offset: usize,
-        accepted: usize,
+        primary: Range<usize>,
+        fork: Range<usize>,
         stream: &Q35Stream,
     ) -> Result<()> {
+        let accepted = primary.len() + fork.len();
         ensure!(
             slot < state.rows
                 && (1..=MAX_ROWS).contains(&accepted)
-                && offset <= self.rows
-                && accepted <= self.rows - offset,
+                && !primary.is_empty()
+                && primary.end <= self.rows
+                && (fork.is_empty() || (fork.start >= primary.end && fork.end <= self.rows)),
             "invalid Gated DeltaNet verified prefix"
         );
-        let last = offset + accepted - 1;
+        let (last, gap) = if fork.is_empty() {
+            (primary.end - 1, 0)
+        } else {
+            (fork.end - 1, fork.start - primary.end)
+        };
         // SAFETY: The source rows and destination state are valid, disjoint
         // allocations ordered after verification on the model stream.
         let code = unsafe {
-            qwen38_gdn_commit(
-                self.updates.as_ptr().wrapping_add(offset * UPDATE_ELEMENTS),
+            qwen38_gdn_commit_path(
+                self.updates
+                    .as_ptr()
+                    .wrapping_add(primary.start * UPDATE_ELEMENTS),
                 self.history.as_ptr().wrapping_add(last * HISTORY_ELEMENTS),
                 state.recurrent.as_mut_ptr().wrapping_add(slot * STATE_ELEMENTS),
                 state.history.as_mut_ptr().wrapping_add(slot * HISTORY_ELEMENTS),
                 i32::try_from(accepted)?,
+                i32::try_from(primary.len())?,
+                i32::try_from(gap)?,
                 stream.raw(),
             )
         };

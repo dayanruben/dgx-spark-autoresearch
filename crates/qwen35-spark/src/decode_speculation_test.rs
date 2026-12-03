@@ -89,6 +89,8 @@ struct Trial {
     per_step_ms: Vec<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     accepted: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    chosen_ancestors: Vec<usize>,
 }
 
 impl Trial {
@@ -98,6 +100,7 @@ impl Trial {
             ttft_ms: start.elapsed().as_secs_f64() * 1_000.0,
             per_step_ms: Vec::new(),
             accepted: Vec::new(),
+            chosen_ancestors: Vec::new(),
         }
     }
 
@@ -148,6 +151,7 @@ fn run_draft(
         let chunks = std::slice::from_ref(&chunk);
         let scores = lane.score(model, chunks, &[anchor])?;
         let verified = scores[0].tokens();
+        trial.chosen_ancestors.push(lane.selected_ancestor());
         for &token in verified {
             trial.tokens.push(token);
             if trial.done(tokenizer) {
@@ -170,7 +174,12 @@ fn run_draft(
 #[ignore = "requires the idle fixed GB10 and the pinned QWEN38_CHAT_TOKEN_REFERENCE"]
 fn draft_generation_preserves_native_greedy_tokens() -> Result<()> {
     let tokens = coding_prompt()?;
-    compare_decoding(&tokens, 1)
+    let trial = compare_decoding(&tokens, 1)?;
+    ensure!(
+        trial.chosen_ancestors.iter().any(|&count| count != 0),
+        "the matched coding fixture never selected a fork"
+    );
+    Ok(())
 }
 
 #[test]
@@ -183,7 +192,8 @@ fn draft_generation_crosses_attention_overlap_limit() -> Result<()> {
         .context("coding fixture exceeds the overlap boundary")?;
     let mut tokens: Vec<_> = fixture.iter().copied().cycle().take(padding).collect();
     tokens.extend_from_slice(&fixture);
-    compare_decoding(&tokens, 2)
+    compare_decoding(&tokens, 2)?;
+    Ok(())
 }
 
 fn coding_prompt() -> Result<Vec<u32>> {
@@ -198,7 +208,7 @@ fn coding_prompt() -> Result<Vec<u32>> {
     Ok(case.ids)
 }
 
-fn compare_decoding(tokens: &[u32], expected_graphs: usize) -> Result<()> {
+fn compare_decoding(tokens: &[u32], expected_graphs: usize) -> Result<Trial> {
     std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
     let checkpoint = ds_config::require_qwen38_nvfp4()?;
     let tokenizer = Qwen35Tokenizer::from_hf_checkpoint(&checkpoint)?;
@@ -270,7 +280,10 @@ fn compare_decoding(tokens: &[u32], expected_graphs: usize) -> Result<()> {
         control.tokens == speculative.tokens,
         "speculative generation differs at {mismatch:?}"
     );
-    ensure!(graphs == expected_graphs, "expected {expected_graphs} graphs, captured {graphs}");
+    ensure!(
+        graphs == expected_graphs,
+        "expected {expected_graphs} graphs, captured {graphs}"
+    );
     eprintln!("{receipt}");
-    Ok(())
+    Ok(speculative)
 }

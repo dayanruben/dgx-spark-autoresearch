@@ -76,12 +76,14 @@ __global__ void convolve(
     history[2 * ConvWidth] = x;
 }
 
+template<bool Forked>
 __global__ void convolve_verification(
     const __nv_bfloat16* __restrict__ qkvz, const __nv_bfloat16* __restrict__ weights,
     const __nv_bfloat16* __restrict__ initial, __nv_bfloat16* __restrict__ snapshots,
-    __nv_bfloat16* __restrict__ convolved) {
+    __nv_bfloat16* __restrict__ convolved, const int* ancestor_rows) {
     const int row = blockIdx.y;
     const int channel = blockIdx.x * Threads + threadIdx.x;
+    if constexpr (Forked) initial += (*ancestor_rows - 1) * History * ConvWidth;
     __nv_bfloat16 history[History + 1];
 #pragma unroll
     for (int tap = 0; tap <= History; ++tap) {
@@ -152,7 +154,7 @@ __device__ __forceinline__ float advance_state(
     return delta;
 }
 
-template <bool StreamState, bool Indexed, bool Chronological = false>
+template <bool StreamState, bool Indexed, bool Chronological = false, bool Forked = false>
 __global__ void __launch_bounds__(Threads) recurrent_update(
     const __nv_bfloat16* __restrict__ convolved,
     const __nv_bfloat16* __restrict__ qkvz,
@@ -165,7 +167,8 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
     const int32_t* __restrict__ slots,
     const float* __restrict__ previous,
     RecurrentUpdate* __restrict__ updates,
-    int rows) {
+    int rows, const RecurrentUpdate* __restrict__ ancestor_updates,
+    const int* ancestor_rows) {
     constexpr int WarpWidth = 32;
     constexpr int ValuesPerBlock = Threads / WarpWidth;
     constexpr int NormElements = HeadWidth / WarpWidth;
@@ -188,6 +191,19 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
         for (int tile = 0; tile < Tiles; ++tile) {
             const int col = tid / WarpWidth + tile * ValuesPerBlock;
             rolling[tile] = load_state(reinterpret_cast<const float4*>(initial + col * HeadWidth) + lane);
+        }
+        if constexpr (Forked) {
+            const int shared = *ancestor_rows;
+            for (int step = 0; step < shared; ++step) {
+                const auto& update = ancestor_updates[step * ValueHeads + head];
+                const float4 key = reinterpret_cast<const float4*>(update.key)[lane];
+#pragma unroll
+                for (int tile = 0; tile < Tiles; ++tile) {
+                    const int col = tid / WarpWidth + tile * ValuesPerBlock;
+                    decay_state(rolling[tile], update.decay);
+                    apply_delta(rolling[tile], key, update.delta[col]);
+                }
+            }
         }
     }
 
@@ -298,7 +314,7 @@ static_assert(CommitHistoryWords % Threads == 0);
 
 __global__ void __launch_bounds__(Threads) commit_verified_recurrence(
     const RecurrentUpdate* __restrict__ updates, const uint4* __restrict__ history_snapshot,
-    float* __restrict__ state, uint4* __restrict__ history, int accepted) {
+    float* __restrict__ state, uint4* __restrict__ history, int accepted, int shared, int gap) {
     if (blockIdx.x >= CommitStateBlocks) {
         const int word = (blockIdx.x - CommitStateBlocks) * Threads + threadIdx.x;
         history[word] = history_snapshot[word];
@@ -316,7 +332,8 @@ __global__ void __launch_bounds__(Threads) commit_verified_recurrence(
 #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile) rolling[tile] = load_state(dst + tile * TileStride);
     for (int step = 0; step < accepted; ++step) {
-        const auto& update = updates[step * ValueHeads + head];
+        const int row = step + (step >= shared ? gap : 0);
+        const auto& update = updates[row * ValueHeads + head];
         const float4 key = reinterpret_cast<const float4*>(update.key)[lane];
 #pragma unroll
         for (int tile = 0; tile < Tiles; ++tile) {
@@ -537,10 +554,12 @@ static int launch_decode(
     const dim3 grid(ValueHeads, rows);
     if (stream_state) {
         recurrent_update<true, Indexed><<<grid, Threads, 0, s>>>(
-            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, nullptr, 1);
+            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, nullptr,
+            1, nullptr, nullptr);
     } else {
         recurrent_update<false, Indexed><<<grid, Threads, 0, s>>>(
-            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, nullptr, 1);
+            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, nullptr,
+            1, nullptr, nullptr);
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -567,32 +586,64 @@ extern "C" int qwen38_gdn_decode_indexed(
         histories, states, convolved, output, slots, rows, stream_state, stream);
 }
 
+extern "C" int qwen38_gdn_verify_fork(
+    const __nv_bfloat16* qkvz, const __nv_bfloat16* ba, const __nv_bfloat16* conv_weights,
+    const float* a_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* norm_weight,
+    const __nv_bfloat16* initial_history, const float* initial_state,
+    __nv_bfloat16* history_snapshots, float* updates,
+    __nv_bfloat16* convolved, __nv_bfloat16* output, int rows,
+    const float* ancestor_updates, const int* ancestor_rows, void* stream) {
+    if (rows < 1 || rows > MaxRows) return cudaErrorInvalidValue;
+    auto s = static_cast<cudaStream_t>(stream);
+    if (ancestor_rows) {
+        convolve_verification<true><<<dim3(ConvWidth / Threads, rows), Threads, 0, s>>>(
+            qkvz, conv_weights, initial_history, history_snapshots, convolved, ancestor_rows);
+    } else {
+        convolve_verification<false><<<dim3(ConvWidth / Threads, rows), Threads, 0, s>>>(
+            qkvz, conv_weights, initial_history, history_snapshots, convolved, nullptr);
+    }
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    if (ancestor_rows) {
+        recurrent_update<true, false, true, true><<<ValueHeads, Threads, 0, s>>>(
+            convolved, qkvz, ba, a_log, dt_bias, norm_weight, nullptr, output,
+            nullptr, initial_state, reinterpret_cast<RecurrentUpdate*>(updates), rows,
+            reinterpret_cast<const RecurrentUpdate*>(ancestor_updates), ancestor_rows);
+    } else {
+        recurrent_update<true, false, true><<<ValueHeads, Threads, 0, s>>>(
+            convolved, qkvz, ba, a_log, dt_bias, norm_weight, nullptr, output,
+            nullptr, initial_state, reinterpret_cast<RecurrentUpdate*>(updates), rows, nullptr, nullptr);
+    }
+    return cudaGetLastError();
+}
+
 extern "C" int qwen38_gdn_verify(
     const __nv_bfloat16* qkvz, const __nv_bfloat16* ba, const __nv_bfloat16* conv_weights,
     const float* a_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* norm_weight,
     const __nv_bfloat16* initial_history, const float* initial_state,
     __nv_bfloat16* history_snapshots, float* updates,
     __nv_bfloat16* convolved, __nv_bfloat16* output, int rows, void* stream) {
-    if (rows < 1 || rows > MaxRows) return cudaErrorInvalidValue;
-    auto s = static_cast<cudaStream_t>(stream);
-    convolve_verification<<<dim3(ConvWidth / Threads, rows), Threads, 0, s>>>(
-        qkvz, conv_weights, initial_history, history_snapshots, convolved);
-    const auto status = cudaGetLastError();
-    if (status != cudaSuccess) return status;
-    recurrent_update<true, false, true><<<ValueHeads, Threads, 0, s>>>(
-        convolved, qkvz, ba, a_log, dt_bias, norm_weight, nullptr, output,
-        nullptr, initial_state, reinterpret_cast<RecurrentUpdate*>(updates), rows);
+    return qwen38_gdn_verify_fork(qkvz, ba, conv_weights, a_log, dt_bias, norm_weight,
+        initial_history, initial_state, history_snapshots, updates, convolved, output,
+        rows, nullptr, nullptr, stream);
+}
+
+extern "C" int qwen38_gdn_commit_path(
+    const float* updates, const __nv_bfloat16* history_snapshot,
+    float* state, __nv_bfloat16* history, int accepted, int shared, int gap, void* stream) {
+    if (accepted < 1 || accepted > MaxRows || shared < 1 || shared > accepted || gap < 0) {
+        return cudaErrorInvalidValue;
+    }
+    constexpr int Blocks = CommitStateBlocks + CommitHistoryWords / Threads;
+    commit_verified_recurrence<<<Blocks, Threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const RecurrentUpdate*>(updates),
+        reinterpret_cast<const uint4*>(history_snapshot), state,
+        reinterpret_cast<uint4*>(history), accepted, shared, gap);
     return cudaGetLastError();
 }
 
 extern "C" int qwen38_gdn_commit(
     const float* updates, const __nv_bfloat16* history_snapshot,
     float* state, __nv_bfloat16* history, int accepted, void* stream) {
-    if (accepted < 1 || accepted > MaxRows) return cudaErrorInvalidValue;
-    constexpr int Blocks = CommitStateBlocks + CommitHistoryWords / Threads;
-    commit_verified_recurrence<<<Blocks, Threads, 0, static_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<const RecurrentUpdate*>(updates),
-        reinterpret_cast<const uint4*>(history_snapshot), state,
-        reinterpret_cast<uint4*>(history), accepted);
-    return cudaGetLastError();
+    return qwen38_gdn_commit_path(updates, history_snapshot, state, history, accepted, accepted, 0, stream);
 }

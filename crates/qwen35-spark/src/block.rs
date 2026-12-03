@@ -12,13 +12,13 @@ use crate::{
     QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     attention::{
         AttentionBatch, AttentionCache, AttentionChunk, AttentionPrefillScratch, AttentionRope,
-        AttentionScratch, PagedAttention, QKV_WIDTH, VerificationAttention, VerificationLayout,
+        AttentionScratch, PagedAttention, QKV_WIDTH, VerificationPlan,
     },
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     fp8::Fp8Linear,
     gdn::{
-        BA_WIDTH, GdnLayer, GdnPrefillInput, GdnPrefillScratch, GdnScratch, GdnState, GdnStep,
-        GdnVerification, QKVZ_WIDTH,
+        BA_WIDTH, GdnFork, GdnLayer, GdnPrefillInput, GdnPrefillScratch, GdnScratch, GdnState,
+        GdnStep, GdnVerification, GdnVerificationRows, QKVZ_WIDTH,
     },
     nvfp4::{Nvfp4Mlp, Nvfp4MlpScratch, Qwen38Checkpoint},
 };
@@ -550,21 +550,49 @@ impl GdnBlock {
         state: &GdnState,
         verified: &mut GdnVerification,
         scratch: &mut GdnBlockScratch,
-        layout: &VerificationLayout<'_>,
+        plan: &VerificationPlan<'_, '_>,
         stream: &Q35Stream,
     ) -> Result<()> {
+        let layout = plan.layout;
         let shape = BlockRows::Verification(layout.rows);
         self.projections
             .prepare(activations, &mut scratch.input.projections, shape, stream)?;
         self.project_ba(&mut scratch.input, None, shape, stream)?;
-        for span in layout.spans() {
+        for (request, span) in layout.spans().iter().enumerate() {
             let input = GdnPrefillInput {
                 qkvz: &scratch.input.projections.qkv,
                 ba: &scratch.input.ba,
                 rows: span.rows,
                 slot: span.slot,
             };
-            self.recurrent.verify(&input, state, verified, &mut scratch.gdn, span.offset, stream)?;
+            let primary = GdnVerificationRows {
+                offset: span.offset,
+                fork: None,
+            };
+            self.recurrent
+                .verify(&input, state, verified, &mut scratch.gdn, primary, stream)?;
+            if layout.fork_rows != 0 {
+                let input = GdnPrefillInput {
+                    rows: layout.fork_rows,
+                    ..input
+                };
+                let alternate = GdnVerificationRows {
+                    offset: span.offset + span.rows,
+                    fork: Some(GdnFork {
+                        parent: span.offset,
+                        request,
+                        ancestors: plan.ancestors,
+                    }),
+                };
+                self.recurrent.verify(
+                    &input,
+                    state,
+                    verified,
+                    &mut scratch.gdn,
+                    alternate,
+                    stream,
+                )?;
+            }
         }
         self.projections.finish(
             scratch.gdn.output(),
@@ -795,7 +823,7 @@ impl FullAttentionBlock {
     pub(crate) fn verify(
         &self,
         activations: &mut DecodeActivations,
-        plan: &VerificationAttention<'_, '_>,
+        plan: &VerificationPlan<'_, '_>,
         rope: &AttentionRope,
         cache: &mut AttentionCache,
         scratch: &mut FullAttentionBlockScratch,
