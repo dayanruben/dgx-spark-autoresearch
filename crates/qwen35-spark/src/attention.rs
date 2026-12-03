@@ -26,7 +26,7 @@ pub const ATTENTION_WIDTH: usize = NUM_ATTENTION_HEADS * HEAD_DIM;
 pub const QKV_WIDTH: usize = 2 * (NUM_ATTENTION_HEADS + NUM_KEY_VALUE_HEADS) * HEAD_DIM;
 
 const MAX_ROWS: usize = 16;
-const MAX_PAGES: usize = MAX_ROWS * CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
+pub(crate) const MAX_PAGES: usize = MAX_ROWS * CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
 const MAX_SPLITS: usize = ds_config::hw::SM_COUNT / NUM_KEY_VALUE_HEADS;
 const SPLIT_TILE: usize = 256;
 
@@ -258,6 +258,19 @@ impl AttentionBatch {
     #[must_use]
     pub fn rows(&self) -> usize {
         self.ranges.len()
+    }
+
+    pub(crate) fn validate_arena(
+        &self,
+        rows: usize,
+        arena_pages: usize,
+        positions: usize,
+    ) -> Result<()> {
+        ensure!(
+            self.rows() == rows && self.arena_pages == arena_pages && self.context <= positions,
+            "attention table does not match the Qwen decode arena"
+        );
+        Ok(())
     }
 
     pub(crate) fn validate_buffers(

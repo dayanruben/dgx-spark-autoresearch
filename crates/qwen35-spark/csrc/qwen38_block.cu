@@ -1,6 +1,7 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cstdint>
 
 namespace {
 
@@ -11,6 +12,17 @@ constexpr int Warp = 32;
 constexpr int MeanThreads = 512;
 constexpr int MinBlockThreads = 128;
 constexpr int Vector = 4;
+
+__global__ void gather_embeddings(const uint4* __restrict__ table,
+                                  const uint32_t* __restrict__ tokens,
+                                  uint4* __restrict__ output) {
+    constexpr int units = Hidden * sizeof(__nv_bfloat16) / sizeof(uint4);
+    const int row = blockIdx.x;
+    const size_t source = static_cast<size_t>(tokens[row]) * units;
+    for (int unit = threadIdx.x; unit < units; unit += blockDim.x) {
+        output[row * units + unit] = table[source + unit];
+    }
+}
 
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
@@ -102,6 +114,14 @@ __global__ void gemma_rms_norm(
 }
 
 }  // namespace
+
+extern "C" int qwen38_embed(const void* table, const uint32_t* tokens, void* output,
+                            int rows, void* stream) {
+    if (rows < 1 || rows > MaxRows) return cudaErrorInvalidValue;
+    gather_embeddings<<<rows, MinBlockThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint4*>(table), tokens, static_cast<uint4*>(output));
+    return cudaGetLastError();
+}
 
 extern "C" int qwen38_gemma_norm(
     const __nv_bfloat16* input, __nv_bfloat16* residual, const __nv_bfloat16* weights,

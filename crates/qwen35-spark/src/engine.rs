@@ -42,8 +42,8 @@ const SMALL_PREFILL_Q8_MAX: usize = 64;
 const SAMPLE_TOP_K_CAP: usize = 64;
 const GIB: usize = 1024 * 1024 * 1024;
 const PREFIX_CACHE_BYTES: usize = 4 * GIB;
-const RUNTIME_HEADROOM_BYTES: usize = 8 * GIB;
-const SCRATCH_BUDGET_BYTES: usize = 2 * GIB;
+pub(crate) const RUNTIME_HEADROOM_BYTES: usize = 8 * GIB;
+pub(crate) const SCRATCH_BUDGET_BYTES: usize = 2 * GIB;
 
 fn slot_state_bytes(config: &Qwen35Config, context: usize) -> usize {
     let trunk_attention = config.trunk_layer_count / config.full_attention_interval;

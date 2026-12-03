@@ -1,5 +1,49 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 NVIDIA Qwen native token-to-logit decode cycle
+
+The Rust decoder loads the retained NVIDIA checkpoint, gathers BF16
+embeddings by token ID, advances the 48 recurrent and 16 full-attention
+layers, and applies the final normalization and NVFP4 vocabulary projection.
+Each layer keeps its own state and uses the shared projection scratch.
+Input token IDs and page lengths can change between CUDA graph launches
+while the batch layout and device buffer addresses stay fixed.
+
+The fixed GB10 used checkpoint `dbb8f445`, CUDA 13.0.88, and pinned NVIDIA
+Sync vLLM `0.30.1rc1.dev565+g8e58ac22a.d20261002`. A 12-position trace matched
+the hidden and residual tensors from every layer and all 2,979,840 BF16
+logits. A separate 24-position run started from checkpoint token IDs and
+matched all 5,959,680 logits in each of eager execution and CUDA graph
+replay, including the first 16-token page rollover. Reproduce the fixtures
+with `scripts/capture_qwen38_layer3.py --layers 64 --steps 24 --output DIR`.
+
+The timing comparison used the same token IDs, weights, FP8 cache and
+positions in both graphs. Each row replayed the same 24-position prompt
+with a private cache. Device buffers and graphs were warm, and timing
+started after staging the next IDs and positions. It ended when the
+vocabulary projection completed. The median uses 72 host-observed
+latencies from three repeated sequences after warm-up. Throughput is the
+row count divided by median step latency.
+
+| Rows | Native step (ms) | vLLM operator step (ms) | Native tok/s | vLLM operator tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 79.52 | 84.40 | 12.58 | 11.85 |
+| 4 | 85.91 | 90.81 | 46.56 | 44.05 |
+
+Median latency fell 5.8% at one row and 5.4% at four rows. Logits read
+after timing matched all 29,798,400 BF16 values from both cases. Long-prompt
+prefill, DFlash2, serving and the same-workload llama.cpp comparison remain
+open.
+
+Strict Clippy, 21 library tests and six real-weight test executables passed.
+The SM121a static audit compiled 274 kernels across 13 translation units.
+The reference and Rust receipts are `cycle-20261202-212551.json` and
+`cycle-20261202-212955.json` under
+`results/autoresearch-qwen38-full-decode-20261202/`. The directory also holds
+`comparison.json`, timing samples, the comparison harness, the static
+audit receipt `cycle-20261202-213737.json`, and the paired logit comparison
+receipt `cycle-20261202-213812.json`.
+
 ## 2026-12-02 NVIDIA Qwen paged full-attention decoder cycle
 
 The native layer uses BF16 queries and an E4M3 cache for NVIDIA Qwen3.8.

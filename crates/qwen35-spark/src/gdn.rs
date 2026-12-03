@@ -160,6 +160,10 @@ pub struct GdnState {
 }
 
 impl GdnState {
+    pub(crate) const fn bytes(rows: usize) -> usize {
+        rows * (HISTORY_ELEMENTS * size_of::<u16>() + STATE_ELEMENTS * size_of::<f32>())
+    }
+
     pub(crate) fn capacity(&self) -> usize {
         self.rows
     }

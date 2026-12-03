@@ -246,6 +246,20 @@ impl Qwen38Checkpoint {
         self.store.tensor_bytes(name)
     }
 
+    pub(crate) fn text_weight_bytes(&self) -> Result<usize> {
+        self.store
+            .iter_metas()
+            .filter(|tensor| {
+                tensor.name.starts_with("model.language_model.")
+                    || tensor.name.starts_with("lm_head.")
+            })
+            .try_fold(0usize, |total, tensor| {
+                total
+                    .checked_add(tensor.byte_len)
+                    .context("Qwen weight size overflow")
+            })
+    }
+
     pub(crate) fn bf16_tensor(&self, name: &str, shape: &[usize]) -> Result<&[u8]> {
         let tensor = self.tensor_meta(name, DType::BF16)?;
         ensure!(

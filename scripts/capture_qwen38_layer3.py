@@ -1,4 +1,4 @@
-"""Capture actual hidden states through the first Qwen full-attention layer."""
+"""Capture NVIDIA Qwen decoder fixtures from pinned vLLM operators."""
 import argparse
 import hashlib
 import json
@@ -12,6 +12,8 @@ from bench_qwen_nvfp4 import MODEL, UUID, load_projection as load_fp4
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--layers", type=int, choices=(4, 64), default=4)
+    parser.add_argument("--steps", type=int, default=24)
     options = parser.parse_args()
     require_spark()
     import torch
@@ -42,8 +44,8 @@ def main():
         "that covers an empty slice, negative values, and the upper bound, and explain how to handle overflow."
     )
     token_ids = tokens.apply_chat_template([{"role": "user", "content": message}], tokenize=True,
-                                             return_dict=False, add_generation_prompt=True)[:24]
-    assert len(token_ids) == 24
+                                             return_dict=False, add_generation_prompt=True)[:options.steps]
+    assert 1 <= options.steps and len(token_ids) == options.steps
     eps = model["rms_norm_eps"]
     q_heads, kv_heads, dim = model["num_attention_heads"], model["num_key_value_heads"], model["head_dim"]
     g_heads, g_dim = model["linear_num_value_heads"], model["linear_key_head_dim"]
@@ -54,6 +56,7 @@ def main():
     ones = torch.ones(1, dtype=torch.float32, device="cuda")
     slot = torch.ones(1, dtype=torch.int32, device="cuda")
     seqlens = torch.arange(2, dtype=torch.int32, device="cuda")
+    workspace = torch.zeros(64 * 1024**2, dtype=torch.uint8, device="cuda")
 
     def weight(name, token=None):
         with safe_open(MODEL / index[name], framework="pt", device="cpu") as shard:
@@ -90,7 +93,7 @@ def main():
         )
         feed_out = project4(*down)
 
-        if layer < 3:
+        if (layer + 1) % 4:
             prefix = f"{name}.linear_attn"
             qkvz = project8(prefix, ("in_proj_qkv", "in_proj_z"))
             out_proj = project8(prefix, ("out_proj",))
@@ -127,7 +130,6 @@ def main():
             pages = (len(token_ids) + page - 1) // page
             kv = torch.zeros((pages + 1, kv_heads, page, 2 * dim), device="cuda", dtype=fp8)
             k_cache, v_cache = kv.split(dim, dim=-1)
-            workspace = torch.zeros(64 * 1024**2, dtype=torch.uint8, device="cuda")
 
             def attend(x, step):
                 h = project(x)
@@ -169,7 +171,10 @@ def main():
 
     config = VllmConfig(compilation_config=CompilationConfig(mode=0, custom_ops=['all']))
     with set_current_vllm_config(config):
-        layers = [block(i) for i in range(4)]
+        layers = [block(i) for i in range(options.layers)]
+        if options.layers == 64:
+            head = project4(*load_fp4(index, "lm_head"))
+            final_norm = weight("model.language_model.norm.weight").float() + 1
     written = []
 
     def dump(value, filename):
@@ -186,20 +191,24 @@ def main():
         for idx, layer in enumerate(layers):
             old_h, old_r = h, r
             h, r, stages = layer(h, r, step)
-            if idx < 3:
+            if options.layers == 64 or idx < 3:
                 prefix.update({f"layer{idx}_hidden": h, f"layer{idx}_residual": r})
-            if idx == 3:
+            if options.layers == 4 and idx == 3:
                 stages.update(
                     embedding=embedding, input_hidden=old_h, input_residual=old_r, summed=h + r,
                 )
                 stages.update(prefix)
-                written.append(dict(token=token, position=step,
-                                    tensors={name: dump(value, f"t{step}-{name}.bin") for name, value in stages.items()}))
+        if options.layers == 64:
+            normalized, _ = add_rms(h, r, final_norm, eps)
+            stages = dict(embedding=embedding, normalized=normalized, logits=head(normalized), **prefix)
+        tensors = {name: dump(value, f"t{step}-{name}.bin") for name, value in stages.items()}
+        written.append(dict(token=token, position=step, tensors=tensors))
     (out / "manifest.json").write_text(json.dumps(dict(
         checkpoint=MODEL.resolve().name, vllm=vllm.__version__, gpu=UUID,
-        layer=3, prefixes=written, attention="FlashInfer XQA, BF16 query and E4M3 KV, 16-token pages",
+        layer=options.layers - 1, prefixes=written,
+        attention="FlashInfer XQA, BF16 query and E4M3 KV, 16-token pages",
     ), indent=2) + "\n")
-    print(f"Captured {len(written)} positions through the first full-attention layer", flush=True)
+    print(f"Captured {len(written)} positions through {options.layers} layers", flush=True)
 
 if __name__ == "__main__":
     main()

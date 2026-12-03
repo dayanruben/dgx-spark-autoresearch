@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use ds_config::qwen35::{HIDDEN_SIZE, SSM_INNER_SIZE, SSM_TIME_STEP_RANK};
+use ds_config::qwen35::{HIDDEN_SIZE, SSM_INNER_SIZE, SSM_TIME_STEP_RANK, VOCAB_SIZE};
 
 use crate::{
     attention::{
@@ -18,9 +18,16 @@ use crate::{
     nvfp4::{Nvfp4Mlp, Nvfp4MlpScratch, Qwen38Checkpoint},
 };
 
-const MAX_ROWS: usize = 16;
+pub(crate) const MAX_ROWS: usize = 16;
 
 unsafe extern "C" {
+    fn qwen38_embed(
+        table: *const u16,
+        tokens: *const u32,
+        output: *mut u16,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
     fn qwen38_gemma_norm(
         input: *const u16,
         residual: *mut u16,
@@ -105,6 +112,62 @@ impl DecodeActivations {
         );
         self.residual
             .copy_from_device(embeddings, rows * HIDDEN_SIZE, stream)
+    }
+
+    pub(crate) fn begin_tokens(
+        &mut self,
+        embeddings: &Q35Buf<u16>,
+        ids: &Q35Buf<u32>,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(
+            embeddings.len() == VOCAB_SIZE * HIDDEN_SIZE
+                && (1..=MAX_ROWS).contains(&rows)
+                && ids.len() >= rows
+                && self.residual.len() >= rows * HIDDEN_SIZE,
+            "invalid Qwen token embedding geometry"
+        );
+        // SAFETY: The decoder uploads only validated IDs. The table and destination
+        // span the complete vector loads for each selected row.
+        let code = unsafe {
+            qwen38_embed(
+                embeddings.as_ptr(),
+                ids.as_ptr(),
+                self.residual.as_mut_ptr(),
+                i32::try_from(rows)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "gather NVIDIA Qwen token embeddings")
+    }
+
+    pub(crate) fn normalize_final(
+        &mut self,
+        weights: &Q35Buf<u16>,
+        output: &mut Q35Buf<u16>,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(
+            (1..=MAX_ROWS).contains(&rows)
+                && self.hidden.len() >= rows * HIDDEN_SIZE
+                && output.len() >= rows * HIDDEN_SIZE
+                && weights.len() == HIDDEN_SIZE,
+            "invalid Qwen final normalization geometry"
+        );
+        // SAFETY: The activation, weights and normalized output all fit these rows.
+        let code = unsafe {
+            qwen38_gemma_norm(
+                self.hidden.as_ptr(),
+                self.residual.as_mut_ptr(),
+                weights.as_ptr(),
+                output.as_mut_ptr(),
+                i32::try_from(rows)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "normalize NVIDIA Qwen output before logits")
     }
 
     /// Latest feed-forward output, used as the next block's hidden input.
