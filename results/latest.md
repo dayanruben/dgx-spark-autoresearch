@@ -12,50 +12,67 @@ target's KV pages and recurrent state.
 
 The matched three-turn HTTP coding workload used four admitted slots, 262,144
 positions per slot, greedy generation with seed 42, and at most 96 output
-tokens per turn. Both engines used target snapshot
+tokens per turn. The engines used target snapshot
 `dbb8f445b3145f8a4c18ddc769f032d57d32867c`, draft snapshot
-`50307d4c4cde6860d4eee73e2547cd786fe8e8a4`, and E4M3 KV on the fixed GB10.
-All 15 request digests and input token counts matched pinned vLLM. The
-three one-stream output digests matched the native packed baseline. The vLLM
-output digests differed. Cross-engine output parity remains open.
+`50307d4c4cde6860d4eee73e2547cd786fe8e8a4`, and E4M3 target KV on the fixed
+GB10. The clean signed revision `f3d1e171318d151046192032c393b12dbabeac4e`
+matched all 15 request digests and prompt counts against both providers and
+all 15 completion digests against the native packed baseline. vLLM and
+llama.cpp emitted different completions.
 
 | Deployment | Streams | End-to-end tok/s | Cold TTFT | Warm TTFT | Cold decode tok/s per stream | Cold SSE gap p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Native packed | 1 | 10.08 | 3.39 s | 0.44 s | 12.47 | 80.8 ms |
-| Native DFlash2 | 1 | 18.21 | 3.50 s | 0.45 s | 32.93 | 116.9 ms |
+| Native DFlash2 | 1 | 18.21 | 3.49 s | 0.45 s | 32.88 | 117.0 ms |
 | NVIDIA Sync vLLM DFlash2 | 1 | 14.30 | 6.78 s | 1.41 s | 44.20 | 122.9 ms |
+| llama.cpp DFlash2, BF16 draft KV | 1 | 12.98 | 8.87 s | 0.50 s | 31.24 | 133.6 ms |
 | Native packed | 4 | 30.60 | 4.23 s | 0.92 s | 10.04 | 91.8 ms |
-| Native DFlash2 | 4 | 30.19 | 4.28 s | 0.74 s | 9.87 | 93.3 ms |
+| Native DFlash2 | 4 | 30.07 | 4.29 s | 0.94 s | 9.85 | 93.5 ms |
 | NVIDIA Sync vLLM DFlash2 | 4 | 27.67 | 13.25 s | 1.51 s | 34.88 | 158.4 ms |
+| llama.cpp DFlash2, BF16 draft KV | 4 | 22.22 | 24.37 s | 1.77 s | 19.31 | 179.6 ms |
 
 Aggregate throughput includes all three turns. Decode and SSE gap columns
 use the median first-turn per-stream measurements. One SSE event can contain
 several tokens. The four-stream native trial reused 8,192 tokens in three
-first-turn requests. Stream throughput ranged from 7.56 to 7.75 tok/s in that
-trial and 6.82 to 7.13 tok/s in the pinned vLLM run.
+first-turn requests. Stream throughput ranged from 7.55 to 7.68 tok/s in the
+native replay, 6.82 to 7.13 tok/s in vLLM, and 5.43 to 5.83 tok/s in llama.cpp.
+On the second one-stream turn, llama.cpp decoded at 42.68 tok/s and the
+native engine at 31.65 tok/s.
+
+The llama.cpp baseline built revision `ee4671584cbb7da8a281e7ee846c61083fb63f58`
+for `sm_121a`. Its converter repacked the same NVIDIA snapshots into temporary
+GGUF files and retained the target's NVFP4 and FP8 weights. The server rejected
+E4M3 draft KV for its DFlash architecture. The completed run used BF16 draft KV,
+the same eight-proposal size, E4M3 target KV, and 262,144 positions per slot.
+llama.cpp reused no prompt tokens during the four first-turn requests. The
+two temporary GGUF copies were removed after the benchmark.
 
 The in-process real-weight test emitted the identical 96 tokens as native
 serial decoding after a 9,122-token prompt. Speculation reduced post-first-token
-time from 7.77 s to 2.95 s. The target accepted 71 draft tokens across 25
+time from 7.78 s to 2.96 s. The target matched 71 draft tokens across 25
 rounds. A separate pinned vLLM trace replay matched the isolated candidate
 selector on all 32 proposals and the native full draft on 24 of 32. The
 remaining round followed a complete rejection of the previous draft block.
 The split attention contraction reduced first-layer BF16 mean absolute error
 to at most 0.000020 across the four trace rounds. Reordering the tensor-core
-fragments reproduced the same proposal IDs and was discarded. `DFlash2` CUDA
-graph draft-only round medians were 17.6–17.9 ms, including the ID readback.
+fragments reproduced the same proposal IDs and was discarded. Draft-only CUDA
+graph round medians were 17.6–17.9 ms, including the ID readback. The split
+attention kernel used 70 registers per thread and 22,256 bytes of shared memory
+per block. The draft kernels had zero compiler spills. Active warps, stall
+counters, and achieved bandwidth require GPU profiling access. On this Spark,
+`RmProfilingAdminOnly` is enabled.
 
 Streaming and non-streaming Responses, function calls, and over-context
 rejection passed the HTTP smoke probe. The scheduler model checked 3,023
 states and caught the relaxed speculative context bound mutation. The live
 Rust conformance trace exercised a multi-token commit. The model loads with
-262,144 positions per slot. End-to-end generation at that context length and
-the same-checkpoint llama.cpp comparison are pending.
+262,144 positions per slot. Generation quality at that length remains open.
 
-Raw receipts are in `results/autoresearch-qwen38-dflash2-20261203/`. The
-first matched HTTP run is `cycle-20261203-030018.json`, the paired native
-test is `cycle-20261203-025935.json`, and the pinned proposal trace is
-`cycle-20261203-022703.json`.
+Raw receipts are in `results/autoresearch-qwen38-dflash2-20261203/`. The clean
+native replay is `verified-f3d1e17/cycle-20261203-030855.json`, the paired native
+test is `verified-f3d1e17/cycle-20261203-030807.json`, and the pinned proposal
+trace capture is `cycle-20261203-022703.json`. The llama.cpp comparison is
+`llama-ee467158/cycle-20261203-031501.json`.
 
 ## 2026-12-03 NVIDIA Qwen speculative target verification
 
