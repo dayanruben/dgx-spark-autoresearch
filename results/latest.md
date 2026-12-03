@@ -1,5 +1,44 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 One-round recurrent writeback for a single client
+
+The trial applied the existing chronological recurrent verifier
+to a stable one-request draft batch. It committed attention
+immediately and carried the accepted recurrent path into the
+next speculative round. The control used a separate recurrent
+commit. Both settings used the same build, NVIDIA Qwen `dbb8f445`,
+DFlash2 `50307d4c`, E4M3 KV, and six 262,144-token slots. Each
+replay had three turns, a 96-token cap, temperature zero and seed 42.
+
+Two opposite-order pairs at 9,122 initial tokens matched all six
+native completions. The trial used 66 fused rounds and one explicit
+flush per process. Aggregate throughput was 22.11 tok/s in both
+arms. Cold decode moved from 40.95 to 41.04 tok/s, and warm decode
+from 28.43 to 28.48. Warm median first-token latency moved from
+123 to 126 ms. The pinned vLLM replay reached 44.20 cold and 31.04
+warm decode tok/s, while llama.cpp reached 31.24 cold and 28.98
+warm on matched requests. Native and provider continuations differ.
+The build receipt is `cycle-20261203-203616.json`. The short replay
+receipts span `cycle-20261203-203652.json` through
+`cycle-20261203-203807.json`.
+
+Two opposite-order pairs at 18,207 initial tokens matched another
+six completions. The trial fused 61 rounds and used one explicit
+flush per process. Aggregate throughput rounded to 15.92 tok/s
+in both arms. Cold decode moved from 39.45 to 39.46 tok/s and
+warm decode from 33.04 to 33.08. The pinned vLLM replay reached
+43.05 cold and 28.92 warm decode tok/s. The long replay receipts
+span `cycle-20261203-203833.json` through
+`cycle-20261203-203959.json`.
+
+The single-client path stays experimental. Both prompt lengths
+showed nearly flat serving throughput. The patch, binary hash,
+replays and receipts are under
+`shortlist-study/packed-verifier-stack/two-round-writeback/stable-journal-roles/single-stream/`
+in the resident-admission results directory. After the experiments,
+the GB10 had no compute processes and 122,753,696 KiB of available
+unified memory.
+
 ## 2026-12-03 Reusing verifier graphs across journal rotations
 
 The two-round verifier can capture a separate CUDA graph for each
