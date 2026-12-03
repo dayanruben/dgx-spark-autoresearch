@@ -1,5 +1,80 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Concurrent DFlash2 decoding
+
+Signed revision `5bf036a177c264bc839a48137dfd5f73b56af7d1` shares the draft
+and target projections across up to four ready greedy requests. Each request
+has its own draft window, causal target suffix, and recurrent state snapshots.
+The one-token fallback uses the verifier's per-row arithmetic. An earlier
+trial reused the standard packed fallback and matched only 5 of 12 concurrent
+completions against independent serial decoding. Matching the fallback's
+arithmetic restored all 12 completion digests and token counts.
+
+The HTTP coding replay uses three turns per stream, four slots with 262,144
+positions each, 2,048-token prefill chunks, greedy sampling with seed 42, and
+up to 96 output tokens per turn. The NVIDIA target snapshot is
+`dbb8f445b3145f8a4c18ddc769f032d57d32867c` with E4M3 target KV. The draft
+snapshot is `50307d4c4cde6860d4eee73e2547cd786fe8e8a4`, with BF16 draft
+weights and an E4M3 draft window in the native run. The comparison matches all
+15 request digests and prompt lengths. vLLM and llama.cpp produced different
+completions. The first two turns used the full 96-token allowance in every
+run, and the last turn stopped at different output lengths.
+
+| Deployment | Streams | End-to-end tok/s | Cold TTFT | Warm TTFT | Cold decode tok/s per stream | Cold SSE gap p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous native DFlash2 | 1 | 18.21 | 3.49 s | 0.45 s | 32.88 | 117.0 ms |
+| Batched native DFlash2 | 1 | 18.18 | 3.49 s | 0.45 s | 32.82 | 117.3 ms |
+| NVIDIA Sync vLLM DFlash2 | 1 | 14.30 | 6.78 s | 1.41 s | 44.20 | 122.9 ms |
+| llama.cpp DFlash2, BF16 draft KV | 1 | 12.98 | 8.87 s | 0.50 s | 31.24 | 133.6 ms |
+| Previous native DFlash2 | 4 | 30.07 | 4.29 s | 0.94 s | 9.85 | 93.5 ms |
+| Batched native DFlash2 | 4 | 45.44 | 4.31 s | 0.62 s | 18.56 | 179.2 ms |
+| NVIDIA Sync vLLM DFlash2 | 4 | 27.67 | 13.25 s | 1.51 s | 34.88 | 158.4 ms |
+| llama.cpp DFlash2, BF16 draft KV | 4 | 22.22 | 24.37 s | 1.77 s | 19.31 | 179.6 ms |
+
+End-to-end throughput includes prefill and all three turns. Cold decode and
+SSE gap are the medians across first-turn streams. A speculative replay can
+emit multiple tokens together. Four-stream end-to-end throughput improved
+51% over the previous native run and 64% over vLLM. Median cold per-stream
+decode and four-stream first-turn SSE gaps still favor vLLM. The full native
+arena had 53.2 GiB of available unified memory after load. Generation quality
+at the full context remains unverified.
+
+On the previous signed build, Nsight Systems measured a 113.35 ms median
+single-stream speculative GPU graph. Draft work occupied 18.11 ms and target
+verification 95.21 ms. FP8 and NVFP4 projections together accounted for
+81.53 ms. Recurrent-state copies after the graph occupied 1.56 ms. The
+packed target scored 18 rows in 109.40 ms versus 190.20 ms independently, and
+36 rows in 140.34 ms versus 379.38 ms independently. All 8,939,520 four-slot
+BF16 logits matched. After retaining 0, 1, 6, and 9 inputs in separate
+slots, all 993,280 continuation logits also matched. An FP8 tile covering
+all 36 rows in one CTA row group kept parity and yielded 140.10 ms in a
+separate trial. Replay time stayed within run-to-run variation.
+
+The draft graph took 19.96 ms for four requests versus 72.98 ms for four
+independent proposals. Packing reproduced 27 of 32 proposal IDs in the
+isolated four-slot fixture. Changing one anchor changed its proposal sequence
+and left the other three sequences identical. Target verification preserved
+the final greedy output in the paired 96-token test. The signed four-stream
+HTTP replay matched all 12 serial completions and exercised 47 full batches.
+The pinned vLLM draft trace matched 24 of 32 native proposals and remains
+open on the round after a complete rejection. The isolated selector scored
+32 of 32 with the reference inputs.
+
+Strict Clippy, 24 Rust unit tests, 25 formal specifications, 30 expected
+mutations, and the real-weight verification and isolation tests passed.
+The HTTP smoke probe covered Responses, streaming, functions, and
+over-context rejection. The draft convolution and candidate selector used
+20 and 40 registers per thread, respectively, with zero compiler spills.
+Active-warps, stall, and achieved-bandwidth counters remain unmeasured with
+the Spark's profiling access setting.
+
+Raw receipts are in `results/autoresearch-qwen38-decode-20261203/`. The signed
+run is under `verified-5bf036a/`, including the HTTP benchmark receipt
+`cycle-20261203-035905.json`, the real-weight tests
+`cycle-20261203-035820.json`, the pinned draft comparison
+`cycle-20261203-035843.json`, and the independent HTTP replay
+`cycle-20261203-035949.json`.
+
 ## 2026-12-03 Native DFlash2 HTTP serving
 
 `qwen35-spark serve --nvfp4 --dflash2` uses the five-layer BF16 draft already
