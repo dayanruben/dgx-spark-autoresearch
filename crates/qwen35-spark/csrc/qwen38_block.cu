@@ -8,9 +8,9 @@ constexpr int Hidden = 5120;
 constexpr int BaWidth = 96;
 constexpr int MaxRows = 16;
 constexpr int Warp = 32;
-constexpr int Threads = 256;
-constexpr int Elements = Hidden / Threads;
-static_assert(Hidden % Threads == 0);
+constexpr int MeanThreads = 512;
+constexpr int MinBlockThreads = 128;
+constexpr int Vector = 4;
 
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
@@ -21,45 +21,83 @@ __device__ __forceinline__ float warp_sum(float value) {
 }
 
 template <bool AddResidual>
+__device__ __forceinline__ float activation(
+    const __nv_bfloat16* input, const __nv_bfloat16* residual, int index) {
+    float x = __bfloat162float(input[index]);
+    if constexpr (AddResidual) x += __bfloat162float(residual[index]);
+    return x;
+}
+
+template <bool AddResidual>
 __global__ void gemma_rms_norm(
     const __nv_bfloat16* __restrict__ input,
     __nv_bfloat16* __restrict__ residual,
     const __nv_bfloat16* __restrict__ weights,
-    __nv_bfloat16* __restrict__ output) {
-    const int offset = blockIdx.x * Hidden + threadIdx.x;
-    const int lane = threadIdx.x % Warp;
-    const int warp = threadIdx.x / Warp;
-    __shared__ float partial[Warp];
-    float values[Elements];
-    float square = 0.0f;
-#pragma unroll
-    for (int i = 0; i < Elements; ++i) {
-        const int index = offset + i * Threads;
-        float x = __bfloat162float(input[index]);
+    __nv_bfloat16* __restrict__ output, int width) {
+    const int row = blockIdx.x * Hidden;
+    const int tid = threadIdx.x;
+    __shared__ float partial[MeanThreads];
+    __shared__ float4 values[Hidden / Vector];
+    // Stage the unrounded sum once. The physical block can load and store
+    // with more threads than the logical reduction uses at larger batches.
+    for (int group = tid; group < Hidden / Vector; group += blockDim.x) {
+        const int i = row + group * Vector;
+        float4 v{
+            activation<AddResidual>(input, residual, i),
+            activation<AddResidual>(input, residual, i + 1),
+            activation<AddResidual>(input, residual, i + 2),
+            activation<AddResidual>(input, residual, i + 3),
+        };
         if constexpr (AddResidual) {
-            x += __bfloat162float(residual[index]);
-            residual[index] = __float2bfloat16_rn(x);
+            residual[i] = __float2bfloat16_rn(v.x);
+            residual[i + 1] = __float2bfloat16_rn(v.y);
+            residual[i + 2] = __float2bfloat16_rn(v.z);
+            residual[i + 3] = __float2bfloat16_rn(v.w);
         }
-        values[i] = x;
-        square += x * x;
+        values[group] = v;
     }
-    square = warp_sum(square);
-    if (lane == 0) partial[warp] = square;
     __syncthreads();
-    if (warp == 0) {
-        square = lane < Threads / Warp ? partial[lane] : 0.0f;
+    // Match the pinned FP32 mean's vector accumulators and reduction tree.
+    float square = 0.0f;
+    if (tid < width) {
+        float4 sums{};
+        for (int i = tid; i < Hidden / Vector; i += width) {
+            const float4 x = values[i];
+            sums.x += __fmul_rn(x.x, x.x);
+            sums.y += __fmul_rn(x.y, x.y);
+            sums.z += __fmul_rn(x.z, x.z);
+            sums.w += __fmul_rn(x.w, x.w);
+        }
+        square = ((sums.x + sums.y) + sums.z) + sums.w;
+        partial[tid] = square;
+    }
+    for (int stride = width / 2; stride >= Warp; stride /= 2) {
+        __syncthreads();
+        if (tid < stride) {
+            square += partial[tid + stride];
+            partial[tid] = square;
+        }
+    }
+    if (tid < Warp) {
         square = warp_sum(square);
-        if (lane == 0) partial[0] = rsqrtf(square / Hidden + 1e-6f);
+        if (tid == 0) {
+            const float mean = __fmul_rn(square, 1.0f / Hidden);
+            partial[0] = rsqrtf(mean + 1e-6f);
+        }
     }
     __syncthreads();
 
-    // Normalize the FP32 sum while persisting its separately rounded BF16 residual.
+    // Use the unrounded FP32 sum for normalization. The residual is BF16.
     const float scale = partial[0];
-#pragma unroll
-    for (int i = 0; i < Elements; ++i) {
-        const int col = threadIdx.x + i * Threads;
-        const float gamma = __bfloat162float(weights[col]) + 1.0f;
-        output[offset + i * Threads] = __float2bfloat16_rn((values[i] * scale) * gamma);
+    for (int group = tid; group < Hidden / Vector; group += blockDim.x) {
+        const int col = group * Vector;
+        const auto x = values[group];
+        const float stored[] = {x.x, x.y, x.z, x.w};
+        #pragma unroll
+        for (int i = 0; i < Vector; ++i) {
+            const float gamma = __bfloat162float(weights[col + i]) + 1.0f;
+            output[row + col + i] = __float2bfloat16_rn((stored[i] * scale) * gamma);
+        }
     }
 }
 
@@ -70,10 +108,12 @@ extern "C" int qwen38_gemma_norm(
     __nv_bfloat16* output, int rows, void* stream) {
     if (rows < 1 || rows > MaxRows) return static_cast<int>(cudaErrorInvalidValue);
     auto s = static_cast<cudaStream_t>(stream);
+    const int width = MeanThreads >> (31 - __builtin_clz(static_cast<unsigned>(rows)));
+    const int threads = width > MinBlockThreads ? width : MinBlockThreads;
     if (residual) {
-        gemma_rms_norm<true><<<rows, Threads, 0, s>>>(input, residual, weights, output);
+        gemma_rms_norm<true><<<rows, threads, 0, s>>>(input, residual, weights, output, width);
     } else {
-        gemma_rms_norm<false><<<rows, Threads, 0, s>>>(input, nullptr, weights, output);
+        gemma_rms_norm<false><<<rows, threads, 0, s>>>(input, nullptr, weights, output, width);
     }
     return static_cast<int>(cudaGetLastError());
 }

@@ -69,6 +69,12 @@ struct TextConfig {
     vocab_size: usize,
     num_hidden_layers: usize,
     max_position_embeddings: usize,
+    head_dim: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    attention_bias: bool,
+    attn_output_gate: bool,
+    rope_parameters: RotaryConfig,
     layer_types: Vec<String>,
     linear_conv_kernel_dim: usize,
     linear_key_head_dim: usize,
@@ -80,9 +86,19 @@ struct TextConfig {
 }
 
 #[derive(Deserialize)]
+struct RotaryConfig {
+    mrope_interleaved: bool,
+    mrope_section: [usize; 3],
+    partial_rotary_factor: f32,
+    rope_theta: f32,
+    rope_type: String,
+}
+
+#[derive(Deserialize)]
 struct QuantizationConfig {
     quant_algo: String,
     quant_method: String,
+    kv_cache_quant_algo: Option<String>,
 }
 
 /// Memory-mapped main checkpoint for NVIDIA Qwen3.8 27B on the Spark.
@@ -108,12 +124,23 @@ impl Qwen38Checkpoint {
             config.model_type == "qwen3_5"
                 && config.quantization_config.quant_method == "modelopt"
                 && config.quantization_config.quant_algo == "MIXED_PRECISION"
+                && config.quantization_config.kv_cache_quant_algo.is_none()
                 && text.dtype == "bfloat16"
                 && text.hidden_size == qwen35::HIDDEN_SIZE
                 && text.intermediate_size == qwen35::FFN_INTERMEDIATE_SIZE
                 && text.vocab_size == qwen35::VOCAB_SIZE
                 && text.num_hidden_layers == qwen35::NUM_TRUNK_LAYERS
                 && text.max_position_embeddings == qwen35::CONTEXT_LENGTH
+                && text.head_dim == qwen35::HEAD_DIM
+                && text.num_attention_heads == qwen35::NUM_ATTENTION_HEADS
+                && text.num_key_value_heads == qwen35::NUM_KEY_VALUE_HEADS
+                && !text.attention_bias
+                && text.attn_output_gate
+                && text.rope_parameters.mrope_interleaved
+                && text.rope_parameters.mrope_section == [11, 11, 10]
+                && text.rope_parameters.partial_rotary_factor.to_bits() == 0.25_f32.to_bits()
+                && text.rope_parameters.rope_theta.to_bits() == qwen35::ROPE_FREQ_BASE.to_bits()
+                && text.rope_parameters.rope_type == "default"
                 && text.linear_conv_kernel_dim == qwen35::SSM_CONV_KERNEL
                 && text.linear_key_head_dim == qwen35::SSM_STATE_SIZE
                 && text.linear_value_head_dim == qwen35::SSM_STATE_SIZE
@@ -141,6 +168,8 @@ impl Qwen38Checkpoint {
             checkpoint.attention_projections(layer)?;
             if text.layer_types[layer] == "linear_attention" {
                 checkpoint.gdn_weights(layer)?;
+            } else {
+                checkpoint.attention_norms(layer)?;
             }
             for (projection, n, k) in [
                 ("gate_proj", text.intermediate_size, text.hidden_size),

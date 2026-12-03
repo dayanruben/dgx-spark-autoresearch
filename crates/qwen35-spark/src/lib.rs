@@ -1,6 +1,7 @@
 //! Native SM 12.1 (`sm_121a`) Qwen3.5 inference engine and `OpenAI` HTTP/SSE server
 //! for NVIDIA DGX Spark (GB10).
 
+pub mod attention;
 pub mod block;
 pub mod cuda;
 pub mod engine;

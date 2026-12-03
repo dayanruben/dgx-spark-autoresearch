@@ -1,5 +1,87 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 NVIDIA Qwen paged full-attention decoder cycle
+
+The native layer uses BF16 queries and an E4M3 cache for NVIDIA Qwen3.8.
+It appends keys and values in 16-token pages, uses
+BF16 tensor cores for the query-key and value contractions, and fuses the
+BF16 output gate. The Rust block shares the existing FP8 projections, residual
+normalization, and NVFP4 feed-forward path with the recurrent block.
+
+The first composed replay found one BF16 normalization difference at token
+nine. It changed the recurrent state and reached the layer-zero output
+at token ten. The retained implementation matches the pinned FP32 mean's
+vectorized accumulation and batch-dependent reduction tree before BF16
+rounding. Shared-memory staging keeps the unrounded sums available for
+both passes. In the 16-row residual-normalization probe it reduced median
+latency from 30.91 µs to 5.82 µs, including the input residual copy. The
+corrected recurrent block matched its real-weight fixtures and remained
+5.7–7.9% faster than the pinned operator path at 1, 4, 9 and 16 rows.
+The 24-token replay through the first three recurrent layers and
+the first full-attention layer matched the final hidden and residual tensors
+bit for bit in eager execution and CUDA graph replay.
+[Pinned PyTorch reduction](https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/aten/src/ATen/native/cuda/Reduce.cuh)
+
+Both implementations used checkpoint `dbb8f445`, the fixed GB10, CUDA
+13.0.88 and about 110–117 GiB available before measurement. The reference
+composed the pinned NVIDIA Sync image's vLLM
+`0.30.1rc1.dev565+g8e58ac22a.d20261002` operators with FlashInfer XQA. Eight
+interleaved GPU-event samples timed warm 16-step CUDA graphs for the full
+block. Both paths used the same input BF16 activations, weights, cache bytes,
+position and context. The 24-token cases filled the cache from real checkpoint
+activations before timing replay at position 23. The longer cases used seeded
+synthetic cache bytes and real hidden inputs. The native timing includes
+restoring the input residual for each replay. The comparison excludes weight
+upload, tokenization, prefill, sampling and serving.
+
+| Rows | Context | Native block (µs) | vLLM operator block (µs) | Latency reduction |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 24 | 1,182.96 | 1,308.55 | 9.60% |
+| 4 | 24 | 1,190.29 | 1,306.27 | 8.88% |
+| 1 | 512 | 1,176.38 | 1,276.20 | 7.82% |
+| 4 | 2,048 | 1,260.49 | 1,382.17 | 8.80% |
+| 1 | 8,192 | 1,252.40 | 1,368.32 | 8.47% |
+| 4 | 8,192 | 1,547.76 | 1,644.85 | 5.90% |
+| 1 | 9,122 | 1,280.40 | 1,398.89 | 8.47% |
+| 4 | 9,122 | 1,551.58 | 1,644.76 | 5.67% |
+| 1 | 32,768 | 1,481.28 | 1,587.94 | 6.72% |
+| 4 | 32,768 | 2,502.04 | 2,490.24 | −0.47% |
+
+At 24 tokens, attention and its output gate took 3.32 µs for one row and
+4.01 µs for four rows, compared with 7.33 µs for XQA plus the same gate.
+The retained kernel overlaps key and value copies when the batch's KV
+footprint fits in GB10's L2 capacity. Two-stage prefetch used more shared
+memory and regressed cases above L2. The immediate copy path remains
+selected above that footprint. The 128-byte and 256-byte L2 prefetch
+hints showed no consistent gain in paired trials. XQA remains faster for attention alone at
+the longer measured contexts. The static audit covered 273 kernels across
+13 translation units. The attention tile kernels used 71–79 registers with
+zero spills. Hardware stall and bandwidth counters were unavailable.
+
+The real 24-token attention trace matched queries, keys, cache bytes,
+gate values, and raw and gated outputs through the first page transition.
+All complete block cases matched the BF16 hidden and residual outputs.
+At four rows and 8,192 tokens, one intermediate gated value differed by
+7.63e-6 without changing the output projection. The 17 synthetic
+attention cases through 262,144 tokens matched 233,471 of 233,472 BF16
+outputs, with a maximum absolute difference of 9.54e-7. Six extra ragged
+batches of 4, 9 and 16 rows matched all 356,352 attention outputs. The full native
+rotary table differs from the pinned Torch CPU table in 21 of 16,777,216
+BF16 values, with a maximum absolute difference of 0.00390625. These
+checks cover incremental text decode. Full-context prompt quality and
+same-checkpoint end-to-end serving performance remain open.
+
+Strict Clippy, 21 Rust library tests and all five real-weight test
+executables passed. The Rust receipt is `cycle-20261202-211413.json`, the
+attention and block timing receipts are `cycle-20261202-210851.json` and
+`cycle-20261202-211450.json`, and the static audit receipt is
+`cycle-20261202-211542.json`. The final block timings are in
+`complete-block-final.json`. These receipts and raw results are in
+`results/autoresearch-qwen38-layer3-20261202/`. Reproduce the fixtures
+with `scripts/capture_qwen38_layer3.py` and the measurements with
+`scripts/bench_qwen38_attention.py` and
+`scripts/bench_qwen38_full_attention_block.py`.
+
 ## 2026-12-02 NVIDIA Qwen recurrent decoder block cycle
 
 The Rust block composes BF16 embedding or residual normalization, FP8 QKVZ,

@@ -1,4 +1,4 @@
-//! Complete NVIDIA Qwen3.8 Gated `DeltaNet` decoder block on GB10.
+//! NVIDIA Qwen3.8 recurrent and full-attention decoder blocks on GB10.
 
 use std::{
     ffi::c_void,
@@ -9,6 +9,9 @@ use anyhow::{Context, Result, ensure};
 use ds_config::qwen35::{HIDDEN_SIZE, SSM_INNER_SIZE, SSM_TIME_STEP_RANK};
 
 use crate::{
+    attention::{
+        AttentionBatch, AttentionCache, AttentionRope, AttentionScratch, PagedAttention, QKV_WIDTH,
+    },
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     fp8::Fp8Linear,
     gdn::{BA_WIDTH, GdnLayer, GdnScratch, GdnState, QKVZ_WIDTH},
@@ -117,42 +120,22 @@ impl DecodeActivations {
     }
 }
 
-/// FP8 attention projections, recurrent weights, and NVFP4 feed-forward weights for one block.
 #[derive(Debug)]
-pub struct GdnBlock {
+struct DecoderProjections {
     first: bool,
     pre_norm: Q35Buf<u16>,
     post_norm: Q35Buf<u16>,
     input: Fp8Linear,
-    ba: Q35Buf<u16>,
-    recurrent: GdnLayer,
     output: Fp8Linear,
     mlp: Nvfp4Mlp,
 }
 
-impl GdnBlock {
-    /// Pack and upload one valid recurrent layer from the retained checkpoint.
-    ///
-    /// # Errors
-    /// Returns an error for incompatible tensors or a failed CUDA operation.
-    pub fn upload(checkpoint: &Qwen38Checkpoint, layer: usize, stream: &Q35Stream) -> Result<Self> {
-        let recurrent = GdnLayer::upload(checkpoint, layer, stream)?;
+impl DecoderProjections {
+    fn upload(checkpoint: &Qwen38Checkpoint, layer: usize, stream: &Q35Stream) -> Result<Self> {
         let attention = checkpoint.attention_projections(layer)?;
         let prefix = format!("model.language_model.layers.{layer}");
-        let projection_shape = [SSM_TIME_STEP_RANK, HIDDEN_SIZE];
-        let b = checkpoint.bf16_tensor(
-            &format!("{prefix}.linear_attn.in_proj_b.weight"),
-            &projection_shape,
-        )?;
-        let a = checkpoint.bf16_tensor(
-            &format!("{prefix}.linear_attn.in_proj_a.weight"),
-            &projection_shape,
-        )?;
-        let ba_host = [b, a].concat();
-        let mut ba = Q35Buf::alloc(BA_WIDTH * HIDDEN_SIZE)?;
         let mut pre_norm = Q35Buf::alloc(HIDDEN_SIZE)?;
         let mut post_norm = Q35Buf::alloc(HIDDEN_SIZE)?;
-        ba.copy_from_bytes(&ba_host, stream)?;
         pre_norm.copy_from_bytes(
             checkpoint.bf16_tensor(&format!("{prefix}.input_layernorm.weight"), &[HIDDEN_SIZE])?,
             stream,
@@ -164,16 +147,149 @@ impl GdnBlock {
             )?,
             stream,
         )?;
-        stream.sync()?;
         Ok(Self {
             first: layer == 0,
             pre_norm,
             post_norm,
             input: Fp8Linear::upload(&attention.input, stream)?,
-            ba,
-            recurrent,
             output: Fp8Linear::upload(&attention.output, stream)?,
             mlp: Nvfp4Mlp::upload(checkpoint, layer, stream)?,
+        })
+    }
+
+    fn prepare(
+        &self,
+        activations: &mut DecodeActivations,
+        scratch: &mut ProjectionScratch,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(
+            rows > 0 && rows <= scratch.rows && rows <= activations.residual.len() / HIDDEN_SIZE,
+            "Qwen decoder block cannot advance {rows} decode rows"
+        );
+        let (input, residual) = if self.first {
+            (activations.residual.as_ptr(), null_mut())
+        } else {
+            (
+                activations.hidden.as_ptr(),
+                activations.residual.as_mut_ptr(),
+            )
+        };
+        // SAFETY: All rows fit the activation and scratch buffers. Layer zero
+        // reads the embeddings and leaves the initial residual intact.
+        let code = unsafe {
+            qwen38_gemma_norm(
+                input,
+                residual,
+                self.pre_norm.as_ptr(),
+                scratch.normed.as_mut_ptr(),
+                i32::try_from(rows)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "normalize NVIDIA Qwen block input")?;
+        self.input.decode(
+            &scratch.normed,
+            &mut scratch.qkv,
+            rows,
+            &mut scratch.fp8,
+            stream,
+        )
+    }
+
+    fn finish(
+        &self,
+        attention: &Q35Buf<u16>,
+        activations: &mut DecodeActivations,
+        scratch: &mut ProjectionScratch,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        self.output.decode(
+            attention,
+            &mut scratch.projected,
+            rows,
+            &mut scratch.fp8,
+            stream,
+        )?;
+        // SAFETY: Preparation checked the row bounds. The projection, residual,
+        // and normalized feed-forward input are distinct allocations.
+        let code = unsafe {
+            qwen38_gemma_norm(
+                scratch.projected.as_ptr(),
+                activations.residual.as_mut_ptr(),
+                self.post_norm.as_ptr(),
+                scratch.normed.as_mut_ptr(),
+                i32::try_from(rows)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "add NVIDIA Qwen attention residual and normalize")?;
+        self.mlp.decode(
+            &scratch.normed,
+            &mut activations.hidden,
+            rows,
+            &mut scratch.mlp,
+            stream,
+        )
+    }
+}
+
+#[derive(Debug)]
+struct ProjectionScratch {
+    normed: Q35Buf<u16>,
+    qkv: Q35Buf<u16>,
+    projected: Q35Buf<u16>,
+    fp8: Q35Buf<u8>,
+    mlp: Nvfp4MlpScratch,
+    rows: usize,
+}
+
+impl ProjectionScratch {
+    fn alloc(rows: usize, qkv_width: usize) -> Result<Self> {
+        ensure!(
+            (1..=MAX_ROWS).contains(&rows),
+            "invalid decoder scratch capacity {rows}"
+        );
+        Ok(Self {
+            normed: Q35Buf::alloc(rows * HIDDEN_SIZE)?,
+            qkv: Q35Buf::alloc(rows * qkv_width)?,
+            projected: Q35Buf::alloc(rows * HIDDEN_SIZE)?,
+            fp8: Q35Buf::alloc(rows * SSM_INNER_SIZE.max(HIDDEN_SIZE))?,
+            mlp: Nvfp4MlpScratch::alloc(rows)?,
+            rows,
+        })
+    }
+}
+
+/// FP8 attention projections, recurrent weights, and NVFP4 feed-forward weights for one block.
+#[derive(Debug)]
+pub struct GdnBlock {
+    projections: DecoderProjections,
+    ba: Q35Buf<u16>,
+    recurrent: GdnLayer,
+}
+
+impl GdnBlock {
+    /// Pack and upload one valid recurrent layer from the retained checkpoint.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible tensors or a failed CUDA operation.
+    pub fn upload(checkpoint: &Qwen38Checkpoint, layer: usize, stream: &Q35Stream) -> Result<Self> {
+        let recurrent = GdnLayer::upload(checkpoint, layer, stream)?;
+        let prefix = format!("model.language_model.layers.{layer}.linear_attn");
+        let shape = [SSM_TIME_STEP_RANK, HIDDEN_SIZE];
+        let b = checkpoint.bf16_tensor(&format!("{prefix}.in_proj_b.weight"), &shape)?;
+        let a = checkpoint.bf16_tensor(&format!("{prefix}.in_proj_a.weight"), &shape)?;
+        let ba_host = [b, a].concat();
+        let mut ba = Q35Buf::alloc(BA_WIDTH * HIDDEN_SIZE)?;
+        ba.copy_from_bytes(&ba_host, stream)?;
+        stream.sync()?;
+        Ok(Self {
+            projections: DecoderProjections::upload(checkpoint, layer, stream)?,
+            ba,
+            recurrent,
         })
     }
 
@@ -192,50 +308,20 @@ impl GdnBlock {
         stream: &Q35Stream,
     ) -> Result<()> {
         ensure!(
-            rows > 0
-                && rows <= state.capacity()
-                && rows <= scratch.rows
-                && rows <= activations.residual.len() / HIDDEN_SIZE,
+            rows <= state.capacity(),
             "Gated DeltaNet block cannot advance {rows} decode rows"
         );
-        let m = i32::try_from(rows)?;
-        let (input, residual) = if self.first {
-            (activations.residual.as_ptr(), null_mut())
-        } else {
-            (
-                activations.hidden.as_ptr(),
-                activations.residual.as_mut_ptr(),
-            )
-        };
-        // SAFETY: All rows fit the activation and scratch buffers. For layer
-        // zero the kernel reads only the embeddings, with no residual write.
-        let code = unsafe {
-            qwen38_gemma_norm(
-                input,
-                residual,
-                self.pre_norm.as_ptr(),
-                scratch.normed.as_mut_ptr(),
-                m,
-                stream.raw(),
-            )
-        };
-        check_cuda(code, "normalize NVIDIA Qwen block input")?;
-        self.input.decode(
-            &scratch.normed,
-            &mut scratch.qkvz,
-            rows,
-            &mut scratch.fp8,
-            stream,
-        )?;
+        self.projections
+            .prepare(activations, &mut scratch.projections, rows, stream)?;
         // SAFETY: The cuBLAS handle belongs to the exclusively borrowed
-        // workspace and all input/output dimensions are fixed by the loader.
+        // workspace. Preparation validated the row count and dimensions.
         let status = unsafe {
             qwen38_gdn_ba(
                 scratch.blas.0.as_ptr(),
                 self.ba.as_ptr(),
-                scratch.normed.as_ptr(),
+                scratch.projections.normed.as_ptr(),
                 scratch.ba.as_mut_ptr(),
-                m,
+                i32::try_from(rows)?,
                 stream.raw(),
             )
         };
@@ -244,55 +330,30 @@ impl GdnBlock {
             "NVIDIA Qwen BA projection failed, cuBLAS status {status}"
         );
         self.recurrent.decode(
-            &scratch.qkvz,
+            &scratch.projections.qkv,
             &scratch.ba,
             rows,
             state,
             &mut scratch.gdn,
             stream,
         )?;
-        self.output.decode(
+        self.projections.finish(
             scratch.gdn.output(),
-            &mut scratch.projected,
+            activations,
+            &mut scratch.projections,
             rows,
-            &mut scratch.fp8,
-            stream,
-        )?;
-        // SAFETY: The input, residual and output are disjoint allocations
-        // with enough BF16 elements for m rows at the fixed hidden width.
-        let code = unsafe {
-            qwen38_gemma_norm(
-                scratch.projected.as_ptr(),
-                activations.residual.as_mut_ptr(),
-                self.post_norm.as_ptr(),
-                scratch.normed.as_mut_ptr(),
-                m,
-                stream.raw(),
-            )
-        };
-        check_cuda(code, "add NVIDIA Qwen attention residual and normalize")?;
-        self.mlp.decode(
-            &scratch.normed,
-            &mut activations.hidden,
-            rows,
-            &mut scratch.mlp,
             stream,
         )
     }
 }
 
-/// Reusable projection scratch for decoder blocks on one stream.
+/// Scratch for recurrent decoder blocks on one stream.
 #[derive(Debug)]
 pub struct GdnBlockScratch {
+    projections: ProjectionScratch,
     blas: BlasHandle,
-    normed: Q35Buf<u16>,
-    qkvz: Q35Buf<u16>,
     ba: Q35Buf<u16>,
     gdn: GdnScratch,
-    projected: Q35Buf<u16>,
-    fp8: Q35Buf<u8>,
-    mlp: Nvfp4MlpScratch,
-    rows: usize,
 }
 
 impl GdnBlockScratch {
@@ -301,20 +362,86 @@ impl GdnBlockScratch {
     /// # Errors
     /// Returns an error for an unsupported capacity or a failed CUDA operation.
     pub fn alloc(rows: usize) -> Result<Self> {
-        ensure!(
-            (1..=MAX_ROWS).contains(&rows),
-            "invalid decoder scratch capacity {rows}"
-        );
         Ok(Self {
+            projections: ProjectionScratch::alloc(rows, QKVZ_WIDTH)?,
             blas: BlasHandle::new()?,
-            normed: Q35Buf::alloc(rows * HIDDEN_SIZE)?,
-            qkvz: Q35Buf::alloc(rows * QKVZ_WIDTH)?,
             ba: Q35Buf::alloc(rows * BA_WIDTH)?,
             gdn: GdnScratch::alloc(rows)?,
-            projected: Q35Buf::alloc(rows * HIDDEN_SIZE)?,
-            fp8: Q35Buf::alloc(rows * SSM_INNER_SIZE.max(HIDDEN_SIZE))?,
-            mlp: Nvfp4MlpScratch::alloc(rows)?,
+        })
+    }
+}
+
+/// Full-attention decoder block with BF16 queries, E4M3 KV, and an NVFP4 feed-forward path.
+#[derive(Debug)]
+pub struct FullAttentionBlock {
+    projections: DecoderProjections,
+    attention: PagedAttention,
+}
+
+impl FullAttentionBlock {
+    /// Pack and upload one full-attention layer.
+    ///
+    /// # Errors
+    /// Returns an error for an incompatible layer or a failed CUDA operation.
+    pub fn upload(checkpoint: &Qwen38Checkpoint, layer: usize, stream: &Q35Stream) -> Result<Self> {
+        let attention = PagedAttention::upload(checkpoint, layer, stream)?;
+        Ok(Self {
+            attention,
+            projections: DecoderProjections::upload(checkpoint, layer, stream)?,
+        })
+    }
+
+    /// Append the current token to each row's cache and advance the decoder block.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible state or a failed device operation.
+    pub fn decode(
+        &self,
+        activations: &mut DecodeActivations,
+        batch: &AttentionBatch,
+        rope: &AttentionRope,
+        cache: &mut AttentionCache,
+        scratch: &mut FullAttentionBlockScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let rows = batch.rows();
+        batch.validate_buffers(&scratch.projections.qkv, rope, cache, &scratch.attention)?;
+        self.projections
+            .prepare(activations, &mut scratch.projections, rows, stream)?;
+        self.attention.decode(
+            &scratch.projections.qkv,
+            batch,
+            rope,
+            cache,
+            &mut scratch.attention,
+            stream,
+        )?;
+        self.projections.finish(
+            scratch.attention.output(),
+            activations,
+            &mut scratch.projections,
             rows,
+            stream,
+        )
+    }
+}
+
+/// Scratch for full-attention blocks on one stream.
+#[derive(Debug)]
+pub struct FullAttentionBlockScratch {
+    projections: ProjectionScratch,
+    attention: AttentionScratch,
+}
+
+impl FullAttentionBlockScratch {
+    /// Allocate scratch for the active decode row capacity before graph capture.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported dimensions or a failed allocation.
+    pub fn alloc(rows: usize) -> Result<Self> {
+        Ok(Self {
+            projections: ProjectionScratch::alloc(rows, QKV_WIDTH)?,
+            attention: AttentionScratch::alloc(rows)?,
         })
     }
 }
