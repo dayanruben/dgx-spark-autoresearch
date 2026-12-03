@@ -1,4 +1,95 @@
 # DGX Spark validation and comparison
+## 2026-12-03 Deferred recurrent-state writeback
+
+The fused verifier reads each slot's FP32 recurrent state once,
+applies the previous round's accepted updates in chronological
+order, writes that accepted state, and verifies the new suffix
+from the registers it already holds. The convolution reads the
+accepted history snapshot and materializes it alongside the new
+convolution output. It keeps the stored precisions and the
+original multiply and fused multiply-add sequence.
+
+At four active requests and 48 recurrent layers, the isolated
+synthetic graph took 12.06 ms against 15.35 ms for the separate
+commit and verify graphs over 12 paired samples. Two consecutive
+rounds matched 452,984,832 FP32 state words, 17,694,720 BF16 live
+history values, 21,233,664 BF16 verification outputs, 106,168,320
+BF16 provisional history values and 43,130,880 FP32 journal words.
+Both recurrent kernels compiled at 102 registers per thread and
+1,544 bytes of shared memory with zero spills.
+The synthetic receipts are `cycle-20261203-192826.json` and
+`cycle-20261203-192830.json`.
+
+In the real-weight four-request fixture, the fused graph matched
+8,939,520 BF16 verifier logits and 993,280 continuation logits.
+It materialized two alternate paths and one primary path. One
+slot accepted zero tokens and used the ordinary verifier in the
+same batch. The full target pass fell from 104.65 ms to 102.46 ms
+over eight paired replays. The first fixture attempted a 54-row
+length upload with 36 rows reserved. The corrected fixture
+reserved the full upload. The passing receipts are
+`cycle-20261203-193334.json` and `cycle-20261203-193404.json`.
+
+The captured serving graph reads accepted paths from device
+memory and alternates between two journal buffers. The worker
+uses the fused graph for a stable speculative batch. It flushes
+pending state before slot reuse, prompt processing, a change in
+the ready set, or one-token decoding. The extra journal reserves
+275.3 MiB for six slots. A fully fused four-slot round removes a
+second read of 604 MB of recurrent state at the code level. The
+device-path fixture matched a further 9,932,800 BF16 verifier and
+continuation logits. It took 103.55 ms against 105.87 ms for the
+ordinary path. The existing scheduler checks passed three Rust
+tests, 25 formal configurations and 31 expected mutations. The
+validation receipts are `cycle-20261203-193849.json`,
+`cycle-20261203-193923.json` and `cycle-20261203-193924.json`.
+The separate two-slot journal model checked 2,385 distinct states
+for ownership and logical-position consistency. The mutation
+allowing reuse before a journal flush violated that invariant
+at depth eight. Its receipt is `cycle-20261203-194416.json`.
+
+Two opposite-order four-client Responses pairs at 9,122 initial
+tokens matched all 24 completions. The two trial processes
+logged 82 fused rounds and 14 explicit flushes. Mean aggregate
+throughput rose from 69.78 to 70.21 tok/s. Cold decode was 31.61
+and 31.64 tok/s per stream, and warm decode was 21.56 and 22.13.
+Warm SSE event-gap p95 fell from 133.27 to 129.97 ms. Pinned vLLM
+reached 34.88 cold decode tok/s per stream on the matched requests.
+The serving receipts span `cycle-20261203-193615.json` through
+`cycle-20261203-193736.json`.
+
+An independent Nsight Systems pair matched 12 more completions.
+Among consecutive four-request rounds, 19 control and 18 fused
+samples contained the complete target graph. The median elapsed
+interval between argmax completions fell from 131.74 to 128.96 ms.
+The separate recurrent commit fell from 5.57 to 0 ms and recurrence
+inside the verification graph rose from 7.69 to 9.41 ms. These
+rounds exclude changes in batch width and additional prefill
+embeddings. Hardware bandwidth and stalls were unmeasured. The
+four trace receipts span `cycle-20261203-193926.json` through
+`cycle-20261203-194028.json`.
+
+Three further pairs matched all 60 completions. Each row is one
+pair on the NVIDIA Qwen `dbb8f445` and DFlash2 `50307d4c` models,
+with six 262,144-position slots, E4M3 KV, three turns, a 96-token
+cap, temperature zero and seed 42. The raw records include GPU
+clocks, prefix-cache counts, SSE event gaps and all output digests.
+
+| Initial tokens | Clients | Control / fused aggregate tok/s | Control / fused cold decode tok/s per stream | Control / fused warm decode tok/s per stream | Control / fused warm TTFT (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 8 | 95.54 / 98.77 | 24.48 / 24.85 | 20.38 / 21.71 | 772 / 950 |
+| 18,207 | 4 | 48.55 / 49.52 | 27.84 / 27.84 | 25.00 / 23.69 | 271 / 274 |
+| 18,207 | 8 | 69.41 / 70.63 | 22.19 / 21.94 | 16.19 / 15.19 | 807 / 996 |
+
+At eight clients the short warm event-gap p95 fell from 192.54
+to 148.74 ms and the long warm event-gap p95 rose from 233.11 to
+243.97 ms. The experiment stayed opt-in because warm decode
+regressed on both longer-prompt workloads and eight-client warm
+TTFT rose. The wider serving receipts span
+`cycle-20261203-194029.json` through `cycle-20261203-194322.json`.
+The scripts, source patch, traces and receipts are under
+`shortlist-study/packed-verifier-stack/deferred-recurrence/` in
+the resident-admission experiment.
 
 ## 2026-12-03 Draft projections and recurrent commit
 
