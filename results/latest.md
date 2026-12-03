@@ -1,5 +1,113 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Materializing recurrent state every second round
+
+The trial keeps the first round's accepted recurrent updates in
+a journal. The next verifier replays them in registers and leaves
+the live state intact. The following verifier replays both journals
+in token order, writes the live FP32 state and BF16 history once, and
+scores the new suffix. A separate combined flush handles batches that
+must materialize both journals before verification.
+
+The four-request synthetic fixture over all 48 recurrent layers
+matched every output bit. The first phase also left all 226,492,416
+state words and 8,847,360 live history values unchanged. The second
+phase matched both against materializing on each round. The paired
+median over two rounds fell from 22.01 to 20.70 ms in 12 pairs.
+The build and operator receipts are `cycle-20261203-200042.json`
+and `cycle-20261203-200046.json`.
+
+The first real-weight fixture matched 17,879,040 verifier logits and
+993,280 continuation logits. Host-clock samples varied materially
+with replay order. The follow-up used CUDA events and all six orders
+of the three arms, each repeated four times. Both the paired inline
+path and the combined explicit flush matched all 18,872,320 BF16
+verifier and continuation logits from the one-journal control. Median
+target times for two rounds were 205.64 ms for the control, 204.01 ms
+for the paired inline trial and 206.50 ms for the explicit flush path.
+The inline trial was faster in 22 of 24 comparisons. The median clock
+was 2,411 MHz among samples above 2 GHz. Real-weight receipts are
+`cycle-20261203-200324.json` and `cycle-20261203-200739.json`.
+
+The two-slot scheduler model checked 7,137 distinct states. It
+preserved journal ownership, chronological order and agreement
+between the materialized and logical positions. The model
+rejected slot reuse before a flush at depth eight and reversed
+journal order at depth seven. The formal receipt is
+`cycle-20261203-200923.json`.
+
+Two opposite-order short-prompt Responses pairs used the same
+binary with packed recurrent verification enabled in both arms.
+The binary used engine base `3687b44`, NVIDIA Qwen `dbb8f445`, and
+DFlash2 `50307d4c`. Both arms reserved six 262,144-token slots with
+E4M3 KV and ran four clients over three turns with a 96-token output
+cap, temperature zero and seed 42. All 24 completions matched.
+Paired writeback moved cold decode from 31.76 to 31.82 tok/s per
+stream. Aggregate throughput fell from 68.39 to 67.80 tok/s and
+warm decode fell from 22.01 to 21.89 tok/s per stream. Cold and warm
+median first-token latency moved from 4,059 to 4,013 ms and 302 to
+299 ms. Cold and warm event-gap p95 rose from 131.17 to 134.94 ms
+and 130.48 to 134.85 ms. The pinned vLLM replay reached 34.88 cold
+decode tok/s per stream and 27.67 aggregate tok/s on the matched
+requests. The pinned llama.cpp replay reached 19.31 cold decode
+tok/s per stream and 22.23 aggregate tok/s. Provider comparisons
+match requests, and their generated continuations differ from
+the native reference. The short replays materialized two journals inline 20
+times per trial and used nine or ten explicit single-journal flushes.
+The four replay receipts run from `cycle-20261203-200941.json`
+through `cycle-20261203-201109.json`.
+
+At eight clients on the same workload, all 24 completions matched.
+Cold and warm event-gap p95 fell from 195.18 to 153.17 ms and
+197.00 to 147.25 ms. Aggregate throughput fell from 96.12 to
+92.05 tok/s. The pinned vLLM replay reached 29.78 aggregate tok/s.
+The trial executed 18 inline two-journal writes and 17 single
+flushes. The receipts are `cycle-20261203-201353.json` and
+`cycle-20261203-201427.json`.
+
+The 18,207-token workload kept the same slot and output limits.
+At four clients all 12 completions matched. Aggregate throughput
+fell from 49.01 to 48.41 tok/s, cold decode from 27.01 to 26.89
+tok/s per stream, and warm decode from 25.36 to 24.55 tok/s per
+stream. The pinned vLLM replay reached 19.92 aggregate tok/s.
+The trial executed 17 inline two-journal writes and 13 single
+flushes. The receipts are `cycle-20261203-201501.json` and
+`cycle-20261203-201534.json`.
+
+At eight clients on the longer workload, all 24 completions
+matched. Aggregate throughput moved from 70.09 to 69.96 tok/s
+and cold decode fell from 22.87 to 22.11 tok/s per stream. Warm
+decode rose from 16.58 to 17.49 tok/s per stream and warm
+event-gap p95 fell from 315.55 to 251.36 ms. Warm median
+first-token latency rose from 1,057 to 1,309 ms. The pinned
+vLLM replay reached 29.72 aggregate tok/s. The trial executed 22
+inline two-journal writes and 15 single flushes. The receipts are
+`cycle-20261203-201607.json` and `cycle-20261203-201648.json`.
+
+The short four-client Nsight Systems pair matched another 12
+completions. The control trace recorded six graph instantiations
+totalling 23.52 ms of host API time. The rotating three-bank trial
+recorded 17 totalling 75.91 ms. The packed recurrent kernels
+reported 128 registers per thread and zero local-memory bytes per
+thread in both traces. The control trace contained two comparable
+consecutive folded rounds and the trial trace contained 21. The
+serving counters recorded 59 and 60 speculative rounds overall.
+The uneven trace coverage limits the timing comparison and
+attribution of the serving regressions. The profile and export
+receipts span `cycle-20261203-201730.json` through
+`cycle-20261203-201832.json`.
+
+Keep two-round writeback experimental. It needs about 275.3 MiB
+more journal space for six slots, and the four-client and
+eight-client serving pairs showed lower aggregate throughput.
+All 96 paired Responses completions matched, including the
+profiled pair. The post-run check found no GPU compute processes
+and 122,658,680 KiB of available unified memory.
+The isolated patch, test programs, comparison JSON, raw replays
+and receipts are in
+`shortlist-study/packed-verifier-stack/two-round-writeback/`
+in the resident-admission results directory.
+
 ## 2026-12-03 Batched recurrent fork verification
 
 The trial launched the recurrent convolution and state-update
