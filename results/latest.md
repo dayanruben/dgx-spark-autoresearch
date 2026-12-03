@@ -1,5 +1,144 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Bulk weight copies on GB10
+
+The experiments started from `3687b44` and used the NVIDIA Qwen
+checkpoint `dbb8f445` and DFlash2 `50307d4c` on the fixed SM 12.1
+GB10 with driver `580.196.07`. Each native server used E4M3 KV,
+2,048-row prefill chunks and six slots of 262,144 positions each.
+The coding replay used 9,122 initial tokens, three turns per
+client, a 96-token cap, temperature zero and seed 42. Each replay
+started a fresh server and included an API and tool-call smoke test.
+
+Packed weights were swizzled at load time so the bulk copy could
+move one contiguous weight group into shared memory. The CUDA
+barriers tracked the weight copy separately from the row-wise
+activation copies. The weight formats, arithmetic and cache
+precision were preserved. [CUDA 13.0 PTX ISA](https://docs.nvidia.com/cuda/archive/13.0.0/parallel-thread-execution/index.html)
+
+### Verifier results
+
+The swizzled and double-buffered layouts each matched 122,097,888
+BF16 output words in the 55-shape synthetic sweep. The buffer-count
+and nine-row tuning sweep repeated this check. Using one physical
+packed allocation for the control, swizzle-only and bulk layouts
+matched another 53,389,536 BF16 words per candidate. That sweep
+repacked weights before each sample, evicted 64 MiB from L2 and
+rotated the measurement order. At 36 rows the layer-weighted
+isolated FP8 sum fell from 31.01 to 30.90 ms and the NVFP4 sum
+from 44.89 to 44.24 ms. At 512 rows the NVFP4 sum fell from
+74.18 to 70.06 ms. These sums use layer counts and omit the
+operators between projections.
+
+Both bulk builds matched 22,348,800 BF16 verifier and 2,483,200
+continuation logits across the real-weight 36- and 54-row cases.
+The double-buffered bulk build took 101.35 and 113.16 ms in the
+respective target graphs. The tuned build added a 48-row FP8 tile
+for 36 active rows, a third buffer for selected NVFP4 down
+projections and a dedicated nine-row dispatch. It took 101.50
+and 113.76 ms against 101.13 and 113.04 ms for the signed
+control. Both bulk builds matched the pinned 96-token native
+greedy fixture.
+
+Across 23 four-client verifier graphs per build, Nsight Systems
+measured 122.57 ms for the complete control graph and 123.64 ms
+with double-buffered bulk copies. The sum of the FP8 and NVFP4
+target projection medians was 78.70 and 79.62 ms. FP8 registers
+per thread fell from 104 to 72 and NVFP4 fell from 126 to 78.
+Both projection families compiled with zero spills. Each bulk
+kernel used 16 additional bytes of shared memory for the barriers.
+The Nsight Compute probe matched another 83,226,624 BF16 words
+per layout at 36 and 2,048 rows. It returned `ERR_NVGPUCTRPERM`.
+Achieved bandwidth, active warps and hardware stall counters
+remain unmeasured. [NVIDIA profiling permissions](https://developer.nvidia.com/ERR_NVGPUCTRPERM)
+
+### Short coding replays
+
+| Build | Clients | Aggregate tok/s | Cold / warm decode tok/s per stream | Cold / warm TTFT | Cold / warm SSE-gap p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native control | 1 | 21.70 | 40.37 / 27.97 | 3,556 / 127 ms | 107 / 107 ms |
+| Tuned bulk | 1 | 22.16 | 40.98 / 28.39 | 3,441 / 126 ms | 106 / 106 ms |
+| Pinned Sync vLLM | 1 | 14.30 | 44.20 / 31.04 | 6,780 / 1,412 ms | 123 / 123 ms |
+| Pinned llama.cpp | 1 | 12.98 | 31.24 / 28.98 | 8,867 / 504 ms | 134 / 132 ms |
+| Native control | 4 | 68.21 | 31.03 / 20.84 | 4,014 / 250 ms | 135 / 135 ms |
+| Tuned bulk | 4 | 67.13 | 30.63 / 21.31 | 3,937 / 249 ms | 136 / 136 ms |
+| Pinned Sync vLLM | 4 | 27.67 | 34.88 / 15.22 | 13,248 / 1,514 ms | 158 / 1,209 ms |
+| Pinned llama.cpp | 4 | 22.22 | 19.31 / 16.74 | 24,368 / 1,774 ms | 180 / 183 ms |
+
+The tuned comparison averages two opposite-order native pairs
+with GPU clock logs. Median active SM clocks were 2,525–2,528 MHz
+for the controls and 2,509–2,528 MHz for the candidates. Active
+samples had at least 90% GPU utilization. An earlier control
+replay reached 60.18 aggregate tok/s at four clients and had no
+clock log. The repeat with clock logging is the comparison shown
+above. SSE gaps measure delivered events that can carry several
+tokens. The pinned vLLM replay used the same requests and returned
+different greedy completions. Pinned llama.cpp `ee467158` used GGUF
+repacks of the same NVIDIA target and draft with E4M3 target KV and
+BF16 draft KV. It also returned different greedy completions.
+
+In a separate pair of opposite-order four-client replays,
+double-buffered bulk copies moved aggregate throughput from 69.11
+to 69.63 tok/s and cold decode from 31.80 to 31.26 tok/s per
+stream. Cold TTFT fell from 3,939 to 3,822 ms and cold SSE-gap p95
+rose from 133.03 to 137.47 ms. All 84 native request and completion
+records matched across the double-buffered, tuned, and clock-logged
+tuned comparisons. The wide bulk-copy verifier builds stay in the
+experimental checkout.
+
+### Bulk copies for prompt-sized NVFP4 projections
+
+The narrowed build used bulk copies only on aligned NVFP4 prompt
+projections above 128 rows. It matched 3,973,120 BF16 logits bit
+for bit against the pinned vLLM fixtures, including eager and
+captured 65- and 512-row final chunks after 8,192 cached tokens
+and their decode handoffs. All 30 native request and completion
+records matched across the two opposite-order short replay pairs.
+
+| Clients | Control / candidate aggregate tok/s | Control / candidate cold decode tok/s per stream | Control / candidate cold TTFT |
+| ---: | ---: | ---: | ---: |
+| 1 | 21.60 / 21.22 | 40.30 / 39.51 | 3,604 / 3,682 ms |
+| 4 | 67.26 / 67.41 | 31.10 / 30.99 | 4,027 / 3,981 ms |
+
+The prefill-only build stays in the experimental checkout. The
+real-weight receipt is `cycle-20261203-174529.json` and the
+serving comparison is `prefill-http-comparison.json`.
+
+### Four-client 32-row verifier
+
+An offline screen used the captured draft scores and serial target
+continuations from four short cold requests. At a shared budget
+of nine verification rows per active request, the median finish
+round moved from 21.5 with the signed fork to 21.0 with a pooled
+budget and an eight-row minimum. The last request finished at
+round 24 versus 25. This simulation synchronized the four starts
+and excluded measured GPU cost and serving interleaving.
+
+A separate candidate shortened the alternate branch to one row
+at exactly four active requests. The primary path and draft
+proposal length stayed the same. The 32 target rows fit in one
+FP8 row tile. The real-weight target graph took 99.14 ms versus
+101.13 ms at 36 rows and matched 7,946,240 BF16 logits and
+993,280 continuation logits after mixed fork commits.
+
+Across two opposite-order four-client replays, aggregate throughput
+fell from 68.46 to 66.89 tok/s and cold decode from 31.84 to 29.89
+tok/s per stream. Warm decode rose from 20.69 to 21.33 tok/s and
+cold SSE-gap p95 stayed at about 134 ms. All 24 native request and
+completion records matched. The 32-row fork was rejected for serving.
+The parity receipt is `cycle-20261203-175342.json` and
+the replay comparison is `short-fork/short-fork-http-comparison.json`.
+
+The patch, raw replies, GPU samples and cycle receipts are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/split-verification-draft/`.
+The allocation-controlled sweep is `same-allocation/same-allocation.jsonl`
+from `cycle-20261203-174013.json`. The Nsight Systems summaries are
+`bulk-trace-control.json` and `bulk-trace-candidate.json`. The
+four tuned serving replay receipts are `cycle-20261203-174018.json`,
+`cycle-20261203-174056.json`, `cycle-20261203-174135.json` and
+`cycle-20261203-174213.json`. The replay comparison is
+`observed-http-comparison.json`.
+
 ## 2026-12-03 Fused Gated DeltaNet fork verification
 
 Each recurrent head now loads its FP32 state once and snapshots
@@ -47,8 +186,9 @@ with a 96-token output cap, temperature zero and seed 42. The native checks matc
 162 request and completion records across selection, final,
 profiled and repeat replays. Pinned NVIDIA Sync
 vLLM ran the same requests and emitted different greedy
-completions. The llama.cpp results in the raw comparison use
-the retired Q5_K_M GGUF checkpoint.
+completions. The short one- and four-client llama.cpp results use
+GGUF repacks of the same NVIDIA target and draft, with E4M3 target
+KV and BF16 draft KV.
 
 | Initial tokens | Clients | Control / fused / vLLM aggregate tok/s | Control / fused / vLLM cold decode tok/s per stream |
 | ---: | ---: | ---: | ---: |
