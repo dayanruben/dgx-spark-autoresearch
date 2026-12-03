@@ -1,5 +1,93 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Short prompt scheduling at four clients
+
+### Batching requests at their output limit
+
+The standard worker uses a one-token target step for the entire
+ready batch if any request has just one output token left. The
+trial kept the batch speculative if another request could use
+multiple output tokens and every ready slot still qualified for
+greedy verification within the context limit. A request reaching
+its cap still releases the slot and commits no speculative tail.
+A solo request on its final token and a batch whose requests are
+all finishing still use the one-token path.
+
+Four opposite-order pairs at 9,122 initial tokens used the same
+binary and matched all 48 completions. Each replay hit one mixed
+batch with a single finishing peer. The 18,207-token pair matched
+another 12 completions and exercised three mixed batches in the
+candidate. The native short rows average the four replays.
+
+| Initial tokens | Build | Aggregate tok/s | Cold / warm decode tok/s per stream | Cold / warm TTFT (ms) | Cold / warm SSE event-gap p95 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 9,122 | Native control | 68.48 | 31.17 / 21.44 | 3,927 / 259 | 133.09 / 133.18 |
+| 9,122 | Finishing-peer trial | 69.01 | 32.07 / 21.47 | 3,927 / 300 | 133.08 / 133.11 |
+| 9,122 | Pinned NVIDIA Sync vLLM | 27.67 | 34.88 / 15.22 | 13,248 / 1,514 | 158.40 / 1,209.37 |
+| 18,207 | Native control | 48.60 | 27.59 / 24.59 | 8,203 / 287 | 147.43 / 147.76 |
+| 18,207 | Finishing-peer trial | 49.02 | 27.82 / 24.21 | 8,191 / 271 | 147.96 / 148.85 |
+| 18,207 | Pinned warm-start vLLM | 19.92 | 24.65 / 15.52 | 26,426 / 2,468 | 161.10 / 165.72 |
+
+Short cold decode rose 2.9% across the four paired replays. The
+trial stayed experimental because short warm TTFT and long warm
+decode regressed against the native control.
+
+`shortlist-study/packed-verifier-stack/edge-output-decode/` in the
+resident-admission experiment contains both comparisons and the build
+and GPU receipts. The serving receipts span `cycle-20261203-190700.json`
+to `cycle-20261203-191148.json`. Three Rust scheduler tests passed,
+including the two transition conformance tests, and the existing
+formal suite verified 25 specifications and caught 31 expected
+mutations. The successful validation receipts are
+`cycle-20261203-191348.json` and `cycle-20261203-191349.json`.
+
+### Completing short prompt suffixes before decode
+
+In two signed control runs, one of four requests prefilled the
+shared 9,122-token prompt from scratch. The other three each
+reused an aligned 9,088-token prefix and evaluated a final
+34-token suffix. The trial allowed one or three extra prefill
+steps before the next decode pass. It selected only a compatible
+final suffix of at most 64 tokens in existing round-robin order,
+and only when all ready jobs had emitted a single token. The
+first token of each request was emitted as soon as prefill finished.
+
+The same candidate binary ran with the policy enabled and disabled.
+Two opposite-order pairs per policy matched all 48 native requests
+and completions. The checkpoints were NVIDIA Qwen `dbb8f445` and
+DFlash2 `50307d4c` with E4M3 KV and six 262,144-position slots.
+Each request stream ran three turns with temperature zero, seed 42,
+and a 96-token cap. Each process began fresh.
+
+| Extra final-prefill steps | Aggregate tok/s | Cold / warm decode tok/s per stream | Cold / warm TTFT (ms) | Cold / warm SSE event-gap p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 69.23 | 31.44 / 21.46 | 3,915 / 246 | 133.11 / 133.20 |
+| 1 | 69.23 | 30.89 / 21.06 | 3,826 / 253 | 136.92 / 137.27 |
+| 3 | 68.97 | 31.02 / 20.95 | 3,752 / 265 | 136.65 / 136.49 |
+| Pinned NVIDIA Sync vLLM | 27.67 | 34.88 / 15.22 | 13,248 / 1,514 | 158.40 / 1,209.37 |
+| Pinned llama.cpp | 22.22 | 19.31 / 16.74 | 24,368 / 1,774 | 179.60 / 182.78 |
+
+The three-step trial reduced median cold TTFT by 163 ms. Its
+warm TTFT rose by 19 ms and both decode rates fell. The single-step
+trial narrowed the first-token gain and also reduced decode rate.
+Both policies stayed in the experimental checkout. The archived
+provider replays matched requests and generated different greedy
+completions. SSE events can carry several tokens.
+
+The reanalysis of 23 four-request graphs in the earlier signed
+Nsight Systems trace measured 102.63 ms in the target phase and
+20.67 ms in the draft. The medians of summed target kernel times
+were 45.94 ms for NVFP4 projections, 33.28 ms for FP8 projections,
+10.42 ms for attention on 22 graphs, and 7.73 ms for recurrence.
+GPU gaps between target kernel activity accounted for 0.69 ms.
+This trace does not measure hardware stalls or achieved bandwidth.
+
+`shortlist-study/packed-verifier-stack/cold-prefill-cohort/` in
+the resident-admission experiment contains the comparison,
+`profile-breakdown.json`, and cycle receipts. The six serving
+receipts span `cycle-20261203-190226.json` to
+`cycle-20261203-190445.json`.
+
 ## 2026-12-03 Intermediate packed verifier widths
 
 The experiment compared 12 and 15 tree nodes per request at
