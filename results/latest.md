@@ -1,5 +1,77 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Batched Qwen verifier sampling
+
+The speculative target verifier now samples its BF16 logits in two
+CUDA launches for the whole batch. A two-stage reduction keeps each
+row's lowest token ID on a tie.
+
+On the fixed GB10, the 36-row CUDA graph test matched the serial
+sampler and the expected token for every row, including ties across
+reduction stripes. The signed revision `13a0c0b` passed strict
+Clippy, 26 Rust tests, 25 formal checks, and 31 expected mutations.
+Both real-weight fixtures matched all 96 serial output tokens,
+including the fixture that crosses the attention overlap cutoff.
+
+| Requests per graph | Control / signed launches | Control / signed median sampling time | Control / signed graph median |
+| ---: | ---: | ---: | ---: |
+| 1 | 18 / 2 | 48.19 / 20.80 µs | 105.45 / 105.46 ms |
+| 4 | 72 / 2 | 220.26 / 70.59 µs | 128.03 / 128.60 ms |
+
+The Nsight trace measures the first sampling kernel through the last.
+The medians cover 74 graphs on each side at one request and 25 control
+and 26 signed graphs at four requests. The first stage used 23
+registers per thread, down from 25, with zero local bytes in the trace.
+At four requests, median gaps between sampling kernels fell from 35.84
+to 0.51 µs. Active-warp, stall, and measured bandwidth counters were
+unavailable at the current profiling access level.
+
+The two opposite-order HTTP pairs matched all 30 native completions.
+Mean aggregate throughput changed from 21.55 to 21.59 tok/s at one
+client and from 65.32 to 65.59 at four. The one-client cold decode
+rate was 39.71 / 39.73 tok/s per stream. The four-client rate was
+30.02 / 30.39, and cold SSE event-gap p95 was 139.38 / 138.88 ms.
+
+The signed build matched all 78 native requests and completions
+against `e344251` across both prompt lengths. The HTTP workloads used
+the same NVIDIA Sync target and DFlash2 draft snapshots, E4M3 KV,
+four slots at 262,144 positions, temperature zero, seed 42, and up to
+96 output tokens on each of three turns. The provider comparisons
+matched the requests. Their generated completions differed.
+
+| Initial tokens | Clients | Native / pinned vLLM aggregate tok/s | Native / pinned vLLM cold decode tok/s per stream |
+| ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 21.62 / 14.30 | 39.76 / 44.20 |
+| 9,122 | 4 | 65.24 / 27.67 | 30.07 / 34.88 |
+| 9,122 | 8 | 80.90 / 29.78 | 28.34 / 14.78 |
+| 18,207 | 1 | 15.65 / 10.81 | 38.02 / 43.05 |
+| 18,207 | 4 | 47.52 / 19.92 | 27.30 / 24.65 |
+| 18,207 | 8 | 60.10 / 29.72 | 27.37 / 14.40 |
+
+Native warm time to first token at eight clients was 3.89 s on the
+18,207-token replay. Warmed vLLM took 1.44 s. On the shorter replay,
+native one-client warm decode was 27.59 tok/s, pinned llama.cpp reached
+28.98, and pinned vLLM reached 31.04. Full-context generation quality
+remains unverified.
+
+### Wider verifier trial
+
+The 13-row trial verified all eight proposed positions and a four-token
+alternate branch. It matched both real-weight fixtures and all 78
+native HTTP completions. One-client warm decode on the 18,207-token
+replay rose from 32.15 to 40.00 tok/s, and aggregate throughput rose from
+15.68 to 16.46 tok/s. The 9,122-token four-client aggregate rate fell
+from 66.39 to 63.93 tok/s. The cold SSE event-gap p95 rose from 153.97
+to 163.74 ms at four clients on the long replay. The wide fork remains
+experimental.
+
+The signed replays and validation receipts are in `verified-13a0c0b/`.
+The signed HTTP receipts are `cycle-20261203-122323.json` and
+`cycle-20261203-122422.json`. The signed Nsight receipt is
+`cycle-20261203-122615.json`. The wider fork's real-weight receipt is
+`wider-fork/cycle-20261203-121717.json`. These directories are under
+`results/autoresearch-qwen38-dflash-parity-20261203/`.
+
 ## 2026-12-03 Pinned DFlash2 operator parity
 
 The signed `e344251` control matched 24 of 32 draft proposals from

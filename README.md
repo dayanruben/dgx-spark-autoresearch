@@ -12,6 +12,8 @@ model quality, or serving functionality.
 
 ## Measured performance on DGX Spark
 
+The [verifier sampling results](results/latest.md#2026-12-03-batched-qwen-verifier-sampling)
+measure the batched BF16 reduction and compare end-to-end serving under matched requests.
 The [DFlash2 operator results](results/latest.md#2026-12-03-pinned-dflash2-operator-parity)
 trace numerical differences against pinned vLLM and measure their serving impact.
 The [recurrent commit results](results/latest.md#2026-12-03-batched-qwen-recurrent-state-commits)
