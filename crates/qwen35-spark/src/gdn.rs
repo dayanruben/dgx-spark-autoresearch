@@ -1,9 +1,10 @@
-//! Stateful BF16 and FP32 Gated `DeltaNet` decode for NVIDIA Qwen3.8.
+//! Stateful BF16 and FP32 Gated `DeltaNet` for NVIDIA Qwen3.8.
 
 use anyhow::{Result, ensure};
 use ds_config::{hw, qwen35};
 
 use crate::{
+    QWEN38_PREFILL_CHUNK_ROWS,
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     nvfp4::Qwen38Checkpoint,
 };
@@ -13,13 +14,49 @@ pub const QKVZ_WIDTH: usize = CONV_WIDTH + qwen35::SSM_INNER_SIZE;
 /// Number of BF16 elements per row in the merged B, A projection.
 pub const BA_WIDTH: usize = 2 * qwen35::SSM_TIME_STEP_RANK;
 
-const CONV_WIDTH: usize =
-    2 * qwen35::SSM_GROUP_COUNT * qwen35::SSM_STATE_SIZE + qwen35::SSM_INNER_SIZE;
+const KEY_WIDTH: usize = qwen35::SSM_GROUP_COUNT * qwen35::SSM_STATE_SIZE;
+const CONV_WIDTH: usize = 2 * KEY_WIDTH + qwen35::SSM_INNER_SIZE;
 const HISTORY_ELEMENTS: usize = (qwen35::SSM_CONV_KERNEL - 1) * CONV_WIDTH;
 const STATE_ELEMENTS: usize = qwen35::SSM_INNER_SIZE * qwen35::SSM_STATE_SIZE;
 const MAX_ROWS: usize = 16;
 
 unsafe extern "C" {
+    fn qwen38_configure_gdn_prefill() -> i32;
+    fn qwen38_gdn_prefill_prepare(
+        qkvz: *const u16,
+        ba: *const u16,
+        conv_weight: *const u16,
+        a_log: *const f32,
+        dt_bias: *const u16,
+        history: *const u16,
+        q: *mut u16,
+        k: *mut u16,
+        v: *mut u16,
+        alpha: *mut f32,
+        beta: *mut f32,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_gdn_prefill_chunk(
+        q: *const u16,
+        k: *const u16,
+        v: *const u16,
+        alpha: *const f32,
+        beta: *const f32,
+        initial_state: *const f32,
+        final_state: *mut f32,
+        output: *mut u16,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_gdn_prefill_finish(
+        qkvz: *const u16,
+        norm_weight: *const u16,
+        history: *mut u16,
+        output: *mut u16,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
     fn qwen38_gdn_decode(
         qkvz: *const u16,
         ba: *const u16,
@@ -146,6 +183,153 @@ impl GdnLayer {
             )
         };
         check_cuda(code, "advance NVIDIA Qwen Gated DeltaNet state")
+    }
+
+    /// Process prompt rows in time order and update the selected request state.
+    ///
+    /// Use the same state and stream for subsequent chunks or decode. A fresh slot
+    /// starts from zeroed history and state. Use multiples of 64 for nonfinal
+    /// chunks to match the reference's recurrent tile boundaries.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible buffers, chunk length, slot, or device launch failure.
+    pub fn prefill(
+        &self,
+        input: &GdnPrefillInput<'_>,
+        state: &mut GdnState,
+        scratch: &mut GdnPrefillScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let rows = input.rows;
+        ensure!(
+            (1..=scratch.rows).contains(&rows) && input.slot < state.rows,
+            "invalid Gated DeltaNet prefill geometry for slot {} and {rows} rows",
+            input.slot
+        );
+        ensure!(
+            input.qkvz.len() >= rows * QKVZ_WIDTH && input.ba.len() >= rows * BA_WIDTH,
+            "Gated DeltaNet prefill inputs are too small for {rows} rows"
+        );
+        let rows = i32::try_from(rows)?;
+        let history = state
+            .history
+            .as_mut_ptr()
+            .wrapping_add(input.slot * HISTORY_ELEMENTS);
+        let recurrent = state
+            .recurrent
+            .as_mut_ptr()
+            .wrapping_add(input.slot * STATE_ELEMENTS);
+
+        // SAFETY: The checked inputs, selected history slot and scratch buffers span
+        // the complete tensor shapes. Preparation leaves the state read-only.
+        let code = unsafe {
+            qwen38_gdn_prefill_prepare(
+                input.qkvz.as_ptr(),
+                input.ba.as_ptr(),
+                self.conv.as_ptr(),
+                self.a_log.as_ptr(),
+                self.dt_bias.as_ptr(),
+                history,
+                scratch.q.as_mut_ptr(),
+                scratch.k.as_mut_ptr(),
+                scratch.v.as_mut_ptr(),
+                scratch.alpha.as_mut_ptr(),
+                scratch.beta.as_mut_ptr(),
+                rows,
+                stream.raw(),
+            )
+        };
+        check_cuda(
+            code,
+            "prepare NVIDIA Qwen Gated DeltaNet prompt activations",
+        )?;
+        // SAFETY: Each block reads and updates its own head. The initial and final
+        // state can share that allocation, since all of its reads precede any store.
+        let code = unsafe {
+            qwen38_gdn_prefill_chunk(
+                scratch.q.as_ptr(),
+                scratch.k.as_ptr(),
+                scratch.v.as_ptr(),
+                scratch.alpha.as_ptr(),
+                scratch.beta.as_ptr(),
+                recurrent,
+                recurrent,
+                scratch.output.as_mut_ptr(),
+                rows,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "advance NVIDIA Qwen Gated DeltaNet prompt state")?;
+        // SAFETY: The preceding launches have consumed the selected history and
+        // initialized the raw output on this stream.
+        let code = unsafe {
+            qwen38_gdn_prefill_finish(
+                input.qkvz.as_ptr(),
+                self.norm.as_ptr(),
+                history,
+                scratch.output.as_mut_ptr(),
+                rows,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "normalize NVIDIA Qwen Gated DeltaNet prompt outputs")
+    }
+}
+
+/// One request's prompt activations and destination state slot.
+#[derive(Debug)]
+pub struct GdnPrefillInput<'a> {
+    /// Merged BF16 QKVZ rows in time order.
+    pub qkvz: &'a Q35Buf<u16>,
+    /// Merged BF16 B and A rows in the same order.
+    pub ba: &'a Q35Buf<u16>,
+    /// Number of rows to consume.
+    pub rows: usize,
+    /// State slot owned by the request.
+    pub slot: usize,
+}
+
+/// Prompt workspace shared across Gated `DeltaNet` layers on one stream.
+#[derive(Debug)]
+pub struct GdnPrefillScratch {
+    q: Q35Buf<u16>,
+    k: Q35Buf<u16>,
+    v: Q35Buf<u16>,
+    alpha: Q35Buf<f32>,
+    beta: Q35Buf<f32>,
+    output: Q35Buf<u16>,
+    rows: usize,
+}
+
+impl GdnPrefillScratch {
+    /// Allocate a prompt chunk workspace on the initialized GB10.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported capacity, device setup, or CUDA allocation failure.
+    pub fn alloc(rows: usize) -> Result<Self> {
+        ensure!(
+            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows),
+            "invalid Gated DeltaNet prefill scratch capacity {rows}"
+        );
+        let workspace = Self {
+            q: Q35Buf::alloc(rows * KEY_WIDTH)?,
+            k: Q35Buf::alloc(rows * KEY_WIDTH)?,
+            v: Q35Buf::alloc(rows * qwen35::SSM_INNER_SIZE)?,
+            alpha: Q35Buf::alloc(rows * qwen35::SSM_TIME_STEP_RANK)?,
+            beta: Q35Buf::alloc(rows * qwen35::SSM_TIME_STEP_RANK)?,
+            output: Q35Buf::alloc(rows * qwen35::SSM_INNER_SIZE)?,
+            rows,
+        };
+        // SAFETY: Allocating the buffers requires an initialized, fixed CUDA device.
+        let code = unsafe { qwen38_configure_gdn_prefill() };
+        check_cuda(code, "configure NVIDIA Qwen GDN prefill")?;
+        Ok(workspace)
+    }
+
+    /// Gated BF16 output for the most recent prompt chunk.
+    #[must_use]
+    pub fn output(&self) -> &Q35Buf<u16> {
+        &self.output
     }
 }
 

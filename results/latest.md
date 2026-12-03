@@ -1,5 +1,63 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 NVIDIA Qwen Gated DeltaNet prompt cycle
+
+The native Gated DeltaNet layer consumes chronological BF16 QKVZ and BA
+projections and updates one request slot. Convolution, Q/K normalization,
+and gate preparation share a launch. Each recurrent block keeps one value
+head's FP32 state in registers across 64-token tiles. It uses BF16
+tensor-core products and the pinned FlashInfer FP16 inversion and rounding
+order. Double-buffered Q/K loads overlap computation. The last tile skips
+masked work, and the output kernel applies gated RMS normalization and
+advances the BF16 convolution history. Initial and final recurrent state
+use the same layout as decode. [Gated DeltaNet chunkwise algorithm](https://arxiv.org/abs/2412.06464)
+
+The operator benchmark used the fixed GB10, CUDA 13.0.88, checkpoint
+`dbb8f445`, and NVIDIA Sync vLLM
+`0.30.1rc1.dev565+g8e58ac22a.d20261002`. Both graphs consumed identical
+activations built from the checkpoint's coding-prompt embeddings and
+weights from layers 0 and 1. The timed region began after the projections
+and ended after normalization and the state update. It included the same
+history reset copy in both paths. Each median uses six interleaved GPU
+event samples from warm five-operation graphs, with one request at a time.
+
+| Tokens | Initial state | Layer | Native (µs) | vLLM (µs) | Latency reduction |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 17 | Fresh | 0 | 23.23 | 33.31 | 30.3% |
+| 64 | Fresh | 1 | 37.13 | 36.57 | −1.5% |
+| 65 | Fresh | 0 | 42.86 | 43.22 | 0.8% |
+| 512 | Fresh | 0 | 267.91 | 316.71 | 15.4% |
+| 2,048 | Fresh | 0 | 1,161.31 | 1,455.47 | 20.2% |
+| 1 | After 64 tokens | 0 | 15.32 | 31.28 | 51.0% |
+| 65 | After 64 tokens | 0 | 42.65 | 43.36 | 1.6% |
+| 2,048 | After 64 tokens | 0 | 1,161.49 | 1,465.58 | 20.7% |
+
+Native latency fell in 18 of 19 measured cases. All 205,001,888 compared
+BF16 and FP32 values matched bit for bit, including the prepared Q/K/V,
+decay and beta, recurrence output, gated output, history and final state.
+The layer-one experiment exposed subnormal decay gates that the initial
+prototype flushed to zero. The retained implementation preserves those
+gates, and its output and state parity includes both recurrent layers.
+
+Strict Clippy, 21 unit tests, and seven real-weight integration executables
+passed. The new Rust test exercises both request slots with eager launches
+and CUDA graph replay, including continuation after a 64-token prefix.
+The static audit compiled 284 SM121a kernels across 14 translation units.
+The recurrent CUDA variants use 241–242 registers per thread, 97 KiB of
+dynamic shared memory per block, and zero spills. The GB10 driver reserves
+performance counters for administrators, so measured active warps, stalls,
+and DRAM bandwidth remain unavailable.
+
+Reproduce the operator and continuation cycles with
+`scripts/bench_qwen38_gdn_prefill.py` using `--prefix 0` and
+`--prefix 64`. Raw samples, trial code, and receipts are under
+`results/autoresearch-qwen38-gdn-prefill-20261202/`. The paired operator
+measurements are `cycle-20261202-224733.json` and
+`cycle-20261202-224754.json`. The Rust and static audit receipts are
+`cycle-20261202-224951.json` and `cycle-20261202-225055.json`. The
+decoder still needs composed prefill blocks, causal paged attention, and
+whole-prompt validation.
+
 ## 2026-12-02 NVIDIA Qwen native prefill projection cycle
 
 The FP8 attention and NVFP4 feed-forward paths reuse the decoder's packed

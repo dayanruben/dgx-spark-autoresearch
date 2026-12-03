@@ -1,6 +1,11 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include "qwen38_prefill_gemm.cuh"
+
+extern "C" __device__ float __nv_logf(float);
+extern "C" __device__ float __nv_expf(float);
+
 namespace {
 
 constexpr int KeyHeads = 16;
@@ -179,7 +184,199 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
     }
 }
 
+// Match the Triton exponent and division in prompt convolution and gating.
+__device__ __forceinline__ float prefill_exp(float x) {
+    float result;
+    const float scaled = x * 1.4426950408889634f;
+    asm("ex2.approx.f32 %0,%1;" : "=f"(result) : "f"(scaled));
+    return result;
+}
+
+__device__ __forceinline__ float prefill_div(float numerator, float denominator) {
+    float result;
+    asm("div.full.f32 %0,%1,%2;" : "=f"(result) : "f"(numerator), "f"(denominator));
+    return result;
+}
+
+__device__ __forceinline__ float prefill_decay(float log_decay) {
+    constexpr float LogMinNormal = -87.33654f;
+    if (log_decay >= LogMinNormal) return __nv_expf(log_decay);
+    // Preserve subnormal gates despite the translation unit's FTZ setting.
+    const double wide = exp(static_cast<double>(log_decay));
+    float decay;
+    asm("cvt.rn.f32.f64 %0,%1;" : "=f"(decay) : "d"(wide));
+    return decay;
+}
+
+constexpr int PrepareThreads = 128;
+constexpr int PrepareGroup = 16;
+constexpr int PrepareElements = HeadWidth / PrepareGroup;
+
+__device__ __forceinline__ float prefill_square_sum(const float (&values)[PrepareElements]) {
+    // The prompt reductions use eight adjacent elements per lane.
+    float square = values[1] * values[1];
+    square = fmaf(values[0], values[0], square);
+#pragma unroll
+    for (int i = 2; i < PrepareElements; ++i) {
+        square = fmaf(values[i], values[i], square);
+    }
+    const unsigned mask = __activemask();
+#pragma unroll
+    for (int step = PrepareGroup / 2; step > 0; step /= 2) {
+        square += __shfl_xor_sync(mask, square, step, PrepareGroup);
+    }
+    return square;
+}
+
+template<int RowsPerGroup>
+__global__ void prepare_gdn_prefill(
+    const __nv_bfloat16* __restrict__ qkvz, const __nv_bfloat16* __restrict__ ba,
+    const __nv_bfloat16* __restrict__ weights, const float* __restrict__ a_log,
+    const __nv_bfloat16* __restrict__ dt_bias, const __nv_bfloat16* __restrict__ history,
+    __nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
+    __nv_bfloat16* __restrict__ v, float* __restrict__ alpha, float* __restrict__ beta,
+    int rows) {
+    const int feature_head = blockIdx.y;
+    const int lane = threadIdx.x % PrepareGroup;
+    const int group = threadIdx.x / PrepareGroup;
+    const int first = (blockIdx.x * (PrepareThreads / PrepareGroup) + group) * RowsPerGroup;
+    if (first >= rows) return;
+
+    const bool normalize = feature_head < 2 * KeyHeads;
+    const int output_head = normalize ? feature_head % KeyHeads : feature_head - 2 * KeyHeads;
+    const int output_width = normalize ? KeyWidth : ValueWidth;
+    auto* destination = feature_head < KeyHeads ? q : (normalize ? k : v);
+    __nv_bfloat16 taps[History + 1][PrepareElements], input[History][PrepareElements];
+#pragma unroll
+    for (int i = 0; i < PrepareElements; ++i) {
+        const int channel = feature_head * HeadWidth + lane * PrepareElements + i;
+#pragma unroll
+        for (int tap = 0; tap <= History; ++tap) {
+            taps[tap][i] = weights[channel * (History + 1) + tap];
+            if (tap < History) {
+                const int token = first + tap - History;
+                input[tap][i] = token >= 0 ? qkvz[token * QkvzWidth + channel]
+                                           : history[(token + History) * ConvWidth + channel];
+            }
+        }
+    }
+#pragma unroll
+    for (int offset = 0; offset < RowsPerGroup; ++offset) {
+        const int row = first + offset;
+        if (row >= rows) break;
+        float values[PrepareElements];
+#pragma unroll
+        for (int i = 0; i < PrepareElements; ++i) {
+            const int channel = feature_head * HeadWidth + lane * PrepareElements + i;
+            const auto x = qkvz[row * QkvzWidth + channel];
+            float sum = __bfloat162float(__hmul(input[0][i], taps[0][i]));
+#pragma unroll
+            for (int tap = 1; tap < History; ++tap) {
+                sum += __bfloat162float(__hmul(input[tap][i], taps[tap][i]));
+                input[tap - 1][i] = input[tap][i];
+            }
+            sum += __bfloat162float(__hmul(x, taps[History][i]));
+            input[History - 1][i] = x;
+            values[i] = __bfloat162float(
+                __float2bfloat16_rn(prefill_div(sum, 1.0f + prefill_exp(-sum))));
+        }
+        float inverse_norm = 1.0f;
+        if (normalize) {
+            inverse_norm = prefill_div(1.0f, sqrtf(prefill_square_sum(values) + Epsilon));
+        } else if (lane == 0) {
+            const int ba_offset = row * 2 * ValueHeads + output_head;
+            const float a = __bfloat162float(ba[ba_offset + ValueHeads]);
+            const float b = __bfloat162float(ba[ba_offset]);
+            const float x = a + __bfloat162float(dt_bias[output_head]);
+            const float softplus = x > 20.0f ? x
+                : (x > 0.0f ? x + __nv_logf(1.0f + prefill_exp(-x))
+                              : __nv_logf(1.0f + prefill_exp(x)));
+            const int index = row * ValueHeads + output_head;
+            alpha[index] = prefill_decay(-prefill_exp(a_log[output_head]) * softplus);
+            beta[index] = prefill_div(1.0f, 1.0f + prefill_exp(-b));
+        }
+        auto* result = destination + row * output_width + output_head * HeadWidth
+                                      + lane * PrepareElements;
+#pragma unroll
+        for (int i = 0; i < PrepareElements; ++i) {
+            result[i] = __float2bfloat16_rn(values[i] * inverse_norm);
+        }
+    }
+}
+
+__global__ void finish_gdn_prefill(
+    const __nv_bfloat16* __restrict__ qkvz, const __nv_bfloat16* __restrict__ weights,
+    __nv_bfloat16* __restrict__ history, __nv_bfloat16* __restrict__ output,
+    int rows, int norm_blocks) {
+    constexpr int Groups = Threads / PrepareGroup;
+    if (blockIdx.x >= norm_blocks) {
+        const int channel = (blockIdx.x - norm_blocks) * Threads + threadIdx.x;
+        if (channel < ConvWidth) {
+#pragma unroll
+            for (int i = 0; i < History; ++i) {
+                const int token = rows - History + i;
+                history[i * ConvWidth + channel] = token >= 0
+                    ? qkvz[token * QkvzWidth + channel]
+                    : history[(token + History) * ConvWidth + channel];
+            }
+        }
+        return;
+    }
+    const int group = blockIdx.x * Groups + threadIdx.x / PrepareGroup;
+    if (group >= rows * ValueHeads) return;
+    const int row = group / ValueHeads;
+    const int head = group % ValueHeads;
+    const int start = (threadIdx.x % PrepareGroup) * PrepareElements;
+    const auto* gate = qkvz + row * QkvzWidth + ConvWidth + head * HeadWidth;
+    auto* y = output + group * HeadWidth;
+    float raw[PrepareElements];
+#pragma unroll
+    for (int i = 0; i < PrepareElements; ++i) {
+        raw[i] = __bfloat162float(y[start + i]);
+    }
+    const float inverse_norm = rsqrtf(prefill_div(prefill_square_sum(raw), HeadWidth) + Epsilon);
+#pragma unroll
+    for (int i = 0; i < PrepareElements; ++i) {
+        const int dim = start + i;
+        const float z = __bfloat162float(gate[dim]);
+        const float silu = z * prefill_div(1.0f, 1.0f + prefill_exp(-z));
+        y[dim] = __float2bfloat16_rn(raw[i] * inverse_norm * __bfloat162float(weights[dim]) * silu);
+    }
+}
+
 }  // namespace
+
+extern "C" int qwen38_gdn_prefill_prepare(
+    const __nv_bfloat16* qkvz, const __nv_bfloat16* ba, const __nv_bfloat16* weights,
+    const float* a_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* history,
+    __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v, float* alpha, float* beta,
+    int rows, void* stream) {
+    if (rows <= 0 || rows > qwen38_prefill::MAX_ROWS) return cudaErrorInvalidValue;
+    constexpr int Groups = PrepareThreads / PrepareGroup;
+    auto s = static_cast<cudaStream_t>(stream);
+    if (rows <= 128) {
+        const dim3 grid((rows + Groups * 4 - 1) / (Groups * 4), 2 * KeyHeads + ValueHeads);
+        prepare_gdn_prefill<4><<<grid, PrepareThreads, 0, s>>>(
+            qkvz, ba, weights, a_log, dt_bias, history, q, k, v, alpha, beta, rows);
+    } else {
+        const dim3 grid((rows + Groups * 2 - 1) / (Groups * 2), 2 * KeyHeads + ValueHeads);
+        prepare_gdn_prefill<2><<<grid, PrepareThreads, 0, s>>>(
+            qkvz, ba, weights, a_log, dt_bias, history, q, k, v, alpha, beta, rows);
+    }
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_gdn_prefill_finish(
+    const __nv_bfloat16* qkvz, const __nv_bfloat16* weights, __nv_bfloat16* history,
+    __nv_bfloat16* output, int rows, void* stream) {
+    if (rows <= 0 || rows > qwen38_prefill::MAX_ROWS) return cudaErrorInvalidValue;
+    constexpr int Groups = Threads / PrepareGroup;
+    const int norm_blocks = (rows * ValueHeads + Groups - 1) / Groups;
+    const int history_blocks = (ConvWidth + Threads - 1) / Threads;
+    finish_gdn_prefill<<<norm_blocks + history_blocks, Threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        qkvz, weights, history, output, rows, norm_blocks);
+    return cudaGetLastError();
+}
 
 extern "C" int qwen38_gdn_decode(
     const __nv_bfloat16* qkvz, const __nv_bfloat16* ba, const __nv_bfloat16* conv_weights,
