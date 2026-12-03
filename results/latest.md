@@ -1,5 +1,95 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Shared prompt checkpoints across Qwen slots
+
+Signed revision `2beed974dc75a3f6fd414ba6f1623d5baa5085b5`
+captures Gated DeltaNet state at a full tile boundary inside the original
+prompt pass. It saves the FP32 recurrence, BF16 convolution history and
+DFlash2 window and cursor. A sibling slot can import the target KV pages
+and recurrent snapshot when the token prefix and original prompt
+shape match. A later turn can restore within the measured BA
+reduction class and attention partition. The worker checks the
+loaded cuBLAS and cuBLASLt 13.1.1.3 builds and unified-memory headroom
+before allocating the extra checkpoints. The existing coarse cache
+serves other cases.
+
+The signed build used the NVIDIA Sync target and DFlash2 snapshots,
+E4M3 KV and four slots of 262,144 positions. Each client ran three
+turns with 9,122 initial tokens, temperature zero, seed 42 and a
+96-token output cap. Throughput is aggregate. TTFT and decode rates
+are medians over the corresponding turns. The pinned vLLM replays
+used a shared KV arena and produced different greedy completions.
+
+| Clients | Previous native tok/s | Signed tok/s | Pinned vLLM tok/s | Signed cold / warm TTFT | Signed cold / warm decode tok/s per stream |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 20.36 | 21.62 | 14.30 | 3.51 s / 130 ms | 39.82 / 27.65 |
+| 4 | 51.56 | 66.66 | 27.67 | 3.93 s / 266 ms | 29.44 / 19.56 |
+| 8 | 59.41 | 67.51 | 29.78 | 5.78 s / 4.13 s | 29.39 / 19.25 |
+
+The signed build matched all 39 native completions. At four clients,
+cold decode rose from 23.60 to 29.44 tok/s per stream and warm TTFT
+fell from 594 to 266 ms. Cold SSE-gap p95 rose from 141.97 to 148.28 ms.
+vLLM leads cold decode at one and four clients with 44.20 and
+34.88 tok/s per stream and leads one-client warm decode with
+31.04 tok/s. Full-context generation quality remains open.
+
+The 18,207-token replay matched all 15 native completions. At four
+clients, throughput rose from 31.01 to 45.33 tok/s. Cold TTFT fell
+from 9.40 to 8.25 s and warm TTFT fell from 1,150 to 301 ms.
+One-client throughput rose from 13.90 to 15.49 tok/s, with warm TTFT
+down from 984 to 149 ms. The four-slot process had 58.13 GiB
+available after loading the model on the standard replay.
+
+The real-weight test matched all 4,469,760 BF16 logits across 13
+checkpoint and five coarse restores with different suffixes. The exact
+signed revision passed strict Clippy, 26 Rust tests, 25 formal
+configurations and 31 expected mutation checks. The scheduler
+conformance traces exercise the same-shape import, compatible local
+restore and incompatible-shape fallback. The live HTTP smoke covered
+Responses streaming, non-streaming and function calls.
+
+The signed build and GPU checks are in
+`results/autoresearch-qwen38-decode-mix-20261203/verified-2beed97/`.
+The build receipt is `cycle-20261203-084936.json`, the formal, Clippy
+and unit receipts are `cycle-20261203-085009.json`,
+`cycle-20261203-085010.json` and `cycle-20261203-085031.json`, and the
+logit parity receipt is `cycle-20261203-085056.json`. The standard
+and extended HTTP receipts are `cycle-20261203-085142.json` and
+`cycle-20261203-085243.json`.
+
+The SM121a compiler reported 239 registers per thread for checkpoint
+capture with full tiles and 241 with a partial tail. Both variants had zero
+spills. Achieved bandwidth, observed active warps and stall counters
+remain unmeasured.
+
+On the shared-checkpoint prototype, the first cold request populated
+the 9,088-token prefix. The other three four-client requests each reused
+896 more tokens than the private-checkpoint control. In the two shared
+replays around that control, four-client throughput averaged 65.85
+versus 61.80 tok/s, median cold TTFT averaged 3.94 versus 4.37 s, and
+cold decode averaged 29.32 versus 25.07 tok/s per stream. The mean
+four-client cold SSE-gap p95 rose from 140.79 to 144.15 ms. At eight
+clients, the shared trials averaged 68.68 versus 65.18 tok/s and
+5.75 versus 6.61 s cold TTFT. All 117 native completion records matched
+the previous signed engine across the three replays. Raw data and
+receipts are in `results/autoresearch-qwen38-decode-mix-20261203/shared-paired/`.
+
+### Scheduling short cached suffixes
+
+An isolated build tested up to three extra short prefills before the
+next decode step. Only same-shape checkpoint imports with at most 64
+tokens left in the prompt took the extra turn. Three four-client
+control runs averaged 65.28 tok/s and 3.94 s cold TTFT. One extra
+prefill reached 66.84 tok/s and 3.83 s. Two runs allowing three extra
+prefills averaged 66.07 tok/s and 3.77 s. Mean cold decode was 29.47,
+29.12 and 29.77 tok/s per stream, respectively.
+
+The eight-client pair reached 66.91 and 67.90 tok/s. Cold TTFT fell
+from 5.67 to 5.13 s and warm TTFT rose from 3.97 to 4.12 s. All 120
+completions matched the signed `c14363f` native control. The scheduling policy
+remains experimental. Raw data and receipts are in
+`results/autoresearch-qwen38-decode-mix-20261203/short-prefill-trial/`.
+
 ## 2026-12-03 Cold decode scheduling and prompt checkpoints
 
 The signed `c14363f` engine ran the same three-turn coding replay on
@@ -91,9 +181,8 @@ Aggregate throughput rose from 13.90 to 15.56 tok/s at one client and
 from 31.01 to 40.63 tok/s at four. Median warm TTFT fell from 984 to
 148 ms at one client and from 1,150 to 303 ms at four. The comparison
 is in `extended-trial/`, with receipts `cycle-20261203-082229.json`
-and `cycle-20261203-082318.json`. The guard was tested on cuBLAS
-13.1.1.3. Runtime version enforcement and cache conformance are still
-open for production integration.
+and `cycle-20261203-082318.json`. The isolated build used cuBLAS
+13.1.1.3.
 
 The raw traces, trial patches, and output comparisons are under
 `results/autoresearch-qwen38-decode-mix-20261203/`. The signed profiling

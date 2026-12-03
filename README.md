@@ -12,6 +12,8 @@ model quality, or serving functionality.
 
 ## Measured performance on DGX Spark
 
+The [shared prompt-checkpoint results](results/latest.md#2026-12-03-shared-prompt-checkpoints-across-qwen-slots)
+measure local and cross-slot cache reuse on the NVIDIA Sync Qwen3.8 27B NVFP4 checkpoint.
 The [concurrent DFlash2 results](results/latest.md#2026-12-03-concurrent-dflash2-on-the-spark)
 record matched one-, four-, and eight-stream coding replays with the
 NVIDIA Sync Qwen3.8 27B NVFP4 checkpoint.
