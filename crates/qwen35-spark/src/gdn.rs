@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use ds_config::{hw, qwen35};
 
 use crate::{
-    QWEN38_PREFILL_CHUNK_ROWS,
+    QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     nvfp4::Qwen38Checkpoint,
 };
@@ -275,30 +275,32 @@ impl GdnLayer {
         state: &GdnState,
         snapshots: &mut GdnState,
         scratch: &mut GdnScratch,
+        offset: usize,
         stream: &Q35Stream,
     ) -> Result<()> {
         let GdnPrefillInput { qkvz, ba, rows, slot } = *input;
+        let end = offset + rows;
         ensure!(
-            rows > 0 && rows <= scratch.rows && rows <= snapshots.rows && slot < state.rows
-                && qkvz.len() >= rows * QKVZ_WIDTH && ba.len() >= rows * BA_WIDTH,
+            (1..=MAX_ROWS).contains(&rows) && end <= scratch.rows && end <= snapshots.rows
+                && slot < state.rows && qkvz.len() >= end * QKVZ_WIDTH && ba.len() >= end * BA_WIDTH,
             "incompatible Gated DeltaNet verification inputs"
         );
         // SAFETY: The source slot and chronological snapshot rows fit separate
         // allocations. Projection and scratch buffers cover the entire suffix.
         let code = unsafe {
             qwen38_gdn_verify(
-                qkvz.as_ptr(),
-                ba.as_ptr(),
+                qkvz.as_ptr().wrapping_add(offset * QKVZ_WIDTH),
+                ba.as_ptr().wrapping_add(offset * BA_WIDTH),
                 self.conv.as_ptr(),
                 self.a_log.as_ptr(),
                 self.dt_bias.as_ptr(),
                 self.norm.as_ptr(),
                 state.history.as_ptr().wrapping_add(slot * HISTORY_ELEMENTS),
                 state.recurrent.as_ptr().wrapping_add(slot * STATE_ELEMENTS),
-                snapshots.history.as_mut_ptr(),
-                snapshots.recurrent.as_mut_ptr(),
-                scratch.convolved.as_mut_ptr(),
-                scratch.output.as_mut_ptr(),
+                snapshots.history.as_mut_ptr().wrapping_add(offset * HISTORY_ELEMENTS),
+                snapshots.recurrent.as_mut_ptr().wrapping_add(offset * STATE_ELEMENTS),
+                scratch.convolved.as_mut_ptr().wrapping_add(offset * CONV_WIDTH),
+                scratch.output.as_mut_ptr().wrapping_add(offset * qwen35::SSM_INNER_SIZE),
                 i32::try_from(rows)?,
                 stream.raw(),
             )
@@ -484,6 +486,15 @@ impl GdnState {
             (1..=MAX_ROWS).contains(&rows),
             "invalid Gated DeltaNet state capacity {rows}"
         );
+        Self::allocate(rows, active_layers, stream)
+    }
+
+    pub(crate) fn alloc_verification(rows: usize, active_layers: usize, stream: &Q35Stream) -> Result<Self> {
+        ensure!((1..=QWEN38_VERIFICATION_ROWS).contains(&rows), "invalid Gated DeltaNet verification capacity {rows}");
+        Self::allocate(rows, active_layers, stream)
+    }
+
+    fn allocate(rows: usize, active_layers: usize, stream: &Q35Stream) -> Result<Self> {
         ensure!(
             (1..=qwen35::NUM_TRUNK_LAYERS).contains(&active_layers),
             "invalid Gated DeltaNet active layer count {active_layers}"
@@ -550,6 +561,15 @@ impl GdnScratch {
             (1..=MAX_ROWS).contains(&rows),
             "invalid Gated DeltaNet scratch capacity {rows}"
         );
+        Self::allocate(rows)
+    }
+
+    pub(crate) fn alloc_verification(rows: usize) -> Result<Self> {
+        ensure!((1..=QWEN38_VERIFICATION_ROWS).contains(&rows), "invalid recurrent verification scratch capacity {rows}");
+        Self::allocate(rows)
+    }
+
+    fn allocate(rows: usize) -> Result<Self> {
         Ok(Self {
             convolved: Q35Buf::alloc(rows * CONV_WIDTH)?,
             output: Q35Buf::alloc(rows * qwen35::SSM_INNER_SIZE)?,

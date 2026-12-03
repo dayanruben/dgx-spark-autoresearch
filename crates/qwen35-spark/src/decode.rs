@@ -27,7 +27,7 @@ use crate::{
 #[path = "decode_verify.rs"]
 mod verification;
 pub(crate) use verification::{DraftPrefix, Qwen38Speculation};
-pub use verification::{Qwen38VerificationScratch, Qwen38VerifiedSuffix};
+pub use verification::{Qwen38VerificationScratch, Qwen38VerifiedBatch, Qwen38VerifiedSuffix};
 
 const ATTENTION_LAYERS: usize = NUM_TRUNK_LAYERS / FULL_ATTENTION_INTERVAL;
 const RECURRENT_LAYERS: usize = NUM_TRUNK_LAYERS - ATTENTION_LAYERS;
@@ -506,7 +506,7 @@ impl Qwen38Decode {
         scratch: &mut Nvfp4DecodeScratch,
         rows: usize,
     ) -> Result<()> {
-        self.head.decode(hidden, logits, rows, scratch, self.stream())
+        self.head.prefill(hidden, logits, rows, scratch, self.stream())
     }
 }
 

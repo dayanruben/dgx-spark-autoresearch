@@ -181,7 +181,7 @@ fn select_reference(
         .candidate_ids
         .copy_from_host(&candidates, stream)?;
     draft.buffers.unary.copy_from_host(&unary, stream)?;
-    draft.select(stream)?;
+    draft.select(1, stream)?;
     draft.read_proposals(target)
 }
 
@@ -221,12 +221,12 @@ fn compare_layers(
     dir: &Path,
 ) -> Result<Vec<Value>> {
     let stream = target.stream();
-    begin(&mut draft.buffers, target)?;
+    begin(&mut draft.buffers, target, QUERIES)?;
     let mut trace = Vec::new();
-    for (i, (layer, state)) in draft.layers.iter().zip(&mut cache.layers).enumerate() {
+    for (i, layer) in draft.layers.iter().enumerate() {
         layer.attend(
             &mut draft.buffers,
-            state,
+            &mut [&mut *cache],
             &draft.rope,
             &mut draft.blas,
             i,
@@ -246,7 +246,7 @@ fn compare_layers(
             QUERIES * QUERY_WIDTH,
             stream,
         )?;
-        layer.feed_forward(&mut draft.buffers, &mut draft.blas, stream)?;
+        layer.feed_forward(&mut draft.buffers, &mut draft.blas, QUERIES, stream)?;
         trace.push(json!({"query": query, "attention": attention}));
     }
     Ok(trace)
@@ -381,4 +381,209 @@ fn native_dflash2_replays_pinned_proposals() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn capture_draft(target: &Qwen38Decode, run: impl FnOnce() -> Result<()>) -> Result<Q35Graph> {
+    let stream = target.stream();
+    stream.sync()?;
+    Q35Graph::begin_capture(stream)?;
+    let forward = run();
+    let graph = Q35Graph::end_capture(stream);
+    forward?;
+    let graph = graph?;
+    graph.launch(stream)?;
+    stream.sync()?;
+    Ok(graph)
+}
+
+fn measure_drafts(
+    stream: &Q35Stream,
+    independent: &Q35Graph,
+    packed: &Q35Graph,
+) -> Result<([f64; 6], [f64; 6])> {
+    let measure = |graph: &Q35Graph| -> Result<f64> {
+        let start = Instant::now();
+        graph.launch(stream)?;
+        stream.sync()?;
+        Ok(start.elapsed().as_secs_f64() * 1_000.0)
+    };
+    let mut separate_ms = [0.0; 6];
+    let mut packed_ms = [0.0; 6];
+    for (i, (a, b)) in separate_ms.iter_mut().zip(&mut packed_ms).enumerate() {
+        if i % 2 == 0 {
+            *a = measure(independent)?;
+            *b = measure(packed)?;
+        } else {
+            *b = measure(packed)?;
+            *a = measure(independent)?;
+        }
+    }
+    Ok((separate_ms, packed_ms))
+}
+
+#[test]
+#[ignore = "requires idle GB10 and a real-weight QWEN38_DFLASH2_REFERENCE_DIR trace"]
+fn packed_drafts_isolate_requests() -> Result<()> {
+    let (dir, reference) = load_reference()?;
+    let anchors: Vec<_> = reference
+        .cases
+        .iter()
+        .flat_map(|case| &case.rounds)
+        .take(MAX_DECODE_BATCH)
+        .map(|round| {
+            let ids = round.integers(&dir, "query_ids")?;
+            Ok(u32::try_from(
+                *ids.first().context("missing draft anchor")?,
+            )?)
+        })
+        .collect::<Result<_>>()?;
+    ensure!(
+        anchors.len() == MAX_DECODE_BATCH,
+        "need four recorded anchors"
+    );
+    let first = reference
+        .cases
+        .iter()
+        .find(|case| (WINDOW..=RING).contains(&case.prompt_tokens))
+        .and_then(|case| case.rounds.first())
+        .context("missing full-window DFlash2 case")?;
+    let (tensor, features) = first.tensor(&dir, "aux")?;
+    let &[rows, TARGET_FEATURE_WIDTH] = tensor.shape.as_slice() else {
+        anyhow::bail!("invalid full-window target feature geometry");
+    };
+    ensure!(
+        (WINDOW + 17..=RING).contains(&rows),
+        "short full-window draft fixture"
+    );
+
+    let target = Qwen38Decode::load(1, 2, 16)?;
+    let stream = target.stream();
+    let mut draft = DFlash2Draft::load_with_requests(&target, RING, MAX_DECODE_BATCH)?;
+    let mut data = Q35Buf::alloc(rows * TARGET_FEATURE_WIDTH)?;
+    data.copy_from_bytes_staged(&features, stream)?;
+    let positions = [rows, rows - 3, rows - 8, rows - 17];
+    let mut contexts = positions
+        .map(|_| draft.context())
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    for (context, position) in contexts.iter_mut().zip(positions) {
+        draft.append_context(context, &target, 0, &data, rows, position)?;
+    }
+    let mut independent_tokens = Q35Buf::alloc(MAX_DECODE_BATCH * QUERIES)?;
+    let mut packed_tokens = Q35Buf::alloc(MAX_DECODE_BATCH * QUERIES)?;
+    let mut device_anchors = Q35Buf::alloc(MAX_DECODE_BATCH)?;
+    let mut device_positions = Q35Buf::alloc(MAX_DECODE_BATCH)?;
+    let device_lengths = positions
+        .into_iter()
+        .map(i32::try_from)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    device_anchors.copy_from_host(&anchors, stream)?;
+    device_positions.copy_from_host(&device_lengths, stream)?;
+    // Warm both cuBLAS shapes before capture.
+    draft.propose(&mut contexts[0], &target, anchors[0])?;
+    for i in 0..MAX_DECODE_BATCH {
+        draft.stage_device(&device_anchors, &device_positions, i, stream)?;
+    }
+    let mut batch = contexts.iter_mut().collect::<Vec<_>>();
+    draft.forward_requests(&mut batch, &target)?;
+    let packed = capture_draft(&target, || {
+        for i in 0..MAX_DECODE_BATCH {
+            draft.stage_device(&device_anchors, &device_positions, i, stream)?;
+        }
+        draft.forward_requests(&mut batch, &target)?;
+        for i in 0..MAX_DECODE_BATCH {
+            draft.copy_suffix(&mut packed_tokens, i * QUERIES, i, stream)?;
+        }
+        Ok(())
+    })?;
+    let independent = capture_independent_drafts(
+        &mut draft,
+        &target,
+        &mut contexts,
+        &device_anchors,
+        &device_positions,
+        &mut independent_tokens,
+    )?;
+    let (separate_ms, packed_ms) = measure_drafts(stream, &independent, &packed)?;
+    let control = read_batch_ids(&independent_tokens, stream)?;
+    let trial = read_batch_ids(&packed_tokens, stream)?;
+    check_draft_isolation(
+        &packed,
+        &packed_tokens,
+        &mut device_anchors,
+        &anchors,
+        &trial,
+        stream,
+    )?;
+    let receipt = json!({"positions": positions, "anchors": anchors, "independent_ids": control,
+                         "packed_ids": trial, "independent_ms": separate_ms, "packed_ms": packed_ms});
+    if let Some(path) = std::env::var_os("QWEN38_PACKED_DRAFT_RECEIPT") {
+        fs::write(path, serde_json::to_vec_pretty(&receipt)?)?;
+    }
+    Ok(())
+}
+
+fn capture_independent_drafts(
+    draft: &mut DFlash2Draft,
+    target: &Qwen38Decode,
+    contexts: &mut [DFlash2Context],
+    anchors: &Q35Buf<u32>,
+    positions: &Q35Buf<i32>,
+    tokens: &mut Q35Buf<u32>,
+) -> Result<Q35Graph> {
+    let stream = target.stream();
+    capture_draft(target, || {
+        for (i, context) in contexts.iter_mut().enumerate() {
+            draft
+                .buffers
+                .query_ids
+                .copy_range_from_device(0, anchors, i, 1, stream)?;
+            draft
+                .buffers
+                .position
+                .copy_range_from_device(0, positions, i, 1, stream)?;
+            draft.forward(context, target)?;
+            draft.copy_suffix(tokens, i * QUERIES, 0, stream)?;
+        }
+        Ok(())
+    })
+}
+
+fn check_draft_isolation(
+    graph: &Q35Graph,
+    tokens: &Q35Buf<u32>,
+    anchors: &mut Q35Buf<u32>,
+    original_anchors: &[u32],
+    original_tokens: &[u32],
+    stream: &Q35Stream,
+) -> Result<()> {
+    ensure!(
+        original_anchors[0] != original_anchors[1],
+        "expected distinct fixture anchors"
+    );
+    for (index, block) in original_tokens.as_chunks::<QUERIES>().0.iter().enumerate() {
+        ensure!(
+            block[0] == original_anchors[index],
+            "draft anchor added to the wrong slot"
+        );
+    }
+    anchors.copy_from_host(&[original_anchors[1]], stream)?;
+    graph.launch(stream)?;
+    let revised = read_batch_ids(tokens, stream)?;
+    ensure!(
+        revised[0] == original_anchors[1] && revised[1..QUERIES] != original_tokens[1..QUERIES],
+        "new anchor did not change the first draft"
+    );
+    ensure!(
+        revised[QUERIES..] == original_tokens[QUERIES..],
+        "one anchor changed a different request's proposals"
+    );
+    Ok(())
+}
+
+fn read_batch_ids(tokens: &Q35Buf<u32>, stream: &Q35Stream) -> Result<Vec<u32>> {
+    let mut result = vec![0; tokens.len()];
+    tokens.copy_to_host(&mut result, stream)?;
+    stream.sync()?;
+    Ok(result)
 }

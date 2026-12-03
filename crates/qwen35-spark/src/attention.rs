@@ -5,15 +5,16 @@ use std::{
     ptr::null_mut,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ds_config::qwen35::{
     CONTEXT_LENGTH, FULL_ATTENTION_INTERVAL, HEAD_DIM, NUM_ATTENTION_HEADS, NUM_KEY_VALUE_HEADS,
     NUM_TRUNK_LAYERS, ROPE_DIM,
 };
 
 use crate::{
-    QWEN38_PREFILL_CHUNK_ROWS,
+    QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
+    engine::MAX_DECODE_BATCH,
     nvfp4::Qwen38Checkpoint,
 };
 
@@ -430,41 +431,83 @@ impl<'batch> AttentionChunk<'batch> {
         Ok(())
     }
 
-    pub(crate) fn stage_verification(
-        &self,
-        lengths: &mut Q35Buf<i32>,
-        stream: &Q35Stream,
-    ) -> Result<()> {
-        ensure!(self.rows <= MAX_ROWS, "verification exceeds the Qwen decode row limit");
-        let mut host = [0; MAX_ROWS];
-        for (i, length) in host[..self.rows].iter_mut().enumerate() {
-            *length = i32::try_from(self.prefix + i + 1)?;
+}
+
+/// One independent chronological suffix within the packed projections.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VerificationSpan {
+    pub(crate) slot: usize,
+    pub(crate) offset: usize,
+    pub(crate) rows: usize,
+    prefix: usize,
+}
+
+/// Packed rows with unique writable cache slots in one arena.
+#[derive(Debug)]
+pub(crate) struct VerificationLayout<'a> {
+    batch: &'a AttentionBatch,
+    spans: [VerificationSpan; MAX_DECODE_BATCH],
+    count: usize,
+    pub(crate) rows: usize,
+}
+
+impl<'a> VerificationLayout<'a> {
+    pub(crate) fn new(chunks: &[AttentionChunk<'a>]) -> Result<Self> {
+        let first = chunks.first().context("missing verification suffix")?;
+        ensure!(chunks.len() <= MAX_DECODE_BATCH, "too many verification suffixes");
+        let mut spans = [VerificationSpan::default(); MAX_DECODE_BATCH];
+        let mut slots = [false; MAX_ROWS];
+        let mut rows = 0;
+        for (span, chunk) in spans.iter_mut().zip(chunks) {
+            let slot = chunk.slot;
+            ensure!(
+                std::ptr::eq(first.batch, chunk.batch) && !slots[slot] && chunk.rows <= MAX_ROWS,
+                "verification suffixes must have distinct slots in the same arena"
+            );
+            slots[slot] = true;
+            *span = VerificationSpan { slot, offset: rows, rows: chunk.rows, prefix: chunk.prefix };
+            rows += chunk.rows;
+        }
+        ensure!(rows <= QWEN38_VERIFICATION_ROWS, "verification batch exceeds its row limit");
+        Ok(Self { batch: first.batch, spans, count: chunks.len(), rows })
+    }
+
+    pub(crate) fn validate_arena(&self, slots: usize, pages: usize, context: usize) -> Result<()> {
+        self.batch.validate_arena(slots, pages, context)
+    }
+
+    pub(crate) fn spans(&self) -> &[VerificationSpan] {
+        &self.spans[..self.count]
+    }
+
+    pub(crate) fn stage(&self, lengths: &mut Q35Buf<i32>, stream: &Q35Stream) -> Result<()> {
+        let mut host = [0; QWEN38_VERIFICATION_ROWS];
+        for &VerificationSpan { offset, rows, prefix, .. } in self.spans() {
+            for (i, length) in host[offset..offset + rows].iter_mut().enumerate() {
+                *length = i32::try_from(prefix + i + 1)?;
+            }
         }
         lengths.copy_from_host(&host[..self.rows], stream)
     }
 
-    pub(crate) fn verification<'a>(&'a self, lengths: &'a Q35Buf<i32>) -> VerificationAttention<'a> {
+    pub(crate) fn attention<'b>(&'b self, lengths: &'b Q35Buf<i32>) -> VerificationAttention<'b, 'a> {
         VerificationAttention {
-            batch: self.batch,
+            layout: self,
             lengths,
-            slot: self.slot,
-            rows: self.rows,
         }
     }
 }
 
-/// A block of causal queries whose writable positions belong to one request.
-pub(crate) struct VerificationAttention<'a> {
-    batch: &'a AttentionBatch,
+pub(crate) struct VerificationAttention<'a, 'batch> {
+    pub(crate) layout: &'a VerificationLayout<'batch>,
     lengths: &'a Q35Buf<i32>,
-    slot: usize,
-    pub(crate) rows: usize,
 }
 
-struct AttentionQuery<'a> {
+struct AttentionQuery {
     table: *const i32,
-    lengths: &'a Q35Buf<i32>,
+    lengths: *const i32,
     stride: usize,
+    offset: usize,
     rows: usize,
     sequences: usize,
     context: usize,
@@ -541,18 +584,16 @@ impl AttentionScratch {
     /// # Errors
     /// Returns an error for an invalid row count or failed device allocation.
     pub fn alloc(rows: usize) -> Result<Self> {
+        ensure!((1..=MAX_ROWS).contains(&rows), "invalid attention scratch row count {rows}");
         Self::alloc_with_partials(rows, rows.max(MAX_SPLITS))
     }
 
     pub(crate) fn alloc_verification(rows: usize) -> Result<Self> {
-        Self::alloc_with_partials(rows, rows.saturating_mul(MAX_SPLITS))
+        ensure!((1..=QWEN38_VERIFICATION_ROWS).contains(&rows), "invalid verification attention row count {rows}");
+        Self::alloc_with_partials(rows, rows.min(MAX_ROWS) * MAX_SPLITS)
     }
 
     fn alloc_with_partials(rows: usize, partial_rows: usize) -> Result<Self> {
-        ensure!(
-            (1..=MAX_ROWS).contains(&rows),
-            "invalid attention scratch row count {rows}"
-        );
         Ok(Self {
             q: Q35Buf::alloc(rows * ATTENTION_WIDTH)?,
             gate: Q35Buf::alloc(rows * ATTENTION_WIDTH)?,
@@ -608,8 +649,9 @@ impl PagedAttention {
         batch.validate_buffers(qkv, rope, cache, scratch)?;
         let query = AttentionQuery {
             table: batch.table.as_ptr(),
-            lengths: &batch.lengths,
+            lengths: batch.lengths.as_ptr(),
             stride: batch.stride,
+            offset: 0,
             rows,
             sequences: rows,
             context: batch.context,
@@ -620,35 +662,39 @@ impl PagedAttention {
     pub(crate) fn verify(
         &self,
         qkv: &Q35Buf<u16>,
-        plan: &VerificationAttention<'_>,
+        plan: &VerificationAttention<'_, '_>,
         rope: &AttentionRope,
         cache: &mut AttentionCache,
         scratch: &mut AttentionScratch,
         stream: &Q35Stream,
     ) -> Result<()> {
-        let batch = plan.batch;
-        let rows = plan.rows;
+        let batch = plan.layout.batch;
+        let rows = plan.layout.rows;
         ensure!(
             rows <= scratch.rows && plan.lengths.len() >= rows && qkv.len() >= rows * QKV_WIDTH
                 && cache.pages == batch.arena_pages && rope.positions >= batch.context,
             "incompatible Qwen verification attention buffers"
         );
-        let query = AttentionQuery {
-            table: batch.table.as_ptr().wrapping_add(plan.slot * batch.stride),
-            lengths: plan.lengths,
-            // All queries share this table. Each length selects a distinct writable KV position.
-            stride: 0,
-            rows,
-            sequences: 1,
-            context: batch.context,
-        };
-        self.decode_queries(qkv, &query, rope, cache, scratch, stream)
+        for &VerificationSpan { slot, offset, rows, .. } in plan.layout.spans() {
+            let query = AttentionQuery {
+                table: batch.table.as_ptr().wrapping_add(slot * batch.stride),
+                lengths: plan.lengths.as_ptr().wrapping_add(offset),
+                stride: 0,
+                offset,
+                rows,
+                // Hold each suffix to the same split order as independent verification.
+                sequences: 1,
+                context: batch.context,
+            };
+            self.decode_queries(qkv, &query, rope, cache, scratch, stream)?;
+        }
+        Ok(())
     }
 
     fn decode_queries(
         &self,
         qkv: &Q35Buf<u16>,
-        query: &AttentionQuery<'_>,
+        query: &AttentionQuery,
         rope: &AttentionRope,
         cache: &mut AttentionCache,
         scratch: &mut AttentionScratch,
@@ -661,19 +707,24 @@ impl PagedAttention {
         ensure!(scratch.partials.len() >= query.rows * splits * NUM_ATTENTION_HEADS * (HEAD_DIM + 2),
             "insufficient Qwen decode attention reduction scratch");
         let splits = i32::try_from(splits)?;
+        let projected = qkv.as_ptr().wrapping_add(query.offset * QKV_WIDTH);
+        let offset = query.offset * ATTENTION_WIDTH;
+        let q = scratch.q.as_mut_ptr().wrapping_add(offset);
+        let gate = scratch.gate.as_mut_ptr().wrapping_add(offset);
+        let output = scratch.output.as_mut_ptr().wrapping_add(offset);
         // SAFETY: Active rows, context and all reachable pages were checked above
         // and before the table and lengths were uploaded. Outputs are distinct.
         let code = unsafe {
             qwen38_prepare_attention(
-                qkv.as_ptr(),
+                projected,
                 self.q_weight.as_ptr(),
                 self.k_weight.as_ptr(),
                 rope.table.as_ptr(),
                 query.table,
                 stride,
-                query.lengths.as_ptr(),
-                scratch.q.as_mut_ptr(),
-                scratch.gate.as_mut_ptr(),
+                query.lengths,
+                q,
+                gate,
                 cache.data.as_mut_ptr(),
                 null_mut(),
                 m,
@@ -685,13 +736,13 @@ impl PagedAttention {
         // has room for every row's output and for the computed number of splits.
         let code = unsafe {
             qwen38_paged_attention(
-                scratch.q.as_ptr(),
-                scratch.gate.as_ptr(),
+                q,
+                gate,
                 cache.data.as_ptr(),
                 query.table,
                 stride,
-                query.lengths.as_ptr(),
-                scratch.output.as_mut_ptr(),
+                query.lengths,
+                output,
                 null_mut(),
                 scratch.partials.as_mut_ptr(),
                 m,

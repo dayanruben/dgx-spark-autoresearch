@@ -309,6 +309,16 @@ fn write_sse_event(stream: &mut TcpStream, event: &str, payload: &Value) -> Resu
     Ok(())
 }
 
+fn write_dflash2_metrics(body: &mut String, m: &EngineMetrics, mode: &str) {
+    if mode == "qwen38_nvfp4_dflash2" {
+        for (i, count) in m.dflash2_batches.iter().enumerate() {
+            let _ = writeln!(body, "qwen38_dflash2_batches_total{{requests=\"{}\"}} {}", i + 1, count.load(Ordering::Relaxed));
+        }
+        let _ = writeln!(body, "qwen38_dflash2_proposed_tokens_total {}", m.dflash2_proposed_total.load(Ordering::Relaxed));
+        let _ = writeln!(body, "qwen38_dflash2_matched_tokens_total {}", m.dflash2_matched_total.load(Ordering::Relaxed));
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
@@ -376,6 +386,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
             let _ = writeln!(body, "qwen35_mtp_rounds_total {rounds_total}");
             let _ = writeln!(body, "qwen35_mtp_drafts_total {drafts_total}");
             let _ = writeln!(body, "qwen35_mtp_accepted_total {accepted_total}");
+            write_dflash2_metrics(&mut body, m, state.engine.serving_config().mode);
             let _ = writeln!(body, "qwen35_boot_ms {:.2}", state.engine.boot_ms());
             let _ = writeln!(
                 body,

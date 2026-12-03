@@ -17,6 +17,9 @@ use crate::{
 #[path = "decode_speculation_test.rs"]
 mod speculation;
 
+#[path = "decode_verify_batch_test.rs"]
+mod batch;
+
 const SHAPES: &[(usize, usize)] = &[(1, 0), (2, 1), (4, 2), (7, 7), (8, 3), (9, 9)];
 const SAVED_PREFIX: usize = 8192;
 // Most shapes cross the next page boundary during verification.

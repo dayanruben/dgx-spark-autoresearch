@@ -161,7 +161,7 @@ extern "C" int qwen38_gemma_norm_last(
 extern "C" int qwen38_gemma_norm_verify(
     const __nv_bfloat16* input, __nv_bfloat16* residual, const __nv_bfloat16* weights,
     __nv_bfloat16* output, int rows, void* stream) {
-    if (rows < 1 || rows > MaxRows) return cudaErrorInvalidValue;
+    if (rows < 1 || rows > qwen38_prefill::VERIFICATION_ROWS) return cudaErrorInvalidValue;
     return launch_gemma_norm(input, residual, weights, output, rows, 1, false, stream);
 }
 
@@ -206,7 +206,7 @@ extern "C" int qwen38_gdn_ba(
 extern "C" int qwen38_gdn_ba_verify(
     void* handle, const void* weight, const __nv_bfloat16* input, __nv_bfloat16* output,
     int rows, void* stream) {
-    if (rows < 1 || rows > MaxRows) return CUBLAS_STATUS_INVALID_VALUE;
+    if (rows < 1 || rows > qwen38_prefill::VERIFICATION_ROWS) return CUBLAS_STATUS_INVALID_VALUE;
     for (int row = 0; row < rows; ++row) {
         const int status = project_gdn_ba(handle, weight, input + row * Hidden,
             output + row * BaWidth, 1, nullptr, 0, stream);

@@ -9,10 +9,10 @@ use anyhow::{Context, Result, ensure};
 use ds_config::qwen35::{HIDDEN_SIZE, SSM_INNER_SIZE, SSM_TIME_STEP_RANK, VOCAB_SIZE};
 
 use crate::{
-    QWEN38_PREFILL_CHUNK_ROWS,
+    QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     attention::{
         AttentionBatch, AttentionCache, AttentionChunk, AttentionPrefillScratch, AttentionRope,
-        AttentionScratch, PagedAttention, QKV_WIDTH, VerificationAttention,
+        AttentionScratch, PagedAttention, QKV_WIDTH, VerificationAttention, VerificationLayout,
     },
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     fp8::Fp8Linear,
@@ -223,8 +223,12 @@ impl DecodeActivations {
         stream: &Q35Stream,
     ) -> Result<()> {
         let rows = shape.rows();
+        let capacity = match shape {
+            BlockRows::Standard(_) => MAX_ROWS,
+            BlockRows::Verification(_) => QWEN38_VERIFICATION_ROWS,
+        };
         ensure!(
-            (1..=MAX_ROWS).contains(&rows)
+            (1..=capacity).contains(&rows)
                 && self.hidden.len() >= rows * HIDDEN_SIZE
                 && output.len() >= rows * HIDDEN_SIZE
                 && weights.len() == HIDDEN_SIZE,
@@ -546,21 +550,22 @@ impl GdnBlock {
         state: &GdnState,
         snapshots: &mut GdnState,
         scratch: &mut GdnBlockScratch,
-        chunk: PrefillChunk,
+        layout: &VerificationLayout<'_>,
         stream: &Q35Stream,
     ) -> Result<()> {
-        let PrefillChunk { rows, slot } = chunk;
-        let shape = BlockRows::Verification(rows);
+        let shape = BlockRows::Verification(layout.rows);
         self.projections
             .prepare(activations, &mut scratch.input.projections, shape, stream)?;
         self.project_ba(&mut scratch.input, None, shape, stream)?;
-        let input = GdnPrefillInput {
-            qkvz: &scratch.input.projections.qkv,
-            ba: &scratch.input.ba,
-            rows,
-            slot,
-        };
-        self.recurrent.verify(&input, state, snapshots, &mut scratch.gdn, stream)?;
+        for span in layout.spans() {
+            let input = GdnPrefillInput {
+                qkvz: &scratch.input.projections.qkv,
+                ba: &scratch.input.ba,
+                rows: span.rows,
+                slot: span.slot,
+            };
+            self.recurrent.verify(&input, state, snapshots, &mut scratch.gdn, span.offset, stream)?;
+        }
         self.projections.finish(
             scratch.gdn.output(),
             activations,
@@ -695,6 +700,10 @@ impl GdnBlockScratch {
             input: GdnInputScratch::alloc(rows)?,
         })
     }
+
+    pub(crate) fn alloc_verification(rows: usize) -> Result<Self> {
+        Ok(Self { gdn: GdnScratch::alloc_verification(rows)?, input: GdnInputScratch::alloc(rows)? })
+    }
 }
 
 /// Chronological prompt rows belonging to one state slot.
@@ -786,13 +795,13 @@ impl FullAttentionBlock {
     pub(crate) fn verify(
         &self,
         activations: &mut DecodeActivations,
-        plan: &VerificationAttention<'_>,
+        plan: &VerificationAttention<'_, '_>,
         rope: &AttentionRope,
         cache: &mut AttentionCache,
         scratch: &mut FullAttentionBlockScratch,
         stream: &Q35Stream,
     ) -> Result<()> {
-        let shape = BlockRows::Verification(plan.rows);
+        let shape = BlockRows::Verification(plan.layout.rows);
         self.projections
             .prepare(activations, &mut scratch.projections, shape, stream)?;
         self.attention.verify(

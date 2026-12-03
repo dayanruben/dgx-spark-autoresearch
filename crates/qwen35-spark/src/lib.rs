@@ -19,3 +19,7 @@ pub mod tokenizer;
 ///
 /// The caller can reuse the workspace for successive chunks of a longer prompt.
 pub const QWEN38_PREFILL_CHUNK_ROWS: usize = 2048;
+
+// One nine-token speculative block per admitted request.
+pub(crate) const QWEN38_VERIFICATION_ROWS: usize =
+    engine::MAX_DECODE_BATCH * (dflash2::DRAFT_TOKENS + 1);

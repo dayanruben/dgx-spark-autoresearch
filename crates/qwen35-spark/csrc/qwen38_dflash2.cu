@@ -103,7 +103,7 @@ __global__ void grouped_convolution(
     const auto* base = kernel + side * 2 * Hidden;
     const float current = fp32(base[col]) + fp32(delta[group]);
     float value = current * fp32(input[row * Hidden + col]);
-    if (row > 0) {
+    if (row % Queries > 0) {
         const float previous = fp32(base[Hidden + col]) + fp32(delta[Groups + group]);
         value = fmaf(previous, fp32(input[(row - 1) * Hidden + col]), value);
     }
@@ -191,15 +191,17 @@ __global__ void select_candidates(
     const int* __restrict__ ids, const uint32_t* query_ids, uint32_t* __restrict__ tokens) {
     const int lane = threadIdx.x & 31;
     const int candidate = threadIdx.x / 32;
+    const int request = blockIdx.x;
+    const int first = request * (Queries - 1);
     __shared__ float scores[Candidates];
     __shared__ int previous;
-    if (threadIdx.x == 0) previous = query_ids[0];
+    if (threadIdx.x == 0) previous = query_ids[request * Queries];
     __syncthreads();
     for (int step = 0; step < Queries - 1; ++step) {
-        const int entry = step * Candidates + candidate;
+        const int entry = (first + step) * Candidates + candidate;
         const auto* lhs = predecessor + previous * Rank;
         const auto* rhs = successor + ids[entry] * Rank;
-        const auto* h = projected + step * Rank;
+        const auto* h = projected + (first + step) * Rank;
         float dot = 0.0f;
 #pragma unroll
         for (int i = lane; i < Rank; i += 32) {
@@ -214,8 +216,8 @@ __global__ void select_candidates(
             for (int i = 1; i < Candidates; ++i) {
                 if (scores[i] > scores[best]) best = i;
             }
-            previous = ids[step * Candidates + best];
-            tokens[step] = previous;
+            previous = ids[(first + step) * Candidates + best];
+            tokens[first + step] = previous;
         }
         __syncthreads();
     }
@@ -246,14 +248,14 @@ extern "C" int qwen38_dflash2_norm(const BF* input, BF* residual, const BF* weig
 }
 
 extern "C" int qwen38_dflash2_convolve(const BF* input, const BF* coefficients, const BF* kernel,
-    BF* output, int side, void* stream) {
-    grouped_convolution<<<dim3(Hidden / Threads, Queries), Threads, 0, static_cast<cudaStream_t>(stream)>>>(
+    BF* output, int side, int rows, void* stream) {
+    grouped_convolution<<<dim3(Hidden / Threads, rows), Threads, 0, static_cast<cudaStream_t>(stream)>>>(
         input, coefficients, kernel, output, side);
     return cudaGetLastError();
 }
 
-extern "C" int qwen38_dflash2_swiglu(const BF* gate_up, BF* output, void* stream) {
-    swiglu<<<dim3(Intermediate / Threads, Queries), Threads, 0, static_cast<cudaStream_t>(stream)>>>(
+extern "C" int qwen38_dflash2_swiglu(const BF* gate_up, BF* output, int rows, void* stream) {
+    swiglu<<<dim3(Intermediate / Threads, rows), Threads, 0, static_cast<cudaStream_t>(stream)>>>(
         gate_up, output);
     return cudaGetLastError();
 }
@@ -291,8 +293,9 @@ extern "C" int qwen38_dflash2_attention(const BF* qkv, const BF* q_norm, const B
 }
 
 extern "C" int qwen38_dflash2_select(const BF* projected, const BF* predecessor, const BF* successor,
-    const float* unary, const int* ids, const uint32_t* query_ids, uint32_t* tokens, void* stream) {
-    select_candidates<<<1, Candidates * 32, 0, static_cast<cudaStream_t>(stream)>>>(
+    const float* unary, const int* ids, const uint32_t* query_ids, uint32_t* tokens,
+    int requests, void* stream) {
+    select_candidates<<<requests, Candidates * 32, 0, static_cast<cudaStream_t>(stream)>>>(
         projected, predecessor, successor, unary, ids, query_ids, tokens);
     return cudaGetLastError();
 }

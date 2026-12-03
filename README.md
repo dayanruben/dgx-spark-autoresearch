@@ -214,10 +214,11 @@ cargo build --release -p qwen35-spark
 ./target/release/qwen35-spark serve --nvfp4 --host 127.0.0.1 --port 8002 --max-slots 4
 ```
 
-Add `--dflash2` to enable speculative greedy decoding when one request occupies
-the worker. Link the existing NVIDIA Sync draft snapshot at
-`models/qwen38-dflash2`. Overlapping requests use the packed decoder and can
-share completed prompt prefixes. The selected mode is reported by `/health`.
+Add `--dflash2` to batch greedy drafts and target verification across ready
+requests. Link the existing NVIDIA Sync draft snapshot at
+`models/qwen38-dflash2`. The worker shares completed prompt prefixes and uses
+the same target arithmetic during speculative and one-token decoding.
+`/health` reports the selected mode.
 
 For real inference on DGX Spark GB10 with `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf`:
 

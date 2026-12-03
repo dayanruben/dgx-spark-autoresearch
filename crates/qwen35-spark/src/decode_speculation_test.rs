@@ -144,18 +144,20 @@ fn run_draft(
         let prefix = prompt_len + trial.tokens.len() - 1;
         let chunk = AttentionChunk::new(batch, 0, prefix, WIDTH)?;
         let anchor = *trial.tokens.last().context("missing anchor")?;
-        let (verified, count) = lane.score(model, &chunk, anchor)?;
-        for &token in &verified[..count] {
+        let chunks = std::slice::from_ref(&chunk);
+        let scores = lane.score(model, chunks, &[anchor])?;
+        let verified = scores[0].tokens();
+        for &token in verified {
             trial.tokens.push(token);
             if trial.done(tokenizer) {
                 break;
             }
         }
         if !trial.done(tokenizer) {
-            lane.commit(model, &chunk, count)?;
+            lane.commit(model, chunks, &[verified.len()])?;
             model.stream().sync()?;
         }
-        trial.accepted.push(count - 1);
+        trial.accepted.push(verified.len() - 1);
         trial
             .per_step_ms
             .push(start.elapsed().as_secs_f64() * 1_000.0);

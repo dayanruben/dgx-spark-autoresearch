@@ -642,86 +642,117 @@ impl Worker {
         if count == 0 {
             return Ok(());
         }
-        if count == 1 && self.can_speculate(indices[0]) {
-            return self.advance_speculative(indices[0], tokens[0], metrics);
-        }
         let started = Instant::now();
-        let rows = &indices[..count];
-        self.model.set_packed_tokens(&tokens[..count])?;
-        let graph = match self.graphs.entry(mask) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Self::capture(
-                &mut self.model,
-                rows,
-                &self.pages,
-                self.arena_pages,
-            )?),
+        let indices = &indices[..count];
+        let tokens = &tokens[..count];
+        let lengths = &lengths[..count];
+        if self.can_speculate(indices) {
+            return self.advance_speculative(indices, tokens, lengths, metrics);
+        }
+        let logits = if let Some(draft) = &mut self.speculation {
+            let chunks = verification_chunks(&self.prefill, indices, lengths, 1)?;
+            draft.target_step(&mut self.model, &chunks, tokens)?
+        } else {
+            self.model.set_packed_tokens(tokens)?;
+            let graph = match self.graphs.entry(mask) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Self::capture(
+                    &mut self.model,
+                    indices,
+                    &self.pages,
+                    self.arena_pages,
+                )?),
+            };
+            graph.batch.set_lengths(lengths, self.model.stream())?;
+            graph.graph.launch(self.model.stream())?;
+            self.model.logits()
         };
-        graph
-            .batch
-            .set_lengths(&lengths[..count], self.model.stream())?;
-        graph.graph.launch(self.model.stream())?;
         let samples = self.sampler.sample(
-            self.model.logits(),
-            rows.iter()
+            logits,
+            indices.iter()
                 .filter_map(|&i| self.slots[i].job.as_ref().map(Job::sample_parameters)),
             self.model.stream(),
         )?;
-        for (&index, token) in rows.iter().zip(samples) {
+        for (row, (&index, token)) in indices.iter().zip(samples).enumerate() {
             let slot = &mut self.slots[index];
             let job = slot.job.as_mut().context("selected decode job")?;
             job.position += 1;
             if !job.accept(token, &self.tokenizer, metrics) {
                 slot.job = None;
+            } else if job.request.sampling.temperature == 0.0
+                && let Some(draft) = &mut self.speculation
+            {
+                draft.refresh(&self.model, index, job.position - 1, row)?;
             }
         }
         record_decode_rate(count, started, metrics)
     }
 
-    fn can_speculate(&self, slot: usize) -> bool {
-        let (Some(draft), Some(job)) = (&self.speculation, &self.slots[slot].job) else {
+    fn can_speculate(&self, ready: &[usize]) -> bool {
+        let Some(draft) = &self.speculation else {
             return false;
         };
-        job.request.sampling.temperature == 0.0
-            && job.request.sampling.max_tokens.saturating_sub(job.emitted) > 1
-            && draft.ready(slot, job.position)
-            && self.queue.is_empty()
+        self.queue.is_empty()
             && self
                 .slots
                 .iter()
-                .filter(|state| state.job.is_some())
-                .count()
-                == 1
+                .filter_map(|slot| slot.job.as_ref())
+                .all(|job| job.next.is_some())
+            && ready.iter().all(|&slot| {
+                self.slots[slot].job.as_ref().is_some_and(|job| {
+                    job.request.sampling.temperature == 0.0
+                        && job.request.sampling.max_tokens.saturating_sub(job.emitted) > 1
+                        && draft.ready(slot, job.position)
+                })
+            })
     }
 
     fn advance_speculative(
         &mut self,
-        index: usize,
-        anchor: u32,
+        indices: &[usize],
+        anchors: &[u32],
+        lengths: &[usize],
         metrics: &EngineMetrics,
     ) -> Result<()> {
         let start = Instant::now();
-        let slot = &mut self.slots[index];
-        let job = slot.job.as_mut().context("selected speculative job")?;
         let draft = self
             .speculation
             .as_mut()
             .context("missing speculative workspace")?;
-        let chunk = AttentionChunk::new(&self.prefill, index, job.position, DRAFT_TOKENS + 1)?;
-        let (tokens, count) = draft.score(&mut self.model, &chunk, anchor)?;
-        let emitted = job.emitted;
-        for &token in &tokens[..count] {
-            if job.request.cancelled.load(Ordering::Relaxed)
-                || !job.accept(token, &self.tokenizer, metrics)
-            {
-                let total = job.emitted - emitted;
+        let chunks = verification_chunks(&self.prefill, indices, lengths, DRAFT_TOKENS + 1)?;
+        let scores = draft.score(&mut self.model, &chunks, anchors)?;
+        let mut committed = [0; MAX_DECODE_BATCH];
+        let mut produced = 0;
+        for ((&index, score), count) in indices.iter().zip(&scores).zip(&mut committed) {
+            let slot = &mut self.slots[index];
+            let job = slot.job.as_mut().context("selected speculative job")?;
+            let before = job.emitted;
+            let active = score.tokens().iter().all(|&token| {
+                !job.request.cancelled.load(Ordering::Relaxed)
+                    && job.accept(token, &self.tokenizer, metrics)
+            });
+            produced += job.emitted - before;
+            if active {
+                *count = score.tokens().len();
+                job.position += *count;
+            } else {
                 slot.job = None;
-                return record_decode_rate(total, start, metrics);
             }
         }
-        draft.commit(&mut self.model, &chunk, count)?;
-        job.position += count;
-        record_decode_rate(count, start, metrics)
+        draft.commit(&mut self.model, &chunks, &committed[..chunks.len()])?;
+        metrics.dflash2_batches[chunks.len() - 1].fetch_add(1, Ordering::Relaxed);
+        metrics.dflash2_proposed_total.fetch_add(
+            u64::try_from(chunks.len() * DRAFT_TOKENS)?,
+            Ordering::Relaxed,
+        );
+        let matched: usize = scores[..chunks.len()]
+            .iter()
+            .map(|score| score.tokens().len() - 1)
+            .sum();
+        metrics
+            .dflash2_matched_total
+            .fetch_add(u64::try_from(matched)?, Ordering::Relaxed);
+        record_decode_rate(produced, start, metrics)
     }
 
     fn capture(
@@ -764,6 +795,19 @@ impl Worker {
             let _ = request.events.send(EngineEvent::Error(error.to_string()));
         }
     }
+}
+
+fn verification_chunks<'a>(
+    batch: &'a AttentionBatch,
+    indices: &[usize],
+    lengths: &[usize],
+    rows: usize,
+) -> Result<Vec<AttentionChunk<'a>>> {
+    indices
+        .iter()
+        .zip(lengths)
+        .map(|(&index, &length)| AttentionChunk::new(batch, index, length - 1, rows))
+        .collect()
 }
 
 fn page_row(pages: &[usize]) -> AttentionRow<'_> {
@@ -1001,6 +1045,18 @@ mod tests {
                 job.record_token(13),
                 "packed decode should leave output capacity"
             );
+        }
+        trace.push(state(&slots));
+
+        for (slot, count) in slots.iter_mut().zip([3, 2]) {
+            let job = slot.job.as_mut().context("live packed speculative job")?;
+            for token in 14..14 + count {
+                ensure!(
+                    job.record_token(token),
+                    "packed speculative block should leave output capacity"
+                );
+            }
+            job.position += usize::try_from(count)?;
         }
         trace.push(state(&slots));
 

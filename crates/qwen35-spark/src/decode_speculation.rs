@@ -1,19 +1,34 @@
-//! Greedy draft and target replay over one live slot at a time.
+//! Greedy drafts with shared target verification across ready requests.
 
-use ds_config::qwen35::CONTEXT_LENGTH;
+use std::{collections::HashMap, ops::Range};
 
 use super::{
     AttentionChunk, Context, DFlash2Features, Q35Buf, Q35Stream, Qwen38Decode,
-    Qwen38VerificationScratch, Result, VOCAB_SIZE, ensure,
+    Qwen38VerificationScratch, Result, VOCAB_SIZE, VerificationLayout, ensure,
 };
 use crate::{
-    QWEN38_PREFILL_CHUNK_ROWS,
+    QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     cuda::{Q35Graph, check_cuda, ffi},
     decode::{PromptOutput, Qwen38PromptScratch},
     dflash2::{DFlash2Context, DFlash2Draft, DRAFT_TOKENS},
+    engine::MAX_DECODE_BATCH,
 };
 
 const WIDTH: usize = DRAFT_TOKENS + 1;
+const SPECULATIVE_GRAPH: u16 = 1 << MAX_DECODE_BATCH;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replay {
+    TargetStep,
+    Draft,
+}
+
+fn slot_mask(layout: &VerificationLayout<'_>) -> u16 {
+    layout
+        .spans()
+        .iter()
+        .fold(0, |mask, span| mask | 1 << span.slot)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum DraftPrefix {
@@ -21,32 +36,52 @@ pub(crate) enum DraftPrefix {
     Saved(usize),
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScoredSuffix {
+    ids: [u32; WIDTH],
+    count: usize,
+}
+
+impl ScoredSuffix {
+    pub(crate) fn tokens(&self) -> &[u32] {
+        &self.ids[..self.count]
+    }
+}
+
 pub(crate) struct Qwen38Speculation {
-    graphs: Vec<Option<Q35Graph>>,
+    graphs: HashMap<u16, Q35Graph>,
     draft: DFlash2Draft,
     live: Vec<DFlash2Context>,
     saved: Vec<DFlash2Context>,
     features: DFlash2Features,
     scratch: Qwen38VerificationScratch,
+    anchors: Q35Buf<u32>,
+    positions: Q35Buf<i32>,
     sampled: Q35Buf<i32>,
 }
 
 impl Qwen38Speculation {
     pub(crate) fn load(model: &Qwen38Decode, slots: usize) -> Result<Self> {
-        let draft = DFlash2Draft::load(model, QWEN38_PREFILL_CHUNK_ROWS)?;
+        ensure!(
+            (1..=MAX_DECODE_BATCH).contains(&slots),
+            "invalid draft slot count"
+        );
+        let draft = DFlash2Draft::load_with_requests(model, QWEN38_PREFILL_CHUNK_ROWS, slots)?;
         let contexts = || {
             (0..slots)
                 .map(|_| draft.context())
                 .collect::<Result<Vec<_>>>()
         };
         Ok(Self {
-            graphs: (0..slots).map(|_| None).collect(),
+            graphs: HashMap::new(),
             live: contexts()?,
             saved: contexts()?,
             draft,
             features: DFlash2Features::alloc(QWEN38_PREFILL_CHUNK_ROWS)?,
-            scratch: model.verification_scratch(WIDTH)?,
-            sampled: Q35Buf::alloc(WIDTH)?,
+            scratch: model.verification_scratch(WIDTH * slots)?,
+            anchors: Q35Buf::alloc(slots)?,
+            positions: Q35Buf::alloc(slots)?,
+            sampled: Q35Buf::alloc(WIDTH * slots)?,
         })
     }
 
@@ -105,47 +140,151 @@ impl Qwen38Speculation {
         output: PromptOutput,
     ) -> Result<()> {
         model.prefill_with_draft_features(chunk, scratch, output, &mut self.features)?;
-        self.append(model, chunk, chunk.rows())
+        self.append(
+            model,
+            chunk.slot(),
+            chunk.prefix(),
+            0..chunk.rows(),
+            chunk.rows(),
+        )
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        model: &Qwen38Decode,
+        slot: usize,
+        position: usize,
+        row: usize,
+    ) -> Result<()> {
+        if self.ready(slot, position) {
+            self.append(model, slot, position, row..row + 1, 1)?;
+        }
+        Ok(())
     }
 
     fn append(
         &mut self,
         model: &Qwen38Decode,
-        chunk: &AttentionChunk<'_>,
+        slot: usize,
+        position: usize,
+        source: Range<usize>,
         accepted: usize,
     ) -> Result<()> {
-        self.draft.append_context(
-            &mut self.live[chunk.slot()],
+        self.draft.append_context_rows(
+            &mut self.live[slot],
             model,
-            chunk.prefix(),
+            position,
             self.features.data(),
-            chunk.rows(),
+            source,
             accepted,
         )
     }
 
     pub(crate) fn ready(&self, slot: usize, position: usize) -> bool {
-        self.live[slot].position() == position && position <= CONTEXT_LENGTH - WIDTH
+        self.live
+            .get(slot)
+            .is_some_and(|context| context.ready(position))
     }
 
-    fn record(&mut self, model: &mut Qwen38Decode, chunk: &AttentionChunk<'_>) -> Result<Q35Graph> {
-        // Warm the cuBLAS handle before graph capture. Only the draft cache's
-        // unconfirmed positions are written during this warmup.
-        self.draft.forward(&mut self.live[chunk.slot()], model)?;
+    fn record(
+        &mut self,
+        model: &mut Qwen38Decode,
+        layout: &VerificationLayout<'_>,
+        replay: Replay,
+    ) -> Result<Q35Graph> {
+        if replay == Replay::Draft {
+            // Warm cuBLAS before capture. Only unconfirmed draft positions are written.
+            self.propose(model, layout)?;
+        }
         model.stream().sync()?;
         Q35Graph::begin_capture(model.stream())?;
-        let forward = self.forward(model, chunk);
+        let forward = match replay {
+            Replay::Draft => self.forward(model, layout),
+            Replay::TargetStep => {
+                model.forward_verifications(layout, &mut self.scratch, Some(&mut self.features))
+            }
+        };
         let graph = Q35Graph::end_capture(model.stream());
         forward?;
         graph
     }
 
-    fn forward(&mut self, model: &mut Qwen38Decode, chunk: &AttentionChunk<'_>) -> Result<()> {
-        self.draft.forward(&mut self.live[chunk.slot()], model)?;
-        self.draft
-            .copy_suffix(&mut self.scratch.tokens, model.stream())?;
-        model.forward_verification(chunk, &mut self.scratch, Some(&mut self.features))?;
-        for row in 0..WIDTH {
+    fn launch(
+        &mut self,
+        model: &mut Qwen38Decode,
+        layout: &VerificationLayout<'_>,
+        replay: Replay,
+    ) -> Result<()> {
+        ensure!(
+            layout
+                .spans()
+                .last()
+                .is_some_and(|span| span.slot < self.live.len())
+                && layout
+                    .spans()
+                    .windows(2)
+                    .all(|pair| pair[0].slot < pair[1].slot),
+            "Qwen replay requires live slots in ascending order"
+        );
+        let mut key = slot_mask(layout);
+        if replay == Replay::Draft {
+            key |= SPECULATIVE_GRAPH;
+        }
+        if !self.graphs.contains_key(&key) {
+            let graph = self.record(model, layout, replay)?;
+            self.graphs.insert(key, graph);
+        }
+        self.graphs
+            .get(&key)
+            .context("missing Qwen replay graph")?
+            .launch(model.stream())
+    }
+
+    /// Advance one input per slot with the same arithmetic as the speculative verifier.
+    pub(crate) fn target_step(
+        &mut self,
+        model: &mut Qwen38Decode,
+        chunks: &[AttentionChunk<'_>],
+        tokens: &[u32],
+    ) -> Result<&Q35Buf<u16>> {
+        let layout = VerificationLayout::new(chunks)?;
+        ensure!(
+            chunks.iter().all(|chunk| chunk.rows() == 1),
+            "invalid target step"
+        );
+        model.stage_verifications(&layout, &mut self.scratch, tokens)?;
+        self.launch(model, &layout, Replay::TargetStep)?;
+        model.commit_verifications(
+            &layout,
+            &[1; MAX_DECODE_BATCH][..chunks.len()],
+            &self.scratch.snapshots,
+        )?;
+        Ok(&self.scratch.logits)
+    }
+
+    fn propose(&mut self, model: &Qwen38Decode, layout: &VerificationLayout<'_>) -> Result<()> {
+        for row in 0..layout.spans().len() {
+            self.draft
+                .stage_device(&self.anchors, &self.positions, row, model.stream())?;
+        }
+        let mask = slot_mask(layout);
+        let mut contexts = self
+            .live
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(slot, context)| (mask & (1 << slot) != 0).then_some(context))
+            .collect::<Vec<_>>();
+        self.draft.forward_requests(&mut contexts, model)
+    }
+
+    fn forward(&mut self, model: &mut Qwen38Decode, layout: &VerificationLayout<'_>) -> Result<()> {
+        self.propose(model, layout)?;
+        for (row, span) in layout.spans().iter().enumerate() {
+            self.draft
+                .copy_suffix(&mut self.scratch.tokens, span.offset, row, model.stream())?;
+        }
+        model.forward_verifications(layout, &mut self.scratch, Some(&mut self.features))?;
+        for row in 0..layout.rows {
             // SAFETY: Each logits row and output ID are within the fixed verifier allocations.
             let code = unsafe {
                 ffi::qwen38_sample_top_k_p_bf16(
@@ -164,56 +303,93 @@ impl Qwen38Speculation {
         Ok(())
     }
 
-    /// Verify a block using the worker's stable full-context page table. The
-    /// returned prefix contains the accepted proposals and one target sample.
+    /// Verify one block per slot using the worker's stable full-context page table.
+    /// Supply chunks in slot order for graph reuse.
     pub(crate) fn score(
         &mut self,
         model: &mut Qwen38Decode,
-        chunk: &AttentionChunk<'_>,
-        anchor: u32,
-    ) -> Result<([u32; WIDTH], usize)> {
-        let slot = chunk.slot();
+        chunks: &[AttentionChunk<'_>],
+        anchors: &[u32],
+    ) -> Result<[ScoredSuffix; MAX_DECODE_BATCH]> {
+        let layout = VerificationLayout::new(chunks)?;
         ensure!(
-            chunk.rows() == WIDTH && self.ready(slot, chunk.prefix()),
-            "invalid draft verification position"
+            chunks.len() == anchors.len() && layout.rows <= self.scratch.tokens.len(),
+            "invalid draft verification batch"
         );
-        chunk.validate_arena(model.rows, model.pages, model.positions)?;
-        self.draft.stage(&self.live[slot], model, anchor)?;
-        chunk.stage_verification(&mut self.scratch.lengths, model.stream())?;
-        if self.graphs[slot].is_none() {
-            self.graphs[slot] = Some(self.record(model, chunk)?);
+        layout.validate_arena(model.rows, model.pages, model.positions)?;
+        let vocab = u32::try_from(VOCAB_SIZE)?;
+        let mut positions = [0; MAX_DECODE_BATCH];
+        for ((word, chunk), &anchor) in positions.iter_mut().zip(chunks).zip(anchors) {
+            ensure!(
+                chunk.rows() == WIDTH && self.ready(chunk.slot(), chunk.prefix()) && anchor < vocab,
+                "invalid draft anchor or verification position"
+            );
+            *word = i32::try_from(chunk.prefix())?;
         }
-        self.graphs[slot]
-            .as_ref()
-            .context("missing draft replay graph")?
-            .launch(model.stream())?;
-        let mut samples = [0_i32; WIDTH];
-        self.sampled.copy_to_host(&mut samples, model.stream())?;
-        let proposed = self.draft.read_proposals(model)?;
+        let stream = model.stream();
+        self.anchors.copy_from_host(anchors, stream)?;
+        self.positions
+            .copy_from_host(&positions[..chunks.len()], stream)?;
+        layout.stage(&mut self.scratch.lengths, stream)?;
+        self.launch(model, &layout, Replay::Draft)?;
+        self.read_scores(layout.rows, model.stream())
+    }
+
+    fn read_scores(
+        &self,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<[ScoredSuffix; MAX_DECODE_BATCH]> {
+        let mut samples = [0_i32; QWEN38_VERIFICATION_ROWS];
+        let mut drafted = [0_u32; QWEN38_VERIFICATION_ROWS];
+        self.sampled.copy_to_host(&mut samples[..rows], stream)?;
+        self.scratch
+            .tokens
+            .copy_to_host(&mut drafted[..rows], stream)?;
+        stream.sync()?;
         ensure!(
-            samples.iter().all(|&id| id >= 0),
+            samples[..rows].iter().all(|&id| id >= 0),
             "negative verified sample ID"
         );
-        let emitted = samples.map(i32::cast_unsigned);
-        let accepted = proposed
-            .iter()
-            .zip(emitted)
-            .take_while(|&(a, b)| *a == b)
-            .count();
-        Ok((emitted, accepted + 1))
+        let mut result = [ScoredSuffix::default(); MAX_DECODE_BATCH];
+        for ((result, sample), proposals) in result
+            .iter_mut()
+            .zip(samples[..rows].as_chunks::<WIDTH>().0)
+            .zip(drafted[..rows].as_chunks::<WIDTH>().0)
+        {
+            let ids = sample.map(i32::cast_unsigned);
+            let matched = proposals[1..]
+                .iter()
+                .zip(ids)
+                .take_while(|&(a, b)| *a == b)
+                .count();
+            *result = ScoredSuffix {
+                ids,
+                count: matched + 1,
+            };
+        }
+        Ok(result)
     }
 
     pub(crate) fn commit(
         &mut self,
         model: &mut Qwen38Decode,
-        chunk: &AttentionChunk<'_>,
-        tokens: usize,
+        chunks: &[AttentionChunk<'_>],
+        counts: &[usize],
     ) -> Result<()> {
-        ensure!(
-            (1..=WIDTH).contains(&tokens),
-            "invalid committed draft length"
-        );
-        model.commit_verified_state(chunk.slot(), tokens - 1, &self.scratch.snapshots)?;
-        self.append(model, chunk, tokens)
+        let layout = VerificationLayout::new(chunks)?;
+        model.commit_verifications(&layout, counts, &self.scratch.snapshots)?;
+        for ((chunk, span), &count) in chunks.iter().zip(layout.spans()).zip(counts) {
+            if count != 0 {
+                self.append(
+                    model,
+                    span.slot,
+                    chunk.prefix(),
+                    span.offset..span.offset + span.rows,
+                    count,
+                )?;
+            }
+        }
+        Ok(())
     }
 }

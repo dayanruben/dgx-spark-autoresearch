@@ -208,6 +208,12 @@ pub struct EngineMetrics {
     pub mtp_drafts_total: AtomicU64,
     /// Total draft tokens accepted cleanly by trunk verification.
     pub mtp_accepted_total: AtomicU64,
+    /// `DFlash2` verification rounds by active request count, from one to four.
+    pub dflash2_batches: [AtomicU64; MAX_DECODE_BATCH],
+    /// Total `DFlash2` tokens proposed across all requests.
+    pub dflash2_proposed_total: AtomicU64,
+    /// Total `DFlash2` proposals matched by greedy verification.
+    pub dflash2_matched_total: AtomicU64,
 }
 
 #[derive(Debug)]

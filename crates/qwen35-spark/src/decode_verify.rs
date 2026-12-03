@@ -1,17 +1,16 @@
 //! Verify a chronological suffix while reusing each layer's weight reads.
 
-use crate::dflash2::DFlash2Features;
+use crate::{QWEN38_VERIFICATION_ROWS, attention::VerificationLayout, dflash2::DFlash2Features};
 use anyhow::{Context, Result, ensure};
 
 use super::{
     AttentionChunk, DecodeActivations, FullAttentionBlockScratch, GdnBlockScratch, GdnState,
-    HIDDEN_SIZE, Layer, MAX_ROWS, Nvfp4DecodeScratch, PrefillChunk, Q35Buf, Q35Stream,
-    Qwen38Decode, RECURRENT_LAYERS, RUNTIME_HEADROOM_BYTES, SCRATCH_BUDGET_BYTES, VOCAB_SIZE,
-    read_proc_meminfo_bytes,
+    HIDDEN_SIZE, Layer, Nvfp4DecodeScratch, Q35Buf, Q35Stream, Qwen38Decode, RECURRENT_LAYERS,
+    RUNTIME_HEADROOM_BYTES, SCRATCH_BUDGET_BYTES, VOCAB_SIZE, read_proc_meminfo_bytes,
 };
 
-/// CUDA buffers for one speculative branch. Each row of recurrent snapshots
-/// represents the state after accepting the suffix through that row.
+/// CUDA buffers for packed speculative branches. Each row of recurrent snapshots
+/// represents the state after accepting its own suffix through that row.
 #[derive(Debug)]
 pub struct Qwen38VerificationScratch {
     tokens: Q35Buf<u32>,
@@ -33,6 +32,14 @@ pub struct Qwen38VerifiedSuffix<'a> {
     scratch: &'a Qwen38VerificationScratch,
     slot: usize,
     rows: usize,
+}
+
+/// Evaluated suffixes in request order with independent recurrent snapshots.
+#[derive(Debug)]
+pub struct Qwen38VerifiedBatch<'a, 'batch> {
+    model: &'a mut Qwen38Decode,
+    scratch: &'a Qwen38VerificationScratch,
+    layout: VerificationLayout<'batch>,
 }
 
 #[cfg(test)]
@@ -83,13 +90,42 @@ impl Qwen38VerifiedSuffix<'_> {
     }
 }
 
+impl Qwen38VerifiedBatch<'_, '_> {
+    /// Next-token BF16 logits in packed suffix order.
+    #[must_use]
+    pub fn logits(&self) -> &Q35Buf<u16> {
+        &self.scratch.logits
+    }
+
+    /// Number of active rows of logits.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.layout.rows
+    }
+
+    /// Stream for reading the verified logits before selecting accepted prefixes.
+    #[must_use]
+    pub fn stream(&self) -> &Q35Stream {
+        self.model.stream()
+    }
+
+    /// Retain one evaluated prefix per suffix in input order. Advance each
+    /// logical cache length by the corresponding count.
+    /// # Errors
+    /// Returns an error for invalid counts or a failed device copy.
+    pub fn commit(self, accepted: &[usize]) -> Result<()> {
+        self.model
+            .commit_verifications(&self.layout, accepted, &self.scratch.snapshots)
+    }
+}
+
 impl Qwen38Decode {
-    /// Reserve reusable scratch for up to sixteen chronological verification tokens.
+    /// Reserve reusable scratch for up to 36 packed verification tokens.
     /// # Errors
     /// Returns an error for invalid capacity, insufficient unified memory, or a failed allocation.
     pub fn verification_scratch(&self, capacity: usize) -> Result<Qwen38VerificationScratch> {
         ensure!(
-            (1..=MAX_ROWS).contains(&capacity),
+            (1..=QWEN38_VERIFICATION_ROWS).contains(&capacity),
             "invalid Qwen verification capacity {capacity}"
         );
         let required = RECURRENT_LAYERS * GdnState::bytes(capacity)
@@ -106,10 +142,10 @@ impl Qwen38Decode {
             tokens: Q35Buf::alloc(capacity)?,
             lengths: Q35Buf::alloc(capacity)?,
             activations: DecodeActivations::alloc(capacity, stream)?,
-            recurrent: GdnBlockScratch::alloc(capacity)?,
+            recurrent: GdnBlockScratch::alloc_verification(capacity)?,
             attention: FullAttentionBlockScratch::alloc_verification(capacity)?,
             snapshots: (0..RECURRENT_LAYERS)
-                .map(|_| GdnState::alloc(capacity, RECURRENT_LAYERS, stream))
+                .map(|_| GdnState::alloc_verification(capacity, RECURRENT_LAYERS, stream))
                 .collect::<Result<_>>()?,
             normalized: Q35Buf::alloc(capacity * HIDDEN_SIZE)?,
             head: Nvfp4DecodeScratch::alloc(capacity, HIDDEN_SIZE)?,
@@ -160,21 +196,51 @@ impl Qwen38Decode {
         })
     }
 
+    /// Score independent chronological suffixes in one packed projection pass.
+    /// Supply their tokens consecutively in the order of `chunks`.
+    /// # Errors
+    /// Returns an error for incompatible slots, suffixes or buffer capacity, or a CUDA failure.
+    pub fn verify_suffixes<'a, 'batch>(
+        &'a mut self,
+        chunks: &[AttentionChunk<'batch>],
+        scratch: &'a mut Qwen38VerificationScratch,
+        tokens: &[u32],
+    ) -> Result<Qwen38VerifiedBatch<'a, 'batch>> {
+        let layout = VerificationLayout::new(chunks)?;
+        self.stage_verifications(&layout, scratch, tokens)?;
+        self.forward_verifications(&layout, scratch, None)?;
+        Ok(Qwen38VerifiedBatch {
+            model: self,
+            scratch,
+            layout,
+        })
+    }
+
     fn stage_verification(
         &self,
         chunk: &AttentionChunk<'_>,
         scratch: &mut Qwen38VerificationScratch,
         tokens: &[u32],
     ) -> Result<()> {
-        chunk.validate_arena(self.rows, self.pages, self.positions)?;
+        let layout = VerificationLayout::new(std::slice::from_ref(chunk))?;
+        self.stage_verifications(&layout, scratch, tokens)
+    }
+
+    fn stage_verifications(
+        &self,
+        layout: &VerificationLayout<'_>,
+        scratch: &mut Qwen38VerificationScratch,
+        tokens: &[u32],
+    ) -> Result<()> {
+        layout.validate_arena(self.rows, self.pages, self.positions)?;
         let vocab = u32::try_from(VOCAB_SIZE)?;
         ensure!(
-            tokens.len() == chunk.rows()
+            tokens.len() == layout.rows
                 && tokens.len() <= scratch.tokens.len()
                 && tokens.iter().all(|&id| id < vocab),
             "invalid Qwen verification suffix"
         );
-        chunk.stage_verification(&mut scratch.lengths, self.stream())?;
+        layout.stage(&mut scratch.lengths, self.stream())?;
         scratch.tokens.copy_from_host(tokens, self.stream())
     }
 
@@ -182,18 +248,24 @@ impl Qwen38Decode {
         &mut self,
         chunk: &AttentionChunk<'_>,
         scratch: &mut Qwen38VerificationScratch,
+        features: Option<&mut DFlash2Features>,
+    ) -> Result<()> {
+        let layout = VerificationLayout::new(std::slice::from_ref(chunk))?;
+        self.forward_verifications(&layout, scratch, features)
+    }
+
+    fn forward_verifications(
+        &mut self,
+        layout: &VerificationLayout<'_>,
+        scratch: &mut Qwen38VerificationScratch,
         mut features: Option<&mut DFlash2Features>,
     ) -> Result<()> {
         let stream = &self.stream;
-        let rows = chunk.rows();
+        let rows = layout.rows;
         if let Some(features) = &features {
             features.require_rows(rows)?;
         }
-        let gdn = PrefillChunk {
-            rows,
-            slot: chunk.slot(),
-        };
-        let plan = chunk.verification(&scratch.lengths);
+        let plan = layout.attention(&scratch.lengths);
         scratch
             .activations
             .begin_tokens(&self.embeddings, &scratch.tokens, rows, stream)?;
@@ -207,7 +279,7 @@ impl Qwen38Decode {
                         .next()
                         .context("missing GDN verification snapshots")?,
                     &mut scratch.recurrent,
-                    gdn,
+                    layout,
                     stream,
                 )?,
                 Layer::Attention(block, cache) => block.verify(
@@ -229,13 +301,33 @@ impl Qwen38Decode {
             rows,
             stream,
         )?;
-        self.head.decode(
+        self.head.prefill(
             &scratch.normalized,
             &mut scratch.logits,
             rows,
             &mut scratch.head,
             stream,
         )
+    }
+
+    fn commit_verifications(
+        &mut self,
+        layout: &VerificationLayout<'_>,
+        accepted: &[usize],
+        snapshots: &[GdnState],
+    ) -> Result<()> {
+        let spans = layout.spans();
+        ensure!(
+            spans.len() == accepted.len()
+                && spans.iter().zip(accepted).all(|(span, &n)| n <= span.rows),
+            "invalid packed verification prefix counts"
+        );
+        for (span, &count) in spans.iter().zip(accepted) {
+            if let Some(row) = count.checked_sub(1) {
+                self.commit_verified_state(span.slot, span.offset + row, snapshots)?;
+            }
+        }
+        Ok(())
     }
 
     fn commit_verified_state(
