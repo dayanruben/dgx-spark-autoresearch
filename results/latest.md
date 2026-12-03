@@ -1,5 +1,122 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Prompt checkpoints for queued Qwen requests
+
+The server can import a checkpoint from a sibling slot when the
+token prefix, chunk boundary, BA reduction class and attention
+partition agree. Imported checkpoints keep the source shape for
+subsequent compatibility checks. When prefill resumes from a
+checkpoint that a queued request can reuse, it keeps the snapshot
+as it writes the suffix. Queued prompts also inform the boundary
+for new snapshots.
+
+The four-slot trial used the NVIDIA Sync Qwen3.8 27B NVFP4 and
+DFlash2 snapshots, 262,144 positions per slot, E4M3 KV, and the
+same Cargo.lock as signed control `fa71cde`. Each client ran three
+turns at temperature zero and seed 42, with a 96-token output cap.
+The long trial ran before its control. The standard trial ran
+after its control. All 72 native requests and completions matched.
+
+| Initial prompt tokens | Clients | Control / trial aggregate tok/s | Control / trial warm TTFT | Control / trial cold decode tok/s per stream |
+| ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 4 | 65.16 / 65.22 | 279 / 318 ms | 30.07 / 29.98 |
+| 9,122 | 8 | 67.32 / 79.14 | 4.06 / 3.15 s | 27.34 / 27.72 |
+| 18,207 | 4 | 47.36 / 47.00 | 293 / 291 ms | 27.09 / 25.98 |
+| 18,207 | 8 | 41.96 / 59.23 | 7.87 / 4.01 s | 16.15 / 26.13 |
+
+At eight clients, 16 of 16 warm turns reused 9,088 tokens in the
+standard trial, up from four in the control. All 16 reused 18,112
+tokens in the long trial, up from three. The long first-turn SSE
+event-gap p95 was 155.61 ms in the control and 155.83 ms in the
+trial.
+
+Compatible cross-slot import alone completed the eight-client long
+replay at 40.98 tok/s with two 18,112-token warm hits. Preserving
+checkpoints for both admitted and queued peers reached 61.10 tok/s
+and 3.88 s warm TTFT at eight clients. Keeping checkpoints for the
+queue gives admitted peers room to take a deeper private snapshot
+when the queue drains. In the measured four-client long runs the
+two policies delivered 333 ms and 291 ms warm TTFT respectively.
+The target model test matched 5,463,040 BF16 logits across 17
+checkpoint and five coarse restores, including four shapes at the
+16,384-token chunk boundary of the longer replay.
+
+Trial receipts and request/cache data are in
+`results/autoresearch-qwen38-queued-checkpoints-20261203/`.
+The cross-slot trial, broader retention trial, and queued-only
+trial are in `cross/`, `retained/` and `waiting/`. The fresh
+control HTTP receipts are `cycle-20261203-103204.json` and
+`cycle-20261203-103318.json`. The queued-only HTTP receipts are
+`cycle-20261203-103101.json` and `cycle-20261203-103411.json`.
+
+The signed revision `f146e58` matched all 78 native HTTP
+completions through the same fixed checkpoint and lockfile. With
+eight clients, median warm TTFT was 3.40 s at 9,122 initial tokens
+and 3.89 s at 18,207 tokens. The fresh controls were 4.06 s and
+7.87 s. All 16 warm turns at each length restored the extended
+prefix. The signed four-client aggregate rates were 64.23 and
+46.08 tok/s at the two lengths, compared with the fresh control
+at 65.16 and 47.36 tok/s.
+
+| Initial prompt tokens | Signed aggregate tok/s at 1 / 4 / 8 clients | Signed cold decode tok/s per stream at 1 / 4 / 8 clients |
+| ---: | ---: | ---: |
+| 9,122 | 21.51 / 64.23 / 76.31 | 39.67 / 29.31 / 27.41 |
+| 18,207 | 15.51 / 46.08 / 58.93 | 38.03 / 25.24 / 26.31 |
+
+The exact revision passed strict Clippy, 26 Rust tests, 25 formal
+checks and 31 expected mutation checks. The conformance trace
+exercised a cross-slot restore with different compatible shapes
+and retained the original source shape. The real-weight restore
+matrix matched all 5,463,040 BF16 logits. The HTTP smoke covered
+streaming and non-streaming Responses and function calls. Signed
+binary and lockfile digests, seven successful receipts and
+comparisons are in `verified-f146e58/` under the experiment
+directory. The signed HTTP receipts are
+`cycle-20261203-104554.json` and `cycle-20261203-104658.json`.
+
+### Eight-resident-slot experiments
+
+An isolated build reserved all 262,144 positions in each of eight
+slots. It kept the verified four-request draft-cache projection
+geometry by processing larger commits in groups of up to four.
+The later verifier trial used a 72-row tile for the FP8 and NVFP4
+projections. Both builds matched 17,879,040 real-weight verifier
+logits and 1,986,560 continuation logits. The packed target graph
+median was 130.32 ms with the original tiles and 129.24 ms with
+the 72-row tiles.
+
+The following single replays matched all 48 native completions at
+each of the two engine configurations. Request digests also matched
+the pinned vLLM replays. The vLLM completions differed. The
+eight-slot services reported 23.33 and 22.58 GiB available after
+loading the long workload with the original and 72-row tiles.
+
+| Initial prompt tokens | Engine | Aggregate tok/s | Cold / warm TTFT | Cold / warm decode tok/s per stream | Cold / warm SSE-gap p95 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 9,122 | Pinned vLLM | 29.78 | 23.62 / 4.87 s | 14.78 / 7.14 | 222.70 / 1293.08 ms |
+| 9,122 | Eight slots | 98.41 | 4.58 / 0.373 s | 19.92 / 17.95 | 282.87 / 280.83 ms |
+| 9,122 | Eight slots, 72-row tiles | 95.95 | 4.65 / 0.529 s | 21.01 / 16.19 | 182.82 / 285.12 ms |
+| 18,207 | Pinned warmed vLLM | 29.72 | 32.05 / 1.439 s | 14.40 / 9.56 | 922.24 / 1054.72 ms |
+| 18,207 | Eight slots | 70.29 | 8.98 / 0.506 s | 17.46 / 13.79 | 280.66 / 334.71 ms |
+| 18,207 | Eight slots, 72-row tiles | 69.22 | 9.29 / 0.477 s | 17.90 / 12.69 | 258.72 / 333.74 ms |
+
+The repeated 18,207-token replay with 72-row tiles reached 70.14
+tok/s, 474 ms median warm TTFT and 266.23 ms cold SSE-gap p95.
+Both eight-resident configurations led warmed vLLM on the measured
+long-context latency and throughput metrics. At 9,122 tokens the
+72-row tile's cold SSE-gap p95 varied from 182.82 to 285.31 ms
+across three runs, against 222.70 ms for pinned vLLM. The original
+tiles ranged from 221.49 to 282.87 ms across two runs. All 96 native
+completions in the four repeats matched the prior native build.
+The 72-row FP8 and NVFP4 kernels used 126 and 80 registers per
+thread, respectively, with zero spills in the SM121a static build.
+The compiler receipt is `dense/cycle-20261203-104832.json`.
+
+The signed checkpoint change retains four physical slots. The
+eight-slot source patches, executable digests and raw repeat
+records are in `eight/` and `dense/` under the experiment
+directory above. Full-context generation quality remains open.
+
 ## 2026-12-03 Concurrent DFlash2 context projections
 
 The draft-cache commit keeps each request's BF16 context-in GEMM at
