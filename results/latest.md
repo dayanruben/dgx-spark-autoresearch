@@ -48,6 +48,28 @@ The signed run is in `verified-d2e4a66/`. The exact-state and HTTP receipts
 are `cycle-20261203-042244.json` and `cycle-20261203-042401.json`. The GPU
 traces are covered by `cycle-20261203-042442.json`.
 
+### Remaining decode gap
+
+Sharing the draft-context projection took 1.71 ms versus 4.81 ms for
+independent updates in the three-request replay. The ring test found
+863 differing E4M3 bytes, so the trial was discarded. The raw receipt is
+`packed-context-trial/context-rings.json`.
+
+On the signed native build, the first turn of a fresh single-stream
+replay recorded 24 draft rounds and 70 matched proposals across 95
+post-first-token outputs. The earlier pinned vLLM baseline's first statistics interval
+reported 20 rounds and 75 accepts, consistent with the 95 tokens generated
+after the first token. The two fresh vLLM probes reached their readiness
+limits during weight load and compilation. The native per-turn counters
+are in `speculation-telemetry/native.json`, and the pinned historical log
+is `results/autoresearch-20261202/nvidia-pinned.log`.
+
+The native draft candidate probe replayed all three coding prompts against
+serial generation. The true next token at the first mismatch appeared in
+the 16 unary candidates in 43 of 59 rejected rounds. It appeared in the
+top two in 22. These counts measure candidate coverage at the original
+anchors. The candidate and serial traces are in `draft-lattice/`.
+
 ## 2026-12-03 Strided Gated DeltaNet projections
 
 Signed revision `79ca25ef38eb6ee98f7098249eaa8ebbeb1e0d39` batches the BA
