@@ -66,7 +66,6 @@ attention and recurrent layer deltas to the model suggests 3.0
 to 3.3 ms in additional verification work per round at the two
 coding lengths, before measuring projection, commit, and serving costs.
 Active-warp, stall, and achieved-bandwidth counters were unavailable.
-The tree still needs a real-weight full-model parity and serving replay.
 
 The raw trials are in
 `results/autoresearch-qwen38-resident-admission-20261203/`. The paired
@@ -77,6 +76,92 @@ lane-order receipts are `cycle-20261203-132316.json`,
 The tree attention, recurrence, and planner receipts are
 `cycle-20261203-133339.json`, `cycle-20261203-133558.json`, and
 `cycle-20261203-133851.json`, respectively.
+
+### Real-weight tree verification and serving
+
+The native tree scored 6,456,320 BF16 logits at prefix positions
+8,205 and 8,253. All matched independent causal verification.
+Every accepted tree path also matched its independent continuation,
+covering another 6,456,320 BF16 logits after committing recurrent
+state, convolution history, and E4M3 KV. The real-weight target
+graph took 89.12–89.17 ms, compared with 85.89–85.99 ms for the
+nine-row control.
+
+In the first serving trial the worker selected a tree when a
+single request occupied it and had room for a full block. All
+78 HTTP completions and request digests matched the signed native
+control across both prompt lengths. The pinned vLLM runs used
+the same requests and returned different completions. Each row
+reports one cold-cache, three-turn replay per engine with a
+96-token cap, temperature zero, and seed 42.
+
+| Initial tokens | Clients | Control / tree / vLLM aggregate tok/s | Control / tree / vLLM cold decode tok/s per stream | Control / tree / vLLM cold SSE-gap p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 21.86 / 23.26 / 14.30 | 40.36 / 43.22 / 44.20 | 107.12 / 110.30 / 122.93 ms |
+| 9,122 | 4 | 67.12 / 66.74 / 27.67 | 29.51 / 31.11 / 34.88 | 142.06 / 136.66 / 158.40 ms |
+| 9,122 | 8 | 91.18 / 93.67 / 29.78 | 24.18 / 23.62 / 14.78 | 157.82 / 226.08 / 222.70 ms |
+| 18,207 | 1 | 15.78 / 16.50 / 10.81 | 38.49 / 41.60 / 43.05 | 111.63 / 114.57 / 117.64 ms |
+| 18,207 | 4 | 47.83 / 47.52 / 19.92 | 27.53 / 26.80 / 24.65 | 152.72 / 152.94 / 161.10 ms |
+| 18,207 | 8 | 68.09 / 67.50 / 29.72 | 22.30 / 22.49 / 14.40 | 180.00 / 180.52 / 922.24 ms |
+
+Short single-client warm decode reached 31.71 tok/s, compared
+with 28.00 in the native control, 31.04 in pinned vLLM and 28.98
+in pinned llama.cpp. The worker recorded 62 speculative rounds
+across the short one-client replay, compared with 73 in the
+control. The regular tree repeated at 31.56 tok/s for short
+one-client warm decode and 158.04 ms for short eight-client cold
+SSE-gap p95. The latency spread at eight clients keeps the
+single-request tree in the experiment checkout.
+
+Reordering the same tree depth first and keeping the exact FP32
+state after the root cut the isolated target graph to
+88.06–88.28 ms. Its real-weight and HTTP results matched the
+regular tree. Short and long single-client cold decode reached
+43.38 and 41.98 tok/s, compared with 43.11 and 41.60 in the
+same-cycle regular-tree controls. Short eight-client aggregate
+throughput fell from 92.92 to 88.60 tok/s. The depth-first
+variant stays outside the serving default.
+
+The real-weight tree and commit receipt is
+`target-tree/cycle-20261203-134603.json`. The paired tree HTTP
+receipts are `cycle-20261203-134949.json`, `cycle-20261203-135044.json`,
+`cycle-20261203-135142.json`, and `cycle-20261203-135255.json`.
+The depth-first parity receipt is
+`tree-depth-root/trial/cycle-20261203-135525.json`. All are under
+`results/autoresearch-qwen38-resident-admission-20261203/`.
+
+The four-request tree trial packed 52 rows in one target projection
+pass. It matched 12,912,640 real-weight logits and 993,280
+continuation logits across four independent slot histories.
+The measured target replay took 119.54 ms. The first HTTP run
+exposed a one-row draft context append in the packed path,
+which accepts a minimum of two rows per request. The corrected
+build commits one-row updates through the single-request path.
+
+| Initial tokens | Four-client metric | Single-request tree policy | Packed tree policy | Pinned vLLM |
+| ---: | --- | ---: | ---: | ---: |
+| 9,122 | Aggregate tok/s | 63.93 | 66.49 | 27.67 |
+| 9,122 | Cold / warm decode tok/s per stream | 30.26 / 21.35 | 29.01 / 22.06 | 34.88 / 15.22 |
+| 9,122 | Cold SSE-gap p95 | 145.26 ms | 149.42 ms | 158.40 ms |
+| 18,207 | Aggregate tok/s | 47.30 | 47.63 | 19.92 |
+| 18,207 | Cold / warm decode tok/s per stream | 26.58 / 23.18 | 26.46 / 25.55 | 24.65 / 15.52 |
+| 18,207 | Cold SSE-gap p95 | 153.92 ms | 164.81 ms | 161.10 ms |
+
+The corrected packed verifier matched all 78 native HTTP completions.
+It improved four-client warm decode and lost ground in cold decode
+and tail latency. The policy stays isolated. The four-slot parity
+receipt is `packed-tree/initial/cycle-20261203-140052.json` and the
+successful trial HTTP receipts are
+`packed-tree/trial/cycle-20261203-140341.json` and
+`packed-tree/trial/cycle-20261203-140646.json`.
+
+Using two warps per block for both narrow projections reduced
+single-client cold decode from 43.09 to 42.17 tok/s at 9,122
+initial tokens and from 41.68 to 40.93 tok/s at 18,207.
+All six native completions matched. The warp-count trial was
+discarded. Its HTTP receipts are under `tree-warps/`, with the
+short and long trial receipts `cycle-20261203-140925.json` and
+`cycle-20261203-140948.json`.
 
 ## 2026-12-03 Six resident slots for NVIDIA Qwen DFlash2
 
