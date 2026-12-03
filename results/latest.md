@@ -1,5 +1,66 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 NVIDIA Qwen recurrent transformer block prefill
+
+The native Rust block advances a request slot with up to 2,048 chronological
+tokens per chunk. It runs input RMS normalization, FP8 QKVZ and BF16 BA
+projections, Gated DeltaNet, the FP8 attention output projection, residual
+RMS normalization, and the NVFP4 feed-forward path. Subsequent chunks and
+decode use the same FP32 recurrent state and BF16 convolution history.
+
+The first 17-token replay differed by one BF16 BA gate. A workspace sweep
+found that 32 and 64 MiB both matched the pinned PyTorch BA projection at
+all 11 tested sizes. The prompt block uses PyTorch's 32 MiB workspace on
+GB10 and installs it after setting the stream. Both the rounding path and
+workspace are reused across calls. [Pinned PyTorch cuBLAS handle pool](https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/aten/src/ATen/cuda/CublasHandlePool.cpp) ·
+[CUDA 13 cuBLAS stream and workspace contract](https://docs.nvidia.com/cuda/archive/13.0.0/cublas/index.html#cublassetstream)
+
+The fixed GB10 ran CUDA 13.0.88 with checkpoint `dbb8f445` and NVIDIA Sync
+vLLM `0.30.1rc1.dev565+g8e58ac22a.d20261002`. Both graphs ran real layer-zero
+weights on the same BF16 coding-prompt embeddings and included the same
+history reset. Each median uses 12 interleaved GPU event samples from warm
+five-operation graphs. Each operation processes one request's chunk. The
+timed region covers GPU work from the block input to the separate residual
+and feed-forward outputs.
+
+| Chunk tokens | Initial state | Native (µs) | vLLM operators (µs) | Latency reduction |
+| ---: | --- | ---: | ---: | ---: |
+| 17 | Fresh | 1,255.10 | 1,371.62 | 8.5% |
+| 32 | Fresh | 1,280.55 | 1,419.03 | 9.8% |
+| 64 | Fresh | 1,331.33 | 1,514.92 | 12.1% |
+| 65 | Fresh | 1,350.06 | 1,523.18 | 11.4% |
+| 128 | Fresh | 1,462.00 | 1,722.48 | 15.1% |
+| 512 | Fresh | 2,723.46 | 3,420.48 | 20.4% |
+| 2,048 | Fresh | 10,799.04 | 15,554.48 | 30.6% |
+| 1 | After 64 tokens | 1,215.58 | 1,309.68 | 7.2% |
+| 17 | After 64 tokens | 1,253.06 | 1,370.61 | 8.6% |
+| 65 | After 64 tokens | 1,351.03 | 1,525.13 | 11.4% |
+| 128 | After 64 tokens | 1,440.44 | 1,692.31 | 14.9% |
+| 512 | After 64 tokens | 2,714.52 | 3,446.35 | 21.2% |
+| 2,048 | After 64 tokens | 10,894.61 | 15,370.33 | 29.1% |
+
+All 282,461,664 compared BF16 and FP32 values matched bit for bit. The
+comparisons cover ten stages per size, including the residual, feed-forward
+output, final recurrent state, and convolution history. The timing covers
+the isolated recurrent block. Causal paged prefill, whole-model prompt
+execution, and end-to-end serving comparisons remain open.
+
+Strict Clippy, 21 library tests, and eight real-weight integration tests
+passed. The Rust recurrent block matched vLLM in eager execution and CUDA
+graph replay across four fresh chunk sizes and two cached-prefix sizes.
+The next decode step after a 65-token prefill also matched. The static
+audit compiled 284 kernels across 14 SM121a translation units. Hardware
+performance counters remain restricted by the Spark's driver settings.
+
+Reproduce the operator cycles with `scripts/bench_qwen38_gdn_block.py
+--prefill` for fresh input and `--prefill --prefix 64 --rows 1 17 65 128
+512 2048` for continuation. The workspace sweep and raw samples are under
+`results/autoresearch-qwen38-gdn-block-prefill-20261202/`. The sweep,
+fresh, and continuation receipts are `cycle-20261202-230715.json`,
+`cycle-20261202-230853.json`, and `cycle-20261202-231004.json`.
+The Rust and static audit receipts are `cycle-20261202-231241.json` and
+`cycle-20261202-231348.json`.
+
 ## 2026-12-02 NVIDIA Qwen Gated DeltaNet prompt cycle
 
 The native Gated DeltaNet layer consumes chronological BF16 QKVZ and BA

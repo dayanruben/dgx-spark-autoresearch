@@ -9,16 +9,22 @@ use anyhow::{Context, Result, ensure};
 use ds_config::qwen35::{HIDDEN_SIZE, SSM_INNER_SIZE, SSM_TIME_STEP_RANK, VOCAB_SIZE};
 
 use crate::{
+    QWEN38_PREFILL_CHUNK_ROWS,
     attention::{
         AttentionBatch, AttentionCache, AttentionRope, AttentionScratch, PagedAttention, QKV_WIDTH,
     },
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     fp8::Fp8Linear,
-    gdn::{BA_WIDTH, GdnLayer, GdnScratch, GdnState, QKVZ_WIDTH},
+    gdn::{
+        BA_WIDTH, GdnLayer, GdnPrefillInput, GdnPrefillScratch, GdnScratch, GdnState, QKVZ_WIDTH,
+    },
     nvfp4::{Nvfp4Mlp, Nvfp4MlpScratch, Qwen38Checkpoint},
 };
 
 pub(crate) const MAX_ROWS: usize = 16;
+// The pinned PyTorch handle uses 32 MiB on GB10. A smaller workspace changes
+// the selected BA GEMM and can change the rounded gates.
+const PREFILL_BLAS_WORKSPACE: usize = 32 * 1024 * 1024;
 
 unsafe extern "C" {
     fn qwen38_embed(
@@ -44,6 +50,16 @@ unsafe extern "C" {
         input: *const u16,
         output: *mut u16,
         rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_gdn_ba_prefill(
+        handle: *mut c_void,
+        weights: *const u16,
+        input: *const u16,
+        output: *mut u16,
+        rows: i32,
+        workspace: *mut u8,
+        workspace_bytes: usize,
         stream: Qwen35Stream,
     ) -> i32;
 }
@@ -81,13 +97,13 @@ pub struct DecodeActivations {
 }
 
 impl DecodeActivations {
-    /// Allocate space for up to `rows` decode tokens on the initialized GB10.
+    /// Allocate space for decode rows or one prompt chunk on the initialized GB10.
     ///
     /// # Errors
     /// Returns an error for incompatible dimensions or a failed CUDA allocation.
     pub fn alloc(rows: usize, stream: &Q35Stream) -> Result<Self> {
         ensure!(
-            (1..=MAX_ROWS).contains(&rows),
+            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows),
             "invalid decoder row capacity {rows}"
         );
         Ok(Self {
@@ -107,7 +123,7 @@ impl DecodeActivations {
         stream: &Q35Stream,
     ) -> Result<()> {
         ensure!(
-            (1..=MAX_ROWS).contains(&rows),
+            rows > 0 && rows <= self.residual.len() / HIDDEN_SIZE,
             "invalid decoder rows {rows}"
         );
         self.residual
@@ -229,7 +245,7 @@ impl DecoderProjections {
     ) -> Result<()> {
         ensure!(
             rows > 0 && rows <= scratch.rows && rows <= activations.residual.len() / HIDDEN_SIZE,
-            "Qwen decoder block cannot advance {rows} decode rows"
+            "Qwen decoder block cannot advance {rows} rows"
         );
         let (input, residual) = if self.first {
             (activations.residual.as_ptr(), null_mut())
@@ -252,7 +268,7 @@ impl DecoderProjections {
             )
         };
         check_cuda(code, "normalize NVIDIA Qwen block input")?;
-        self.input.decode(
+        self.input.prefill(
             &scratch.normed,
             &mut scratch.qkv,
             rows,
@@ -269,7 +285,7 @@ impl DecoderProjections {
         rows: usize,
         stream: &Q35Stream,
     ) -> Result<()> {
-        self.output.decode(
+        self.output.prefill(
             attention,
             &mut scratch.projected,
             rows,
@@ -289,7 +305,7 @@ impl DecoderProjections {
             )
         };
         check_cuda(code, "add NVIDIA Qwen attention residual and normalize")?;
-        self.mlp.decode(
+        self.mlp.prefill(
             &scratch.normed,
             &mut activations.hidden,
             rows,
@@ -312,7 +328,7 @@ struct ProjectionScratch {
 impl ProjectionScratch {
     fn alloc(rows: usize, qkv_width: usize) -> Result<Self> {
         ensure!(
-            (1..=MAX_ROWS).contains(&rows),
+            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows),
             "invalid decoder scratch capacity {rows}"
         );
         Ok(Self {
@@ -375,26 +391,11 @@ impl GdnBlock {
             "Gated DeltaNet block cannot advance {rows} decode rows"
         );
         self.projections
-            .prepare(activations, &mut scratch.projections, rows, stream)?;
-        // SAFETY: The cuBLAS handle belongs to the exclusively borrowed
-        // workspace. Preparation validated the row count and dimensions.
-        let status = unsafe {
-            qwen38_gdn_ba(
-                scratch.blas.0.as_ptr(),
-                self.ba.as_ptr(),
-                scratch.projections.normed.as_ptr(),
-                scratch.ba.as_mut_ptr(),
-                i32::try_from(rows)?,
-                stream.raw(),
-            )
-        };
-        ensure!(
-            status == 0,
-            "NVIDIA Qwen BA projection failed, cuBLAS status {status}"
-        );
+            .prepare(activations, &mut scratch.input.projections, rows, stream)?;
+        self.project_ba(&mut scratch.input, None, rows, stream)?;
         self.recurrent.decode(
-            &scratch.projections.qkv,
-            &scratch.ba,
+            &scratch.input.projections.qkv,
+            &scratch.input.ba,
             rows,
             state,
             &mut scratch.gdn,
@@ -403,19 +404,118 @@ impl GdnBlock {
         self.projections.finish(
             scratch.gdn.output(),
             activations,
-            &mut scratch.projections,
+            &mut scratch.input.projections,
             rows,
             stream,
         )
+    }
+
+    /// Advance the recurrent state for one request's prompt chunk.
+    /// At layer zero, initialize the activations with the chunk's BF16 embeddings.
+    /// Reuse the same slot and stream for later chunks or decode.
+    ///
+    /// # Errors
+    /// Returns an error for invalid chunk geometry, insufficient workspace, or a device failure.
+    pub fn prefill(
+        &self,
+        activations: &mut DecodeActivations,
+        state: &mut GdnState,
+        scratch: &mut GdnPrefillBlockScratch,
+        chunk: PrefillChunk,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let PrefillChunk { rows, slot } = chunk;
+        ensure!(
+            slot < state.capacity(),
+            "invalid recurrent prompt state slot {slot}"
+        );
+        self.projections
+            .prepare(activations, &mut scratch.input.projections, rows, stream)?;
+        self.project_ba(
+            &mut scratch.input,
+            Some(&mut scratch.blas_workspace),
+            rows,
+            stream,
+        )?;
+        let input = GdnPrefillInput {
+            qkvz: &scratch.input.projections.qkv,
+            ba: &scratch.input.ba,
+            rows,
+            slot,
+        };
+        self.recurrent
+            .prefill(&input, state, &mut scratch.gdn, stream)?;
+        self.projections.finish(
+            scratch.gdn.output(),
+            activations,
+            &mut scratch.input.projections,
+            rows,
+            stream,
+        )
+    }
+
+    fn project_ba(
+        &self,
+        scratch: &mut GdnInputScratch,
+        workspace: Option<&mut Q35Buf<u8>>,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let handle = scratch.blas.0.as_ptr();
+        let weights = self.ba.as_ptr();
+        let input = scratch.projections.normed.as_ptr();
+        let output = scratch.ba.as_mut_ptr();
+        let rows = i32::try_from(rows)?;
+        let stream = stream.raw();
+        let status = if let Some(workspace) = workspace {
+            // SAFETY: Preparation validated the matrix geometry. The device
+            // workspace is CUDA-aligned and belongs to this stream's scratch.
+            unsafe {
+                qwen38_gdn_ba_prefill(
+                    handle,
+                    weights,
+                    input,
+                    output,
+                    rows,
+                    workspace.as_mut_ptr(),
+                    workspace.len(),
+                    stream,
+                )
+            }
+        } else {
+            // SAFETY: Preparation validated the decode matrix geometry and
+            // the handle and buffers belong to this stream's scratch.
+            unsafe { qwen38_gdn_ba(handle, weights, input, output, rows, stream) }
+        };
+        ensure!(
+            status == 0,
+            "NVIDIA Qwen BA projection failed, cuBLAS status {status}"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct GdnInputScratch {
+    projections: ProjectionScratch,
+    blas: BlasHandle,
+    ba: Q35Buf<u16>,
+}
+
+impl GdnInputScratch {
+    fn alloc(rows: usize) -> Result<Self> {
+        Ok(Self {
+            projections: ProjectionScratch::alloc(rows, QKVZ_WIDTH)?,
+            blas: BlasHandle::new()?,
+            ba: Q35Buf::alloc(rows * BA_WIDTH)?,
+        })
     }
 }
 
 /// Scratch for recurrent decoder blocks on one stream.
 #[derive(Debug)]
 pub struct GdnBlockScratch {
-    projections: ProjectionScratch,
-    blas: BlasHandle,
-    ba: Q35Buf<u16>,
+    input: GdnInputScratch,
     gdn: GdnScratch,
 }
 
@@ -426,10 +526,39 @@ impl GdnBlockScratch {
     /// Returns an error for an unsupported capacity or a failed CUDA operation.
     pub fn alloc(rows: usize) -> Result<Self> {
         Ok(Self {
-            projections: ProjectionScratch::alloc(rows, QKVZ_WIDTH)?,
-            blas: BlasHandle::new()?,
-            ba: Q35Buf::alloc(rows * BA_WIDTH)?,
             gdn: GdnScratch::alloc(rows)?,
+            input: GdnInputScratch::alloc(rows)?,
+        })
+    }
+}
+
+/// Chronological prompt rows belonging to one state slot.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillChunk {
+    /// Number of prompt rows to consume.
+    pub rows: usize,
+    /// Request slot to advance in this block.
+    pub slot: usize,
+}
+
+/// Workspace for one prompt chunk, shared by the recurrent blocks on a stream.
+#[derive(Debug)]
+pub struct GdnPrefillBlockScratch {
+    input: GdnInputScratch,
+    gdn: GdnPrefillScratch,
+    blas_workspace: Q35Buf<u8>,
+}
+
+impl GdnPrefillBlockScratch {
+    /// Allocate the prompt workspace and cuBLAS handle on the initialized GB10.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported capacity or a failed CUDA operation.
+    pub fn alloc(rows: usize) -> Result<Self> {
+        Ok(Self {
+            input: GdnInputScratch::alloc(rows)?,
+            gdn: GdnPrefillScratch::alloc(rows)?,
+            blas_workspace: Q35Buf::alloc(PREFILL_BLAS_WORKSPACE)?,
         })
     }
 }
@@ -503,8 +632,8 @@ impl FullAttentionBlockScratch {
     /// Returns an error for unsupported dimensions or a failed allocation.
     pub fn alloc(rows: usize) -> Result<Self> {
         Ok(Self {
-            projections: ProjectionScratch::alloc(rows, QKV_WIDTH)?,
             attention: AttentionScratch::alloc(rows)?,
+            projections: ProjectionScratch::alloc(rows, QKV_WIDTH)?,
         })
     }
 }

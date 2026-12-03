@@ -22,6 +22,71 @@ PROMPT = (
 )
 
 
+def load_prompt_embeddings(weight_map):
+    import torch
+    from safetensors import safe_open
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL, local_files_only=True, trust_remote_code=False)
+    ids = tokenizer.apply_chat_template(
+        [{"role": "user", "content": PROMPT}], tokenize=True, return_dict=False,
+        add_generation_prompt=True,
+    )
+    tensor = "model.language_model.embed_tokens.weight"
+    with safe_open(MODEL / weight_map[tensor], framework="pt", device="cpu") as shard:
+        table = shard.get_slice(tensor)
+        return torch.cat([table[token:token + 1] for token in ids]).cuda()
+
+
+def prefill_metadata(rows, device, *, continuing):
+    import torch
+    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+
+    cpu_starts = torch.tensor([0, rows], dtype=torch.int32)
+    starts = cpu_starts.to(device)
+    offsets = cpu_starts.to(torch.int64).to(device)
+    nums, batches, tile_offsets = compute_causal_conv1d_metadata(cpu_starts, device=device)
+    conv_meta = SimpleNamespace(nums_dict=nums, batch_ptr=batches, token_chunk_offset_ptr=tile_offsets)
+    # The pinned causal convolution reserves cache slot zero.
+    slot = torch.ones(1, dtype=torch.int32, device=device)
+    return starts, offsets, conv_meta, slot, torch.tensor([continuing], device=device)
+
+
+def reference_prefill(x, ba, z, weights, metadata, *, history, initial_state, final_state, raw, out):
+    from flashinfer.gdn_prefill import chunk_gated_delta_rule
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
+    from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
+    from vllm.third_party.flash_linear_attention.ops.layernorm_guard import layer_norm_fwd
+
+    conv, a_log, dt_bias, norm = weights
+    b, a = ba.chunk(2, dim=-1)
+    starts, offsets, conv_meta, slot, have_history = metadata
+    mixed_width = conv.shape[0]
+    dim = norm.numel()
+    groups = (mixed_width // dim - a_log.numel()) // 2
+    mixed = causal_conv1d_fn(
+        x[:, :mixed_width].t(), conv, None, activation="silu",
+        conv_states=history.transpose(1, 2), has_initial_state=have_history,
+        cache_indices=slot, query_start_loc=starts, metadata=conv_meta,
+    ).t()
+    q, k, v, log_alpha, beta = fused_post_conv_prep(
+        mixed, a, b, a_log, dt_bias, num_k_heads=groups, head_k_dim=dim,
+        head_v_dim=dim, apply_l2norm=True, output_g_exp=False,
+    )
+    alpha = log_alpha.exp()
+    chunk_gated_delta_rule(
+        q, k, v, alpha, beta, initial_state=initial_state, output_final_state=True,
+        cu_seqlens=offsets, output=raw, output_state=final_state,
+        max_seqlen=x.shape[0], backend="flashinfer",
+    )
+    layer_norm_fwd(
+        raw.view(-1, dim), norm, None, 1e-6,
+        z=z, out=out.view(-1, dim),
+        group_size=dim, norm_before_gate=True, is_rms_norm=True, activation="silu",
+    )
+    return q, k, v, alpha, beta
+
+
 def capture_inputs(layer, rows, weight_map, embeddings, eps):
     import torch
     from safetensors import safe_open
@@ -55,11 +120,6 @@ def capture_inputs(layer, rows, weight_map, embeddings, eps):
 
 def run_case(lib, layer, sizes, inputs, prefix_rows, repeats, fixture_dir):
     import torch
-    from flashinfer.gdn_prefill import chunk_gated_delta_rule
-    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
-    from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
-    from vllm.third_party.flash_linear_attention.ops.layernorm_guard import layer_norm_fwd
-    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
     qkvz, ba, conv, a_log, dt_bias, norm = inputs
     device, dtype = qkvz.device, qkvz.dtype
@@ -74,51 +134,19 @@ def run_case(lib, layer, sizes, inputs, prefix_rows, repeats, fixture_dir):
         if status:
             raise RuntimeError(f"{op.__name__} returned {status}")
 
-    def stage(rows):
-        cpu_starts = torch.tensor([0, rows], dtype=torch.int32)
-        starts = cpu_starts.to(device)
-        offsets = cpu_starts.to(torch.int64).to(device)
-        nums, batches, tile_offsets = compute_causal_conv1d_metadata(cpu_starts, device=device)
-        return starts, offsets, SimpleNamespace(nums_dict=nums, batch_ptr=batches,
-                                                token_chunk_offset_ptr=tile_offsets)
-
-    def ref_ops(x, ab, z, history, init, state, raw, out, metadata, have_history):
-        b, a = ab.chunk(2, dim=-1)
-        starts, offsets, meta, slot = metadata
-        mixed = causal_conv1d_fn(
-            x[:, :mixed_width].t(), conv, None, activation="silu",
-            conv_states=history.transpose(1, 2), has_initial_state=have_history,
-            cache_indices=slot, query_start_loc=starts, metadata=meta,
-        ).t()
-        q, k, v, log_alpha, beta = fused_post_conv_prep(
-            mixed, a, b, a_log, dt_bias, num_k_heads=groups, head_k_dim=dim,
-            head_v_dim=dim, apply_l2norm=True, output_g_exp=False,
-        )
-        alpha = log_alpha.exp()
-        chunk_gated_delta_rule(
-            q, k, v, alpha, beta, initial_state=init, output_final_state=True,
-            cu_seqlens=offsets, output=raw, output_state=state,
-            max_seqlen=x.shape[0], backend="flashinfer",
-        )
-        layer_norm_fwd(
-            raw.view(-1, dim), norm, None, 1e-6,
-            z=z, out=out.view(-1, dim),
-            group_size=dim, norm_before_gate=True, is_rms_norm=True, activation="silu",
-        )
-        return q, k, v, alpha, beta
-
+    weights = (conv, a_log, dt_bias, norm)
     initial_history = torch.zeros((2, 3, mixed_width), dtype=dtype, device=device)
     initial_state = torch.zeros((1, heads, dim, dim), dtype=torch.float32, device=device)
-    # The pinned causal convolution reserves cache slot zero.
-    slot = torch.ones(1, dtype=torch.int32, device=device)
-    have_history = torch.tensor([prefix_rows > 0], device=device)
     if prefix_rows:
         prefix_raw = torch.empty((prefix_rows, heads, dim), dtype=dtype, device=device)
         preceding = torch.zeros_like(initial_state)
         prefix_gate = qkvz[:prefix_rows, mixed_width:].reshape(-1, dim)
-        ref_ops(qkvz[:prefix_rows], ba[:prefix_rows], prefix_gate, initial_history, preceding,
-                initial_state, prefix_raw, torch.empty_like(prefix_raw),
-                (*stage(prefix_rows), slot), torch.zeros_like(have_history))
+        reference_prefill(
+            qkvz[:prefix_rows], ba[:prefix_rows], prefix_gate, weights,
+            prefill_metadata(prefix_rows, device, continuing=False),
+            history=initial_history, initial_state=preceding, final_state=initial_state,
+            raw=prefix_raw, out=torch.empty_like(prefix_raw),
+        )
         if fixture_dir is not None:
             for label, tensor in (("qkvz", qkvz), ("ba", ba)):
                 name = fixture_dir / f"layer{layer}-prefix{prefix_rows}-{label}.bf16"
@@ -128,7 +156,7 @@ def run_case(lib, layer, sizes, inputs, prefix_rows, repeats, fixture_dir):
         x = qkvz[prefix_rows:prefix_rows + rows]
         ab = ba[prefix_rows:prefix_rows + rows]
         z = x[:, mixed_width:].reshape(-1, dim)
-        metadata = (*stage(rows), slot)
+        metadata = prefill_metadata(rows, device, continuing=prefix_rows > 0)
         ref_history = torch.empty_like(initial_history)
         native_history = torch.empty_like(initial_history[1:2])
         ref_state = torch.empty_like(initial_state)
@@ -144,8 +172,10 @@ def run_case(lib, layer, sizes, inputs, prefix_rows, repeats, fixture_dir):
 
         def reference():
             ref_history[1:2].copy_(initial_history[1:2])
-            return ref_ops(x, ab, z, ref_history, initial_state, ref_state, raw,
-                           reference_output, metadata, have_history)
+            return reference_prefill(
+                x, ab, z, weights, metadata, history=ref_history,
+                initial_state=initial_state, final_state=ref_state, raw=raw, out=reference_output,
+            )
 
         def prepare_and_recur():
             native_history.copy_(initial_history[1:2])
@@ -218,23 +248,13 @@ def main():
 
     import torch
     import vllm
-    from safetensors import safe_open
-    from transformers import AutoTokenizer
 
     if torch.cuda.device_count() != 1 or torch.cuda.get_device_capability() != (12, 1):
         raise RuntimeError("CUDA did not select the fixed GB10")
     torch.set_num_threads(2)
     weight_map = json.loads((MODEL / "model.safetensors.index.json").read_text())["weight_map"]
     eps = json.loads((MODEL / "config.json").read_text())["text_config"]["rms_norm_eps"]
-    tokenizer = AutoTokenizer.from_pretrained(MODEL, local_files_only=True, trust_remote_code=False)
-    ids = tokenizer.apply_chat_template(
-        [{"role": "user", "content": PROMPT}], tokenize=True, return_dict=False,
-        add_generation_prompt=True,
-    )
-    tensor = "model.language_model.embed_tokens.weight"
-    with safe_open(MODEL / weight_map[tensor], framework="pt", device="cpu") as shard:
-        table = shard.get_slice(tensor)
-        embeddings = torch.cat([table[token:token + 1] for token in ids]).cuda()
+    embeddings = load_prompt_embeddings(weight_map)
 
     lib_path = opts.library.resolve(strict=True)
     lib = c.CDLL(str(lib_path))

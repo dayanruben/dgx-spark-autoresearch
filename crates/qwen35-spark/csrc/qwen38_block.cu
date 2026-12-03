@@ -3,6 +3,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include "qwen38_prefill_gemm.cuh"
+
 namespace {
 
 constexpr int Hidden = 5120;
@@ -126,9 +128,11 @@ extern "C" int qwen38_embed(const void* table, const uint32_t* tokens, void* out
 extern "C" int qwen38_gemma_norm(
     const __nv_bfloat16* input, __nv_bfloat16* residual, const __nv_bfloat16* weights,
     __nv_bfloat16* output, int rows, void* stream) {
-    if (rows < 1 || rows > MaxRows) return static_cast<int>(cudaErrorInvalidValue);
+    if (rows < 1 || rows > qwen38_prefill::MAX_ROWS) return static_cast<int>(cudaErrorInvalidValue);
     auto s = static_cast<cudaStream_t>(stream);
-    const int width = MeanThreads >> (31 - __builtin_clz(static_cast<unsigned>(rows)));
+    // The reference gives each row at least one warp as the batch grows.
+    const int threads_per_row = MeanThreads >> (31 - __builtin_clz(static_cast<unsigned>(rows)));
+    const int width = threads_per_row > Warp ? threads_per_row : Warp;
     const int threads = width > MinBlockThreads ? width : MinBlockThreads;
     if (residual) {
         gemma_rms_norm<true><<<rows, threads, 0, s>>>(input, residual, weights, output, width);
@@ -149,12 +153,17 @@ extern "C" void qwen38_blas_destroy(void* handle) {
     cublasDestroy(static_cast<cublasHandle_t>(handle));
 }
 
-extern "C" int qwen38_gdn_ba(
-    void* handle, const void* weight, const void* input, void* output, int rows, void* stream) {
-    if (rows < 1 || rows > MaxRows) return CUBLAS_STATUS_INVALID_VALUE;
+static int project_gdn_ba(
+    void* handle, const void* weight, const void* input, void* output, int rows,
+    void* workspace, size_t workspace_bytes, void* stream) {
     auto blas = static_cast<cublasHandle_t>(handle);
-    const auto status = cublasSetStream(blas, static_cast<cudaStream_t>(stream));
+    auto status = cublasSetStream(blas, static_cast<cudaStream_t>(stream));
     if (status != CUBLAS_STATUS_SUCCESS) return static_cast<int>(status);
+    if (workspace != nullptr) {
+        // Setting the stream resets the cuBLAS workspace selection.
+        status = cublasSetWorkspace(blas, workspace, workspace_bytes);
+        if (status != CUBLAS_STATUS_SUCCESS) return static_cast<int>(status);
+    }
 
     // Use the same BF16 output and cuBLAS reduction path as the pinned linear op.
     const float alpha = 1.0f;
@@ -163,4 +172,19 @@ extern "C" int qwen38_gdn_ba(
         blas, CUBLAS_OP_T, CUBLAS_OP_N, BaWidth, rows, Hidden,
         &alpha, weight, CUDA_R_16BF, Hidden, input, CUDA_R_16BF, Hidden, &beta,
         output, CUDA_R_16BF, BaWidth, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+
+extern "C" int qwen38_gdn_ba(
+    void* handle, const void* weight, const void* input, void* output, int rows, void* stream) {
+    if (rows < 1 || rows > MaxRows) return CUBLAS_STATUS_INVALID_VALUE;
+    return project_gdn_ba(handle, weight, input, output, rows, nullptr, 0, stream);
+}
+
+extern "C" int qwen38_gdn_ba_prefill(
+    void* handle, const void* weight, const void* input, void* output, int rows,
+    void* workspace, size_t workspace_bytes, void* stream) {
+    if (rows < 1 || rows > qwen38_prefill::MAX_ROWS || workspace == nullptr) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    return project_gdn_ba(handle, weight, input, output, rows, workspace, workspace_bytes, stream);
 }
