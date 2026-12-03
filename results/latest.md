@@ -1,5 +1,53 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Replaying accepted Gated DeltaNet updates
+
+Signed revision `d2e4a6604be73a614483563b4b96228e179b1120` keeps recurrent
+state live while scoring the suffix and records the normalized keys, FP32
+deltas, decay, and BF16 convolution history. Commit applies the recorded
+decays and fused multiply-adds to the accepted prefix in token order.
+Verification storage for four slots and 36 rows fell from 5.16 GiB to
+0.18 GiB. The service reserved 262,144 positions per slot and had 58.15 GiB
+available after load, up from 53.11 GiB.
+
+The direct serial comparison matched 235,339,776 FP32 state and BF16
+history values after partial, full, and zero acceptance at widths 1, 2,
+4, 7, 8, and 9. Four-slot verification matched 8,939,520 BF16 logits,
+including packed suffixes from separate positions. The paired 96-token
+test matched serial output. All 15 HTTP request and completion records
+matched the preceding signed native run, including the four-stream
+completions independently checked against serial decoding.
+
+Nsight Systems measured 27.54 to 8.51 ms for the recurrent kernels in
+the 36-row verification graph. Total graph time fell from 131.61 to
+109.88 ms. The one-stream graph fell from 111.71 to 106.54 ms.
+Earlier device copies for accepted state occupied 1.54 ms per round.
+The new commit kernels occupied 1.52 ms with no state copies. Verification
+used 104 registers per thread, down from 125, and commit used 41.
+PTXAS reported zero spills for both. The Spark's profiling access setting
+continues to restrict active-warp, achieved-bandwidth, and stall counters.
+
+| Deployment | Streams | End-to-end tok/s | Cold TTFT | Warm TTFT | Cold decode tok/s per stream | Cold SSE gap p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native exact recurrent updates | 1 | 18.93 | 3.49 s | 0.45 s | 34.95 | 109.8 ms |
+| NVIDIA Sync vLLM DFlash2 | 1 | 14.30 | 6.78 s | 1.41 s | 44.20 | 122.9 ms |
+| llama.cpp DFlash2, BF16 draft KV | 1 | 12.98 | 8.87 s | 0.50 s | 31.24 | 133.6 ms |
+| Native exact recurrent updates | 4 | 49.18 | 4.33 s | 0.60 s | 22.96 | 146.5 ms |
+| NVIDIA Sync vLLM DFlash2 | 4 | 27.67 | 13.25 s | 1.51 s | 34.88 | 158.4 ms |
+| llama.cpp DFlash2, BF16 draft KV | 4 | 22.22 | 24.37 s | 1.77 s | 19.31 | 179.6 ms |
+
+The same three-turn replay exercised 48 full speculative batches. Four-stream
+cold streaming p95 fell 13% from 168.4 ms and was 7.5% lower than vLLM.
+vLLM still leads post-first-token throughput. Full-context generation quality
+and the remaining pinned DFlash2 proposal-trace discrepancy are open.
+
+Strict Clippy, 24 Rust unit tests, 25 formal specifications, and 30 expected
+mutations passed, along with the real-weight and HTTP checks. The raw traces
+and receipts are in `results/autoresearch-qwen38-recurrence-20261203/`.
+The signed run is in `verified-d2e4a66/`. The exact-state and HTTP receipts
+are `cycle-20261203-042244.json` and `cycle-20261203-042401.json`. The GPU
+traces are covered by `cycle-20261203-042442.json`.
+
 ## 2026-12-03 Strided Gated DeltaNet projections
 
 Signed revision `79ca25ef38eb6ee98f7098249eaa8ebbeb1e0d39` batches the BA
