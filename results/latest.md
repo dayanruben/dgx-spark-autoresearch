@@ -1,5 +1,113 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Reusing verifier graphs across journal rotations
+
+The two-round verifier can capture a separate CUDA graph for each
+rotation of its three physical journals. This trial captures the
+same ordered list of physical addresses every time and reads the
+current write, oldest and newest roles from the device. The host
+stages the role word with the existing draft-position copy. Graphs
+still specialize by batch shape and writeback phase.
+
+The four-request CUDA fixture reused three captured graphs across
+all six bank permutations, one graph per verifier phase. In all 18
+checks the result matched direct pointers bit for bit, including
+output, FP32 live state, convolution history, and all three journal
+contents. CUDA-event medians for the 48 recurrent layers were
+8.70 and 8.80 ms with no previous journal, 9.31 and 9.34 ms when
+retaining one journal, and 11.48 and 11.45 ms when writing both.
+PTXAS reported 128 registers per thread and zero spills for the
+packed recurrence in both paths. The build and fixture receipts
+are `cycle-20261203-202525.json`, `cycle-20261203-202732.json`
+and `cycle-20261203-202736.json`.
+
+Two opposite-order four-client Responses pairs compared the same
+binary with the two-round packed verifier enabled in both arms.
+The workload used 9,122 initial tokens, three turns, a 96-token
+output cap, temperature zero and seed 42. Both arms reserved six
+262,144-token slots with E4M3 KV on NVIDIA Qwen `dbb8f445` and
+DFlash2 `50307d4c`. All 24 completions matched. Packed draft graph
+captures fell from 27 in both controls to 11 and nine in the
+trials. Total verifier captures fell from 30 in both controls to
+14 and 11. The first pair used the same 14 graph keys after
+removing the physical-bank bits.
+
+Across these pairs, mean aggregate throughput rose from 69.13
+to 70.65 tok/s. Cold decode moved from 32.60 to 32.39 tok/s per
+stream and warm decode from 22.13 to 21.55 tok/s per stream.
+Cold and warm p95 event gaps fell from 131.54 to 129.50 ms and
+131.15 to 127.73 ms. Median warm first-token latency moved from
+249 to 248 ms. Pinned vLLM reached 34.88 cold decode
+tok/s per stream on the matched requests. The four replay
+receipts span `cycle-20261203-202541.json` through
+`cycle-20261203-202704.json`.
+
+The same binary also compared the complete two-round trial with
+the earlier packed one-journal path. Two opposite-order short
+four-client pairs matched 24 more completions. The complete
+trial raised cold decode from 32.24 to 32.95 tok/s per stream
+and warm decode from 22.44 to 22.51. Aggregate throughput fell
+from 70.04 to 69.27 tok/s and warm median first-token latency
+rose from 245 to 271 ms. The packed one-journal path remains
+the stronger short-prompt aggregate baseline. The four replay
+receipts span `cycle-20261203-202821.json` through
+`cycle-20261203-202947.json`.
+
+At 18,207 initial tokens and eight clients, the same comparison
+matched all 24 completions. Aggregate throughput fell from
+70.44 to 69.08 tok/s. Warm median first-token latency fell from
+1,188 to 825 ms and warm p95 event gaps rose from 223.40 to
+241.54 ms. The archived vLLM replay reached 29.72 aggregate
+tok/s and 14.40 cold decode tok/s per stream. Native cold
+decode was 23.05 with one journal and 23.00 with the stable
+two-journal trial. The trial trace also verified chronological
+order through one explicit two-journal flush. The receipts are
+`cycle-20261203-203015.json` and `cycle-20261203-203056.json`.
+
+At eight clients on the shorter prompt, stable banking reduced
+packed draft graph captures from 35 to 20. All 24 completions
+matched. Aggregate throughput fell from 96.80 to 91.58 tok/s
+and speculative rounds increased from 79 to 90. The trial reached
+25.57 cold and 20.84 warm decode tok/s per stream, compared with
+26.23 cold and 19.78 warm for the pointer-specialized two-round
+control. The receipts are `cycle-20261203-203136.json` and
+`cycle-20261203-203209.json`.
+
+At 18,207 initial tokens and four clients, stable banking
+reduced packed draft graph captures from 28 to 12 relative to
+the pointer-specialized two-round control. All 12 completions
+matched. Aggregate throughput rose from 48.72 to 49.05 tok/s
+and cold decode rose from 27.94 to 28.22 tok/s per stream. Warm
+decode fell from 25.56 to 24.54 tok/s per stream. The receipts
+are `cycle-20261203-203243.json` and `cycle-20261203-203316.json`.
+
+At eight clients on that prompt, packed draft graph captures
+fell from 36 to 18 and all 24 completions matched. Aggregate
+throughput was 69.49 and 69.43 tok/s. Cold decode rose from
+22.26 to 23.06 tok/s per stream and warm median first-token
+latency fell from 1,187 to 895 ms against the pointer-specialized
+two-round control. The receipts are `cycle-20261203-203350.json`
+and `cycle-20261203-203431.json`.
+
+The short four-client Nsight pair matched another 12 completions.
+The service recorded 31 graph captures in the control and 12 in
+the stable-bank trial. Nsight recorded 21 versus six CUDA graph
+instantiations, with 93.45 and 25.95 ms of total host API time.
+Nsight captured 21 comparable consecutive folded GPU rounds in the
+control and two in the trial. Their median verifier phases took
+123.70 and 123.68 ms, with uneven trace coverage. The profile and
+export receipts span `cycle-20261203-203512.json` through
+`cycle-20261203-203614.json`.
+
+Keep stable journal roles in the experiment checkout. All 144
+native Responses completions matched their paired controls.
+Stable roles reduced capture costs. The full two-round stack still
+reduced aggregate throughput against the one-round path on the
+short four-client and long eight-client workloads. The patch, raw
+replays, traces and receipts are under
+`shortlist-study/packed-verifier-stack/two-round-writeback/stable-journal-roles/`
+in the resident-admission results directory.
+
 ## 2026-12-03 Materializing recurrent state every second round
 
 The trial keeps the first round's accepted recurrent updates in
