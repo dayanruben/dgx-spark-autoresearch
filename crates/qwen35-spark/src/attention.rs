@@ -6,9 +6,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use ds_config::qwen35::{
-    CONTEXT_LENGTH, FULL_ATTENTION_INTERVAL, HEAD_DIM, NUM_ATTENTION_HEADS, NUM_KEY_VALUE_HEADS,
-    NUM_TRUNK_LAYERS, ROPE_DIM,
+use ds_config::{
+    hw::L2_CACHE_BYTES,
+    qwen35::{
+        CONTEXT_LENGTH, FULL_ATTENTION_INTERVAL, HEAD_DIM, NUM_ATTENTION_HEADS, NUM_KEY_VALUE_HEADS,
+        NUM_TRUNK_LAYERS, ROPE_DIM,
+    },
 };
 
 use crate::{
@@ -31,6 +34,8 @@ const MAX_ROWS: usize = 16;
 pub(crate) const MAX_PAGES: usize = MAX_ROWS * CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
 const MAX_SPLITS: usize = ds_config::hw::SM_COUNT / NUM_KEY_VALUE_HEADS;
 const SPLIT_TILE: usize = 256;
+pub(crate) const OVERLAP_CONTEXT_TOKENS: usize =
+    L2_CACHE_BYTES / (2 * NUM_KEY_VALUE_HEADS * HEAD_DIM);
 const QUERY_GROUP: usize = NUM_ATTENTION_HEADS / NUM_KEY_VALUE_HEADS;
 const PREFILL_SPLITS: usize = 2 * MAX_SPLITS;
 const MIN_PREFILL_SPLIT_PAGES: usize = 128 / PAGE_TOKENS;
@@ -480,6 +485,12 @@ impl<'a> VerificationLayout<'a> {
         &self.spans[..self.count]
     }
 
+    pub(crate) fn uses_overlap(&self) -> bool {
+        self.spans()
+            .iter()
+            .all(|span| span.prefix + span.rows <= OVERLAP_CONTEXT_TOKENS)
+    }
+
     pub(crate) fn stage(&self, lengths: &mut Q35Buf<i32>, stream: &Q35Stream) -> Result<()> {
         let mut host = [0; QWEN38_VERIFICATION_ROWS];
         for &VerificationSpan { offset, rows, prefix, .. } in self.spans() {
@@ -511,6 +522,7 @@ struct AttentionQuery {
     rows: usize,
     sequences: usize,
     context: usize,
+    pipeline_context: usize,
 }
 
 fn prefill_partition(rows: usize, end: usize) -> (usize, usize) {
@@ -655,6 +667,7 @@ impl PagedAttention {
             rows,
             sequences: rows,
             context: batch.context,
+            pipeline_context: batch.context,
         };
         self.decode_queries(qkv, &query, rope, cache, scratch, stream)
     }
@@ -675,6 +688,13 @@ impl PagedAttention {
                 && cache.pages == batch.arena_pages && rope.positions >= batch.context,
             "incompatible Qwen verification attention buffers"
         );
+        // Each suffix is launched independently. Its active KV can fit in
+        // L2 even when the arena reserves the model's full context.
+        let pipeline_context = if plan.layout.uses_overlap() {
+            batch.context.min(OVERLAP_CONTEXT_TOKENS)
+        } else {
+            batch.context
+        };
         for &VerificationSpan { slot, offset, rows, .. } in plan.layout.spans() {
             let query = AttentionQuery {
                 table: batch.table.as_ptr().wrapping_add(slot * batch.stride),
@@ -685,6 +705,7 @@ impl PagedAttention {
                 // Hold each suffix to the same split order as independent verification.
                 sequences: 1,
                 context: batch.context,
+                pipeline_context,
             };
             self.decode_queries(qkv, &query, rope, cache, scratch, stream)?;
         }
@@ -703,6 +724,7 @@ impl PagedAttention {
         let m = i32::try_from(query.rows)?;
         let stride = i32::try_from(query.stride)?;
         // Keep the same split and tile ordering as the pinned XQA reference.
+        // Only the CUDA pipeline choice uses the active prefix.
         let splits = (MAX_SPLITS / query.sequences).max(1).min(query.context.div_ceil(SPLIT_TILE));
         ensure!(scratch.partials.len() >= query.rows * splits * NUM_ATTENTION_HEADS * (HEAD_DIM + 2),
             "insufficient Qwen decode attention reduction scratch");
@@ -747,7 +769,7 @@ impl PagedAttention {
                 scratch.partials.as_mut_ptr(),
                 m,
                 splits,
-                i32::try_from(query.context)?,
+                i32::try_from(query.pipeline_context)?,
                 stream.raw(),
             )
         };

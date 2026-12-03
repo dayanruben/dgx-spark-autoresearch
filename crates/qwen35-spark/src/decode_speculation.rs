@@ -16,6 +16,7 @@ use crate::{
 
 const WIDTH: usize = DRAFT_TOKENS + 1;
 const SPECULATIVE_GRAPH: u16 = 1 << MAX_DECODE_BATCH;
+const OVERLAP_GRAPH: u16 = SPECULATIVE_GRAPH << 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Replay {
@@ -230,6 +231,9 @@ impl Qwen38Speculation {
         if replay == Replay::Draft {
             key |= SPECULATIVE_GRAPH;
         }
+        if layout.uses_overlap() {
+            key |= OVERLAP_GRAPH;
+        }
         if !self.graphs.contains_key(&key) {
             let graph = self.record(model, layout, replay)?;
             self.graphs.insert(key, graph);
@@ -391,5 +395,10 @@ impl Qwen38Speculation {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn captured_graphs(&self) -> usize {
+        self.graphs.len()
     }
 }

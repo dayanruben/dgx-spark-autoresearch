@@ -4,6 +4,7 @@ use ds_config::qwen35::CONTEXT_LENGTH;
 
 use super::*;
 use crate::{
+    attention::OVERLAP_CONTEXT_TOKENS,
     cuda::{check_cuda, ffi},
     dflash2::DRAFT_TOKENS,
     tokenizer::Qwen35Tokenizer,
@@ -168,14 +169,36 @@ fn run_draft(
 #[test]
 #[ignore = "requires the idle fixed GB10 and the pinned QWEN38_CHAT_TOKEN_REFERENCE"]
 fn draft_generation_preserves_native_greedy_tokens() -> Result<()> {
+    let tokens = coding_prompt()?;
+    compare_decoding(&tokens, 1)
+}
+
+#[test]
+#[ignore = "requires the idle fixed GB10 and the pinned QWEN38_CHAT_TOKEN_REFERENCE"]
+fn draft_generation_crosses_attention_overlap_limit() -> Result<()> {
+    let fixture = coding_prompt()?;
+    let prefix = OVERLAP_CONTEXT_TOKENS - WIDTH;
+    let padding = prefix
+        .checked_sub(fixture.len())
+        .context("coding fixture exceeds the overlap boundary")?;
+    let mut tokens: Vec<_> = fixture.iter().copied().cycle().take(padding).collect();
+    tokens.extend_from_slice(&fixture);
+    compare_decoding(&tokens, 2)
+}
+
+fn coding_prompt() -> Result<Vec<u32>> {
     let path = std::env::var_os("QWEN38_CHAT_TOKEN_REFERENCE")
         .context("set QWEN38_CHAT_TOKEN_REFERENCE to the matched chat fixture")?;
     let cases: Vec<ChatCase> = serde_json::from_slice(&fs::read(path)?)?;
     let case = cases
-        .iter()
+        .into_iter()
         .find(|case| case.name == "coding turn 1")
         .context("missing coding turn 1")?;
     ensure!(case.ids.len() == 9_122, "unexpected coding prompt length");
+    Ok(case.ids)
+}
+
+fn compare_decoding(tokens: &[u32], expected_graphs: usize) -> Result<()> {
     std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
     let checkpoint = ds_config::require_qwen38_nvfp4()?;
     let tokenizer = Qwen35Tokenizer::from_hf_checkpoint(&checkpoint)?;
@@ -201,7 +224,7 @@ fn draft_generation_preserves_native_greedy_tokens() -> Result<()> {
         &mut model,
         &batch,
         &mut prompt,
-        &case.ids,
+        tokens,
         None,
         &mut sampler,
     )?;
@@ -211,7 +234,7 @@ fn draft_generation_preserves_native_greedy_tokens() -> Result<()> {
         &mut serial,
         &mut sampler,
         &tokenizer,
-        case.ids.len(),
+        tokens.len(),
         &mut control,
     )?;
     let started = Instant::now();
@@ -219,7 +242,7 @@ fn draft_generation_preserves_native_greedy_tokens() -> Result<()> {
         &mut model,
         &batch,
         &mut prompt,
-        &case.ids,
+        tokens,
         Some(&mut draft),
         &mut sampler,
     )?;
@@ -229,11 +252,12 @@ fn draft_generation_preserves_native_greedy_tokens() -> Result<()> {
         &batch,
         &mut draft,
         &tokenizer,
-        case.ids.len(),
+        tokens.len(),
         &mut speculative,
     )?;
-    let receipt = json!({"context_capacity": CONTEXT_LENGTH, "prompt_tokens": case.ids.len(),
-        "output_cap": OUTPUT, "serial": &control, "speculative": &speculative});
+    let graphs = draft.captured_graphs();
+    let receipt = json!({"context_capacity": CONTEXT_LENGTH, "prompt_tokens": tokens.len(),
+        "output_cap": OUTPUT, "captured_graphs": graphs, "serial": &control, "speculative": &speculative});
     if let Some(path) = std::env::var_os("QWEN38_SPECULATION_RECEIPT") {
         fs::write(path, serde_json::to_vec_pretty(&receipt)?)?;
     }
@@ -246,6 +270,7 @@ fn draft_generation_preserves_native_greedy_tokens() -> Result<()> {
         control.tokens == speculative.tokens,
         "speculative generation differs at {mismatch:?}"
     );
+    ensure!(graphs == expected_graphs, "expected {expected_graphs} graphs, captured {graphs}");
     eprintln!("{receipt}");
     Ok(())
 }
