@@ -57,7 +57,81 @@ smallest configuration that saved a round on the first cold turn
 used 21 nodes at temperature 1.25. It took 19 cold, 50 training,
 and 114 held-out rounds. The 13-node temperature-1.5 control took
 20, 51, and 119. The replay used exact recorded continuations.
-A live kernel timing for the larger width is pending.
+
+### Live single-client verifier width
+
+The verifier scored 3,228,160 BF16 logit words at 13 nodes and
+5,214,720 at 21 nodes for each prefix length. Every row and its
+continuation after commit matched the independent chronological
+path bit for bit. The fixture supplied deterministic tokens at
+the replay's prefix lengths. A separate HTTP run used the
+actual coding requests and independently checked completion parity.
+
+| Prefix tokens | Production nine-row fork | 13-node depth-first tree | 21-node depth-first tree | 21 nodes with warp-level projections | 21 nodes with a 32-row NVFP4 tile |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 86.50–86.78 ms | 88.76 ms | 92.05 ms | 95.39 ms | 91.72 ms |
+| 18,207 | 90.28–90.60 ms | 92.08 ms | 96.41 ms | 99.39 ms | 96.15 ms |
+
+Each timing is the median of eight alternating target graph
+replays with the fork as the within-binary control. The 21-node
+graph paid 5.55 and 6.13 ms over its own fork. Reusing one weight
+load across three eight-token tiles raised target time despite
+zero spills. Using one 32-row NVFP4 shared-memory tile recovered
+0.25–0.33 ms. That specialization used 128 threads, 126
+registers per thread and 22.5 KiB shared memory. The original
+64-row tile used 256 threads, 80 registers and 27 KiB. Both
+reported zero spills. Active warps, hardware stalls and
+achieved memory bandwidth were outside this timing's coverage.
+
+The first live run used six resident slots and selected the
+tree only when a single request occupied the worker. Each
+process started with an empty request cache. Requests matched
+the pinned provider receipts, including their input lengths.
+The native arms produced identical completions, and the pinned
+providers emitted different completions for the same requests.
+
+| Initial tokens | Verifier or pinned provider | Aggregate tok/s | Cold decode tok/s | Warm decode tok/s | Cold SSE-gap p95 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 9,122 | Native fork | 21.69 | 40.05 | 27.81 | 108.05 ms |
+| 9,122 | 13 nodes | 23.20 | 43.17 | 31.70 | 110.11 ms |
+| 9,122 | 21 nodes | 23.71 | 44.89 | 32.85 | 112.86 ms |
+| 9,122 | Pinned vLLM | 14.30 | 44.20 | 31.04 | 122.93 ms |
+| 9,122 | Pinned llama.cpp | 12.98 | 31.24 | 28.98 | 133.64 ms |
+| 18,207 | Native fork | 15.71 | 38.61 | 32.34 | 111.89 ms |
+| 18,207 | 13 nodes | 16.52 | 41.89 | 37.64 | 113.50 ms |
+| 18,207 | 21 nodes | 16.88 | 40.32 | 44.60 | 118.27 ms |
+| 18,207 | Pinned vLLM | 10.81 | 43.05 | 28.92 | 117.64 ms |
+
+Cold TTFT ranged from 3.51 to 3.52 seconds on the shorter native
+replay and from 7.72 to 7.74 on the longer one. The pinned vLLM
+times were 6.78 and 11.99 seconds. SSE event gaps can include
+more than one emitted token.
+
+The reverse-order run reproduced the short 21-node cold lead at
+44.90 tok/s. The 32-row NVFP4 tile raised it to 45.06 tok/s,
+with 23.82 aggregate tok/s, 33.06 warm decode tok/s and a
+112.25 ms cold SSE-gap p95. The three turns used 47 speculative
+rounds for either 21-node arm, 50 at 13 nodes and 57 with the
+fork. The round counts exclude the serving smoke tests.
+
+The 13-node tree led native cold decode on the longer repeat
+at 41.98 tok/s, below the pinned vLLM result of 43.05. The
+compact 21-node variant reached 40.47 cold and 44.76 warm tok/s,
+with 16.90 aggregate tok/s. The longer repeat took 52 rounds
+with the fork, 46 at 13 nodes and 42 with either 21-node arm.
+The 21-node verifier remains experimental while concurrent
+performance and full-window generation quality are open.
+
+All 36 candidate request and completion checks against the
+fork passed across the two runs. The experimental patches,
+binary digests, compiler reports, comparison data and 22
+successful bounded cycle receipts are in
+`shortlist-study/wide-tree-study/` under
+`results/autoresearch-qwen38-resident-admission-20261203/`.
+The exact-path parity receipts are `cycle-20261203-152945.json`,
+`cycle-20261203-153126.json`, `cycle-20261203-153601.json`,
+and `cycle-20261203-153750.json`. HTTP receipts run from
+`cycle-20261203-153235.json` through `cycle-20261203-154157.json`.
 
 ### Draft warm-up by batch width
 
