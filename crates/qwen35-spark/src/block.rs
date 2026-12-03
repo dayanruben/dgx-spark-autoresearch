@@ -43,6 +43,14 @@ unsafe extern "C" {
         rows: i32,
         stream: Qwen35Stream,
     ) -> i32;
+    fn qwen38_gemma_norm_last(
+        input: *const u16,
+        residual: *mut u16,
+        weights: *const u16,
+        output: *mut u16,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
     fn qwen38_blas_create(out: *mut *mut c_void) -> i32;
     fn qwen38_blas_destroy(handle: *mut c_void);
     fn qwen38_gdn_ba(
@@ -140,7 +148,7 @@ impl DecodeActivations {
     ) -> Result<()> {
         ensure!(
             embeddings.len() == VOCAB_SIZE * HIDDEN_SIZE
-                && (1..=MAX_ROWS).contains(&rows)
+                && (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows)
                 && ids.len() >= rows
                 && self.residual.len() >= rows * HIDDEN_SIZE,
             "invalid Qwen token embedding geometry"
@@ -185,6 +193,35 @@ impl DecodeActivations {
             )
         };
         check_cuda(code, "normalize NVIDIA Qwen output before logits")
+    }
+
+    pub(crate) fn normalize_last(
+        &mut self,
+        weights: &Q35Buf<u16>,
+        output: &mut Q35Buf<u16>,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(
+            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows)
+                && self.hidden.len() >= rows * HIDDEN_SIZE
+                && self.residual.len() >= rows * HIDDEN_SIZE
+                && output.len() >= HIDDEN_SIZE
+                && weights.len() == HIDDEN_SIZE,
+            "invalid Qwen prompt output normalization geometry"
+        );
+        // SAFETY: The selected last row and output fit their allocations.
+        let code = unsafe {
+            qwen38_gemma_norm_last(
+                self.hidden.as_ptr(),
+                self.residual.as_mut_ptr(),
+                weights.as_ptr(),
+                output.as_mut_ptr(),
+                i32::try_from(rows)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "normalize the last NVIDIA Qwen prompt token")
     }
 
     /// Latest feed-forward output, used as the next block's hidden input.

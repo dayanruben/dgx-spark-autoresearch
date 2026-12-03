@@ -119,27 +119,43 @@ __global__ void gemma_rms_norm(
 
 extern "C" int qwen38_embed(const void* table, const uint32_t* tokens, void* output,
                             int rows, void* stream) {
-    if (rows < 1 || rows > MaxRows) return cudaErrorInvalidValue;
+    if (rows < 1 || rows > qwen38_prefill::MAX_ROWS) return cudaErrorInvalidValue;
     gather_embeddings<<<rows, MinBlockThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint4*>(table), tokens, static_cast<uint4*>(output));
     return cudaGetLastError();
 }
 
-extern "C" int qwen38_gemma_norm(
+static int launch_gemma_norm(
     const __nv_bfloat16* input, __nv_bfloat16* residual, const __nv_bfloat16* weights,
-    __nv_bfloat16* output, int rows, void* stream) {
+    __nv_bfloat16* output, int rows, bool last_only, void* stream) {
     if (rows < 1 || rows > qwen38_prefill::MAX_ROWS) return static_cast<int>(cudaErrorInvalidValue);
     auto s = static_cast<cudaStream_t>(stream);
     // The reference gives each row at least one warp as the batch grows.
     const int threads_per_row = MeanThreads >> (31 - __builtin_clz(static_cast<unsigned>(rows)));
     const int width = threads_per_row > Warp ? threads_per_row : Warp;
     const int threads = width > MinBlockThreads ? width : MinBlockThreads;
+    const int grid = last_only ? 1 : rows;
+    // The final token retains the full prompt's reduction width even
+    // though the other normalized rows do not feed the vocabulary head.
+    const int first = last_only ? (rows - 1) * Hidden : 0;
     if (residual) {
-        gemma_rms_norm<true><<<rows, threads, 0, s>>>(input, residual, weights, output, width);
+        gemma_rms_norm<true><<<grid, threads, 0, s>>>(input + first, residual + first, weights, output, width);
     } else {
-        gemma_rms_norm<false><<<rows, threads, 0, s>>>(input, nullptr, weights, output, width);
+        gemma_rms_norm<false><<<grid, threads, 0, s>>>(input + first, nullptr, weights, output, width);
     }
     return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int qwen38_gemma_norm(
+    const __nv_bfloat16* input, __nv_bfloat16* residual, const __nv_bfloat16* weights,
+    __nv_bfloat16* output, int rows, void* stream) {
+    return launch_gemma_norm(input, residual, weights, output, rows, false, stream);
+}
+
+extern "C" int qwen38_gemma_norm_last(
+    const __nv_bfloat16* input, __nv_bfloat16* residual, const __nv_bfloat16* weights,
+    __nv_bfloat16* output, int rows, void* stream) {
+    return launch_gemma_norm(input, residual, weights, output, rows, true, stream);
 }
 
 extern "C" int qwen38_blas_create(void** out) {

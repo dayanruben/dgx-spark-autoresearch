@@ -1,4 +1,4 @@
-//! Native text decode from NVIDIA Qwen3.8 token IDs to BF16 vocabulary logits.
+//! Native NVIDIA Qwen3.8 text prefill and decode with BF16 vocabulary logits.
 
 use anyhow::{Context, Result, ensure};
 use ds_config::{
@@ -7,10 +7,14 @@ use ds_config::{
 };
 
 use crate::{
-    attention::{AttentionBatch, AttentionCache, AttentionRope, MAX_PAGES, PAGE_BYTES},
+    QWEN38_PREFILL_CHUNK_ROWS,
+    attention::{
+        AttentionBatch, AttentionCache, AttentionChunk, AttentionRope, MAX_PAGES, PAGE_BYTES,
+    },
     block::{
-        DecodeActivations, FullAttentionBlock, FullAttentionBlockScratch, GdnBlock,
-        GdnBlockScratch, MAX_ROWS,
+        DecodeActivations, FullAttentionBlock, FullAttentionBlockScratch,
+        FullAttentionPrefillBlockScratch, GdnBlock, GdnBlockScratch, GdnPrefillBlockScratch,
+        MAX_ROWS, PrefillChunk,
     },
     cuda::{Q35Buf, Q35Device, Q35Stream},
     engine::{RUNTIME_HEADROOM_BYTES, SCRATCH_BUDGET_BYTES},
@@ -27,7 +31,7 @@ enum Layer {
     Attention(FullAttentionBlock, AttentionCache),
 }
 
-/// Resident NVIDIA Qwen3.8 text weights and decode state for a fixed batch.
+/// Resident NVIDIA Qwen3.8 weights and request state for a fixed batch.
 ///
 /// The caller supplies one token ID per row and the corresponding page table.
 /// Keeping the buffers and page table at stable addresses allows graph replay
@@ -50,6 +54,36 @@ pub struct Qwen38Decode {
     head_scratch: Nvfp4DecodeScratch,
     logits: Q35Buf<u16>,
     stream: Q35Stream,
+}
+
+/// Buffers reused across all prompt chunks on the decoder's stream.
+#[derive(Debug)]
+pub struct Qwen38PromptScratch {
+    tokens: Q35Buf<u32>,
+    rows: usize,
+    activations: DecodeActivations,
+    recurrent: GdnPrefillBlockScratch,
+    attention: FullAttentionPrefillBlockScratch,
+    normalized: Q35Buf<u16>,
+    logits: Q35Buf<u16>,
+}
+
+impl Qwen38PromptScratch {
+    /// Latest logits from a scored prompt chunk, indexed by vocabulary ID.
+    #[must_use]
+    pub fn logits(&self) -> &Q35Buf<u16> {
+        &self.logits
+    }
+}
+
+/// Output requested from a prompt chunk.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum PromptOutput {
+    /// Advance the request's caches for a later chunk.
+    CacheOnly,
+    /// Write next-token logits for the final prompt row.
+    LastTokenLogits,
 }
 
 impl Qwen38Decode {
@@ -128,6 +162,115 @@ impl Qwen38Decode {
         };
         decoder.stream.sync()?;
         Ok(decoder)
+    }
+
+    /// Reserve reusable workspace for one prompt chunk before graph capture.
+    ///
+    /// # Errors
+    /// Returns an error for invalid capacity, insufficient memory or a failed allocation.
+    pub fn prompt_scratch(&self, capacity: usize) -> Result<Qwen38PromptScratch> {
+        ensure!(
+            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&capacity),
+            "invalid Qwen prompt scratch capacity {capacity}"
+        );
+        let required = RUNTIME_HEADROOM_BYTES + SCRATCH_BUDGET_BYTES;
+        let (available, _) =
+            read_proc_meminfo_bytes().context("read GB10 unified memory from /proc/meminfo")?;
+        ensure!(
+            available >= u64::try_from(required)?,
+            "Qwen prompt workspace requires {required} bytes including headroom, GB10 has {available}"
+        );
+        Ok(Qwen38PromptScratch {
+            tokens: Q35Buf::alloc(capacity)?,
+            rows: 0,
+            activations: DecodeActivations::alloc(capacity, &self.stream)?,
+            recurrent: GdnPrefillBlockScratch::alloc(capacity)?,
+            attention: FullAttentionPrefillBlockScratch::alloc(capacity)?,
+            normalized: Q35Buf::alloc(HIDDEN_SIZE)?,
+            logits: Q35Buf::alloc(VOCAB_SIZE)?,
+        })
+    }
+
+    /// Upload chronological prompt IDs before running or capturing a chunk.
+    ///
+    /// # Errors
+    /// Returns an error for an empty or oversized chunk, an invalid ID, or a failed copy.
+    pub fn set_prompt_tokens(
+        &self,
+        scratch: &mut Qwen38PromptScratch,
+        tokens: &[u32],
+    ) -> Result<()> {
+        let vocab = u32::try_from(VOCAB_SIZE)?;
+        ensure!(
+            (1..=scratch.tokens.len()).contains(&tokens.len())
+                && tokens.iter().all(|&id| id < vocab),
+            "Qwen prompt requires 1..={} valid vocabulary IDs",
+            scratch.tokens.len()
+        );
+        scratch.tokens.copy_from_host(tokens, &self.stream)?;
+        scratch.rows = tokens.len();
+        Ok(())
+    }
+
+    /// Append a prompt chunk to the recurrent and paged caches used by decode.
+    ///
+    /// Reset a new request's recurrent slot before its first chunk. The selected
+    /// slot must already contain the stated prefix. Stage the IDs before this call.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible tokens or pages, or a failed device operation.
+    pub fn prefill(
+        &mut self,
+        chunk: &AttentionChunk<'_>,
+        scratch: &mut Qwen38PromptScratch,
+        output: PromptOutput,
+    ) -> Result<()> {
+        chunk.validate_arena(self.rows, self.pages, self.positions)?;
+        let rows = chunk.rows();
+        ensure!(scratch.rows == rows, "stage {rows} Qwen prompt IDs first");
+        let stream = &self.stream;
+        scratch
+            .activations
+            .begin_tokens(&self.embeddings, &scratch.tokens, rows, stream)?;
+        let step = PrefillChunk {
+            rows,
+            slot: chunk.slot(),
+        };
+        for layer in &mut self.layers {
+            match layer {
+                Layer::Recurrent(block, state) => block.prefill(
+                    &mut scratch.activations,
+                    state,
+                    &mut scratch.recurrent,
+                    step,
+                    stream,
+                )?,
+                Layer::Attention(block, cache) => block.prefill(
+                    &mut scratch.activations,
+                    chunk,
+                    &self.rope,
+                    cache,
+                    &mut scratch.attention,
+                    stream,
+                )?,
+            }
+        }
+        if matches!(output, PromptOutput::LastTokenLogits) {
+            scratch.activations.normalize_last(
+                &self.final_norm,
+                &mut scratch.normalized,
+                rows,
+                stream,
+            )?;
+            self.head.decode(
+                &scratch.normalized,
+                &mut scratch.logits,
+                1,
+                &mut self.head_scratch,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     /// Upload one validated vocabulary ID per row in stream order.

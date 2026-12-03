@@ -382,6 +382,19 @@ impl<'batch> AttentionChunk<'batch> {
         self.rows
     }
 
+    pub(crate) const fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub(crate) fn validate_arena(
+        &self,
+        rows: usize,
+        arena_pages: usize,
+        positions: usize,
+    ) -> Result<()> {
+        self.batch.validate_arena(rows, arena_pages, positions)
+    }
+
     pub(crate) fn validate_buffers(
         &self,
         qkv: &Q35Buf<u16>,

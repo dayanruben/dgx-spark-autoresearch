@@ -1,5 +1,61 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 NVIDIA Qwen whole-model prompt execution
+
+The native Rust runner now sends each prompt chunk through all 48 Gated
+DeltaNet layers and 16 paged-attention layers. Prefill writes the recurrent
+state, convolution history, and E4M3 pages read by decode. Earlier chunks can
+populate the caches without scoring. The final chunk normalizes only its last
+row using the reference reduction width and projects that row to 248,320
+vocabulary logits.
+
+Both paths used NVIDIA's retained NVFP4 snapshot
+`dbb8f445b3145f8a4c18ddc769f032d57d32867c` and the same token IDs from a
+synthetic coding prompt. The reference used vLLM
+`0.30.1rc1.dev565+g8e58ac22a.d20261002` with FlashInfer `0.7.1` on the fixed
+GB10 and CUDA 13.0.88. Each median uses eight warm CUDA graph replays at
+concurrency one and measures host wall time from graph submission through
+vocabulary logits. Earlier chunks, input staging, and graph capture run
+outside the timer. The comparison measures the operator graph with Inductor
+disabled. It excludes serving, tokenization, scheduling, and sampling.
+
+| Prompt chunks | Timed chunk tokens | Native (ms) | vLLM operators (ms) | Latency reduction |
+| --- | ---: | ---: | ---: | ---: |
+| 17 | 17 | 82.50 | 92.25 | 10.6% |
+| 63 | 63 | 86.99 | 102.01 | 14.7% |
+| 65 | 65 | 88.58 | 102.78 | 13.8% |
+| 64 + 65 | 65 | 89.89 | 103.00 | 12.7% |
+| 129 | 129 | 98.08 | 117.46 | 16.5% |
+| 512 | 512 | 170.11 | 233.76 | 27.2% |
+| 2,048 | 2,048 | 692.96 | 1,082.40 | 36.0% |
+
+All 13,905,920 BF16 logits matched bit for bit across the final prompt row
+and three subsequent decode steps after both eager and captured prefill.
+The first reference trial reused scratch between FA2 prefill and XQA decode.
+Split-KV work caused the reference's own eager and captured handoffs to
+diverge. The regenerated fixtures use separate workspaces and check both
+reference handoffs before writing expected logits.
+
+Strict Clippy, 22 library tests, and ten real-weight integration tests
+passed. The SM121a static audit compiled 289 kernels across 14 translation
+units. No API lifecycle or scheduler changes are part of this cycle.
+
+The test allocated a 2,051-token arena. Prompt chunks can contain up to
+2,048 tokens and use the decoder's configured position limit. Full-context
+whole-model parity, server TTFT and inter-token latency, concurrent
+throughput, and same-checkpoint llama.cpp measurements remain open.
+
+Generate fixtures with `scripts/capture_qwen38_layer3.py --layers 64
+--prefill 17 63 65 64+65 129 512 2048 --output <dir>` in the pinned vLLM image.
+On the idle Spark, set `QWEN38_FULL_PREFILL_REFERENCE_DIR` to that directory
+and run the ignored `qwen38_prefill` integration test through
+`scripts/run_test_cycle.sh`. Set `QWEN38_FULL_PREFILL_TIMINGS` to collect
+the native and reference samples. The trial and replay receipts are under
+`results/autoresearch-qwen38-model-prefill-20261203/`. The corrected
+reference and matched native trial receipts are `cycle-20261203-000924.json`
+and `cycle-20261203-001214.json`. The regression and static audit
+receipts are `cycle-20261203-001254.json` and `cycle-20261203-001327.json`.
+
 ## 2026-12-02 NVIDIA Qwen causal paged prompt attention
 
 The Rust full-attention block can append up to 2,048 chronological tokens
