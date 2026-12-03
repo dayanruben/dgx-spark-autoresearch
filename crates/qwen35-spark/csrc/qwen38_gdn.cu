@@ -21,6 +21,14 @@ constexpr int MaxRows = 16;
 constexpr float QueryScale = 0.08838834764831844f;
 constexpr float Epsilon = 1e-6f;
 
+// The committed recurrence reuses these FP32 operands in their original order.
+struct alignas(16) RecurrentUpdate {
+    float key[HeadWidth];
+    float delta[HeadWidth];
+    float decay;
+};
+static_assert(sizeof(RecurrentUpdate) == (2 * HeadWidth + 4) * sizeof(float));
+
 template <int Group>
 __device__ __forceinline__ float reduce_sum(float x) {
 #pragma unroll
@@ -107,26 +115,41 @@ __device__ __forceinline__ void store_state(float4* ptr, float4 h) {
     }
 }
 
-__device__ __forceinline__ void advance_state(
-    float4& h, float4 k, float4 q, float value, float decay, float beta, float& y) {
+__device__ __forceinline__ void decay_state(float4& h, float decay) {
     h.x *= decay;
     h.y *= decay;
     h.z *= decay;
     h.w *= decay;
-    float dot = h.x * k.x;
-    dot = fmaf(h.y, k.y, dot);
-    dot = fmaf(h.z, k.z, dot);
-    dot = fmaf(h.w, k.w, dot);
-    const float delta = (value - reduce_sum<32>(dot)) * beta;
+}
+
+__device__ __forceinline__ void apply_delta(float4& h, float4 k, float delta) {
     h.x = fmaf(k.x, delta, h.x);
     h.y = fmaf(k.y, delta, h.y);
     h.z = fmaf(k.z, delta, h.z);
     h.w = fmaf(k.w, delta, h.w);
+}
+
+template <bool Record = false>
+__device__ __forceinline__ float advance_state(
+    float4& h, float4 k, float4 q, float value, float decay, float beta, float& y) {
+    decay_state(h, decay);
+    float dot = h.x * k.x;
+    dot = fmaf(h.y, k.y, dot);
+    dot = fmaf(h.z, k.z, dot);
+    dot = fmaf(h.w, k.w, dot);
+    float delta = (value - reduce_sum<32>(dot)) * beta;
+    if constexpr (Record) {
+        // The butterfly reduces each finite row to the same value in all lanes.
+        // Use the recorded value explicitly for both verification and commit.
+        delta = __shfl_sync(0xffffffffu, delta, 0);
+    }
+    apply_delta(h, k, delta);
     float acc = h.x * q.x;
     acc = fmaf(h.y, q.y, acc);
     acc = fmaf(h.z, q.z, acc);
     acc = fmaf(h.w, q.w, acc);
     y = reduce_sum<32>(acc);
+    return delta;
 }
 
 template <bool StreamState, bool Indexed, bool Chronological = false>
@@ -141,6 +164,7 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
     __nv_bfloat16* __restrict__ output,
     const int32_t* __restrict__ slots,
     const float* __restrict__ previous,
+    RecurrentUpdate* __restrict__ updates,
     int rows) {
     constexpr int WarpWidth = 32;
     constexpr int ValuesPerBlock = Threads / WarpWidth;
@@ -158,8 +182,7 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
 
     float4 rolling[Chronological ? Tiles : 1];
     if constexpr (Chronological) {
-        // One CTA keeps this head's FP32 recurrence across the suffix. Each
-        // prefix still writes a snapshot so acceptance can select any step.
+        // One CTA keeps this head's FP32 recurrence across the suffix.
         const auto* initial = previous + head * HeadWidth * HeadWidth;
 #pragma unroll
         for (int tile = 0; tile < Tiles; ++tile) {
@@ -170,12 +193,11 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
 
     for (int step = 0; step < (Chronological ? rows : 1); ++step) {
         const int row = Chronological ? step : batch_row;
-        const int state_row = Chronological ? step : slot;
         const auto* q = convolved + row * ConvWidth + key_head * HeadWidth;
         const auto* k = q + KeyWidth;
         const auto* v = convolved + row * ConvWidth + 2 * KeyWidth + head * HeadWidth;
         const auto* z = qkvz + row * QkvzWidth + ConvWidth + head * HeadWidth;
-        auto* state = states + (state_row * ValueHeads + head) * HeadWidth * HeadWidth;
+        auto* update = Chronological ? updates + (row * ValueHeads + head) : nullptr;
         auto* result = output + row * ValueWidth + head * HeadWidth;
 
         if (tid < WarpWidth) {
@@ -198,6 +220,7 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
                 const int j = tid + i * WarpWidth;
                 q_unit[j] = q_values[i] * q_scale;
                 k_unit[j] = k_values[i] * k_scale;
+                if constexpr (Chronological) update->key[j] = k_unit[j];
             }
             if (tid == 0) {
                 const float b = __bfloat162float(ba[row * 2 * ValueHeads + head]);
@@ -206,6 +229,7 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
                 const float softplus = step_input > 20.0f ? step_input : log1pf(__expf(step_input));
                 decay = __expf(-__expf(a_log[head]) * softplus);
                 beta = sigmoid(b);
+                if constexpr (Chronological) update->decay = decay;
             }
         }
         __syncthreads();
@@ -223,12 +247,15 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
             for (int tile = 0; tile < Tiles; ++tile) {
                 const int col = tid / WarpWidth + tile * ValuesPerBlock;
                 float sum;
-                advance_state(rolling[tile], k_values, q_values, __bfloat162float(v[col]), d, b, sum);
-                auto* ptr = reinterpret_cast<float4*>(state + col * HeadWidth) + lane;
-                store_state<StreamState>(ptr, rolling[tile]);
-                if (lane == 0) y[col] = __bfloat162float(__float2bfloat16_rn(sum));
+                const float delta = advance_state<true>(
+                    rolling[tile], k_values, q_values, __bfloat162float(v[col]), d, b, sum);
+                if (lane == 0) {
+                    update->delta[col] = delta;
+                    y[col] = __bfloat162float(__float2bfloat16_rn(sum));
+                }
             }
         } else {
+            auto* state = states + (slot * ValueHeads + head) * HeadWidth * HeadWidth;
 #pragma unroll 4
             for (int tile = 0; tile < Tiles; ++tile) {
                 const int col = tid / WarpWidth + tile * ValuesPerBlock;
@@ -261,6 +288,44 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
             }
         }
     }
+}
+
+constexpr int CommitValues = 32;
+constexpr int CommitBlocksPerHead = HeadWidth / CommitValues;
+constexpr int CommitStateBlocks = ValueHeads * CommitBlocksPerHead;
+constexpr int CommitHistoryWords = History * ConvWidth / (sizeof(uint4) / sizeof(__nv_bfloat16));
+static_assert(CommitHistoryWords % Threads == 0);
+
+__global__ void __launch_bounds__(Threads) commit_verified_recurrence(
+    const RecurrentUpdate* __restrict__ updates, const uint4* __restrict__ history_snapshot,
+    float* __restrict__ state, uint4* __restrict__ history, int accepted) {
+    if (blockIdx.x >= CommitStateBlocks) {
+        const int word = (blockIdx.x - CommitStateBlocks) * Threads + threadIdx.x;
+        history[word] = history_snapshot[word];
+        return;
+    }
+    constexpr int WarpWidth = 32;
+    constexpr int ValuesPerBlock = Threads / WarpWidth;
+    constexpr int Tiles = CommitValues / ValuesPerBlock;
+    const int head = blockIdx.x / CommitBlocksPerHead;
+    const int first_value = (blockIdx.x % CommitBlocksPerHead) * CommitValues + threadIdx.x / WarpWidth;
+    const int lane = threadIdx.x % WarpWidth;
+    auto* dst = reinterpret_cast<float4*>(state + (head * HeadWidth + first_value) * HeadWidth) + lane;
+    constexpr int TileStride = ValuesPerBlock * HeadWidth / 4;
+    float4 rolling[Tiles];
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) rolling[tile] = load_state(dst + tile * TileStride);
+    for (int step = 0; step < accepted; ++step) {
+        const auto& update = updates[step * ValueHeads + head];
+        const float4 key = reinterpret_cast<const float4*>(update.key)[lane];
+#pragma unroll
+        for (int tile = 0; tile < Tiles; ++tile) {
+            decay_state(rolling[tile], update.decay);
+            apply_delta(rolling[tile], key, update.delta[first_value + tile * ValuesPerBlock]);
+        }
+    }
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) store_state<true>(dst + tile * TileStride, rolling[tile]);
 }
 
 // Match the Triton exponent and division in prompt convolution and gating.
@@ -472,10 +537,10 @@ static int launch_decode(
     const dim3 grid(ValueHeads, rows);
     if (stream_state) {
         recurrent_update<true, Indexed><<<grid, Threads, 0, s>>>(
-            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, 1);
+            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, nullptr, 1);
     } else {
         recurrent_update<false, Indexed><<<grid, Threads, 0, s>>>(
-            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, 1);
+            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, nullptr, 1);
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -506,7 +571,7 @@ extern "C" int qwen38_gdn_verify(
     const __nv_bfloat16* qkvz, const __nv_bfloat16* ba, const __nv_bfloat16* conv_weights,
     const float* a_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* norm_weight,
     const __nv_bfloat16* initial_history, const float* initial_state,
-    __nv_bfloat16* history_snapshots, float* state_snapshots,
+    __nv_bfloat16* history_snapshots, float* updates,
     __nv_bfloat16* convolved, __nv_bfloat16* output, int rows, void* stream) {
     if (rows < 1 || rows > MaxRows) return cudaErrorInvalidValue;
     auto s = static_cast<cudaStream_t>(stream);
@@ -515,7 +580,19 @@ extern "C" int qwen38_gdn_verify(
     const auto status = cudaGetLastError();
     if (status != cudaSuccess) return status;
     recurrent_update<true, false, true><<<ValueHeads, Threads, 0, s>>>(
-        convolved, qkvz, ba, a_log, dt_bias, norm_weight, state_snapshots, output,
-        nullptr, initial_state, rows);
+        convolved, qkvz, ba, a_log, dt_bias, norm_weight, nullptr, output,
+        nullptr, initial_state, reinterpret_cast<RecurrentUpdate*>(updates), rows);
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_gdn_commit(
+    const float* updates, const __nv_bfloat16* history_snapshot,
+    float* state, __nv_bfloat16* history, int accepted, void* stream) {
+    if (accepted < 1 || accepted > MaxRows) return cudaErrorInvalidValue;
+    constexpr int Blocks = CommitStateBlocks + CommitHistoryWords / Threads;
+    commit_verified_recurrence<<<Blocks, Threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const RecurrentUpdate*>(updates),
+        reinterpret_cast<const uint4*>(history_snapshot), state,
+        reinterpret_cast<uint4*>(history), accepted);
     return cudaGetLastError();
 }

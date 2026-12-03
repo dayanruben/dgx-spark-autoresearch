@@ -1,16 +1,18 @@
 //! Verify a chronological suffix while reusing each layer's weight reads.
 
-use crate::{QWEN38_VERIFICATION_ROWS, attention::VerificationLayout, dflash2::DFlash2Features};
+use crate::{
+    QWEN38_VERIFICATION_ROWS, attention::VerificationLayout, dflash2::DFlash2Features,
+    gdn::GdnVerification,
+};
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    AttentionChunk, DecodeActivations, FullAttentionBlockScratch, GdnBlockScratch, GdnState,
+    AttentionChunk, DecodeActivations, FullAttentionBlockScratch, GdnBlockScratch,
     HIDDEN_SIZE, Layer, Nvfp4DecodeScratch, Q35Buf, Q35Stream, Qwen38Decode, RECURRENT_LAYERS,
     RUNTIME_HEADROOM_BYTES, SCRATCH_BUDGET_BYTES, VOCAB_SIZE, read_proc_meminfo_bytes,
 };
 
-/// CUDA buffers for packed speculative branches. Each row of recurrent snapshots
-/// represents the state after accepting its own suffix through that row.
+/// CUDA buffers for packed speculative branches and their verified FP32 updates.
 #[derive(Debug)]
 pub struct Qwen38VerificationScratch {
     tokens: Q35Buf<u32>,
@@ -18,7 +20,7 @@ pub struct Qwen38VerificationScratch {
     activations: DecodeActivations,
     recurrent: GdnBlockScratch,
     attention: FullAttentionBlockScratch,
-    snapshots: Vec<GdnState>,
+    updates: Vec<GdnVerification>,
     normalized: Q35Buf<u16>,
     head: Nvfp4DecodeScratch,
     logits: Q35Buf<u16>,
@@ -34,7 +36,7 @@ pub struct Qwen38VerifiedSuffix<'a> {
     rows: usize,
 }
 
-/// Evaluated suffixes in request order with independent recurrent snapshots.
+/// Evaluated suffixes in request order with independent recurrent updates.
 #[derive(Debug)]
 pub struct Qwen38VerifiedBatch<'a, 'batch> {
     model: &'a mut Qwen38Decode,
@@ -75,16 +77,16 @@ impl Qwen38VerifiedSuffix<'_> {
     /// Advance the caller's logical KV length by exactly `accepted`. Future
     /// appends overwrite any rejected tail positions before making them visible.
     /// # Errors
-    /// Returns an error for an invalid count or a failed device copy.
+    /// Returns an error for an invalid count or a failed device launch.
     pub fn commit(self, accepted: usize) -> Result<()> {
         ensure!(
             accepted <= self.rows,
             "cannot commit {accepted} of {} verified tokens",
             self.rows
         );
-        if let Some(row) = accepted.checked_sub(1) {
+        if accepted != 0 {
             self.model
-                .commit_verified_state(self.slot, row, &self.scratch.snapshots)?;
+                .commit_verified_state(self.slot, 0, accepted, &self.scratch.updates)?;
         }
         Ok(())
     }
@@ -112,10 +114,10 @@ impl Qwen38VerifiedBatch<'_, '_> {
     /// Retain one evaluated prefix per suffix in input order. Advance each
     /// logical cache length by the corresponding count.
     /// # Errors
-    /// Returns an error for invalid counts or a failed device copy.
+    /// Returns an error for invalid counts or a failed device launch.
     pub fn commit(self, accepted: &[usize]) -> Result<()> {
         self.model
-            .commit_verifications(&self.layout, accepted, &self.scratch.snapshots)
+            .commit_verifications(&self.layout, accepted, &self.scratch.updates)
     }
 }
 
@@ -128,7 +130,7 @@ impl Qwen38Decode {
             (1..=QWEN38_VERIFICATION_ROWS).contains(&capacity),
             "invalid Qwen verification capacity {capacity}"
         );
-        let required = RECURRENT_LAYERS * GdnState::bytes(capacity)
+        let required = RECURRENT_LAYERS * GdnVerification::bytes(capacity)
             + RUNTIME_HEADROOM_BYTES
             + SCRATCH_BUDGET_BYTES;
         let (available, _) =
@@ -144,8 +146,8 @@ impl Qwen38Decode {
             activations: DecodeActivations::alloc(capacity, stream)?,
             recurrent: GdnBlockScratch::alloc_verification(capacity)?,
             attention: FullAttentionBlockScratch::alloc_verification(capacity)?,
-            snapshots: (0..RECURRENT_LAYERS)
-                .map(|_| GdnState::alloc_verification(capacity, RECURRENT_LAYERS, stream))
+            updates: (0..RECURRENT_LAYERS)
+                .map(|_| GdnVerification::alloc(capacity))
                 .collect::<Result<_>>()?,
             normalized: Q35Buf::alloc(capacity * HIDDEN_SIZE)?,
             head: Nvfp4DecodeScratch::alloc(capacity, HIDDEN_SIZE)?,
@@ -269,15 +271,15 @@ impl Qwen38Decode {
         scratch
             .activations
             .begin_tokens(&self.embeddings, &scratch.tokens, rows, stream)?;
-        let mut snapshots = scratch.snapshots.iter_mut();
+        let mut updates = scratch.updates.iter_mut();
         for (index, layer) in self.layers.iter_mut().enumerate() {
             match layer {
                 Layer::Recurrent(block, state) => block.verify(
                     &mut scratch.activations,
                     state,
-                    snapshots
+                    updates
                         .next()
-                        .context("missing GDN verification snapshots")?,
+                        .context("missing verified GDN updates")?,
                     &mut scratch.recurrent,
                     layout,
                     stream,
@@ -314,7 +316,7 @@ impl Qwen38Decode {
         &mut self,
         layout: &VerificationLayout<'_>,
         accepted: &[usize],
-        snapshots: &[GdnState],
+        updates: &[GdnVerification],
     ) -> Result<()> {
         let spans = layout.spans();
         ensure!(
@@ -323,8 +325,8 @@ impl Qwen38Decode {
             "invalid packed verification prefix counts"
         );
         for (span, &count) in spans.iter().zip(accepted) {
-            if let Some(row) = count.checked_sub(1) {
-                self.commit_verified_state(span.slot, span.offset + row, snapshots)?;
+            if count != 0 {
+                self.commit_verified_state(span.slot, span.offset, count, updates)?;
             }
         }
         Ok(())
@@ -333,15 +335,16 @@ impl Qwen38Decode {
     fn commit_verified_state(
         &mut self,
         slot: usize,
-        row: usize,
-        snapshots: &[GdnState],
+        offset: usize,
+        count: usize,
+        updates: &[GdnVerification],
     ) -> Result<()> {
         let states = self.layers.iter_mut().filter_map(|layer| match layer {
             Layer::Recurrent(_, state) => Some(state),
             Layer::Attention(..) => None,
         });
-        for (state, snapshot) in states.zip(snapshots) {
-            state.copy_slot_from(slot, snapshot, row, &self.stream)?;
+        for (state, verified) in states.zip(updates) {
+            verified.commit(state, slot, offset, count, &self.stream)?;
         }
         Ok(())
     }

@@ -257,7 +257,7 @@ impl Qwen38Speculation {
         model.commit_verifications(
             &layout,
             &[1; MAX_DECODE_BATCH][..chunks.len()],
-            &self.scratch.snapshots,
+            &self.scratch.updates,
         )?;
         Ok(&self.scratch.logits)
     }
@@ -378,7 +378,7 @@ impl Qwen38Speculation {
         counts: &[usize],
     ) -> Result<()> {
         let layout = VerificationLayout::new(chunks)?;
-        model.commit_verifications(&layout, counts, &self.scratch.snapshots)?;
+        model.commit_verifications(&layout, counts, &self.scratch.updates)?;
         for ((chunk, span), &count) in chunks.iter().zip(layout.spans()).zip(counts) {
             if count != 0 {
                 self.append(

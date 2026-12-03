@@ -198,6 +198,18 @@ fn check_serial(
     Ok(samples)
 }
 
+fn compare_recurrent_slots(model: &Qwen38Decode) -> Result<usize> {
+    let mut matched = 0;
+    for (index, layer) in model.layers.iter().enumerate() {
+        if let Layer::Recurrent(_, state) = layer {
+            matched += state
+                .compare_slots(CONTROL, TARGET, model.stream())
+                .with_context(|| format!("recurrent layer {index}"))?;
+        }
+    }
+    Ok(matched)
+}
+
 #[test]
 #[ignore = "requires the idle fixed GB10 and the long QWEN38_FULL_PREFILL_REFERENCE_DIR"]
 fn verified_suffix_matches_serial_and_overwrites_rejected_kv() -> Result<()> {
@@ -268,6 +280,7 @@ fn verified_suffix_matches_serial_and_overwrites_rejected_kv() -> Result<()> {
             &logits,
             accepted,
         )?;
+        let matched_state_words = compare_recurrent_slots(&model)?;
         for i in 0..2 {
             let length = PREFIX + accepted + i + 1;
             let replacement = (case.tokens[length - 1] + 1) % u32::try_from(VOCAB_SIZE)?;
@@ -284,6 +297,7 @@ fn verified_suffix_matches_serial_and_overwrites_rejected_kv() -> Result<()> {
         results.push(json!({
             "width": width, "accepted_inputs": accepted, "prefix": PREFIX,
             "matched_logits": (2 * width + 2) * VOCAB_SIZE,
+            "matched_state_words": matched_state_words,
             "verification_samples_ms": verification_ms, "commit_ms": commit_ms, "serial_step_ms": serial_ms,
         }));
     }

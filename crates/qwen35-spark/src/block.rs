@@ -18,7 +18,7 @@ use crate::{
     fp8::Fp8Linear,
     gdn::{
         BA_WIDTH, GdnLayer, GdnPrefillInput, GdnPrefillScratch, GdnScratch, GdnState, GdnStep,
-        QKVZ_WIDTH,
+        GdnVerification, QKVZ_WIDTH,
     },
     nvfp4::{Nvfp4Mlp, Nvfp4MlpScratch, Qwen38Checkpoint},
 };
@@ -548,7 +548,7 @@ impl GdnBlock {
         &self,
         activations: &mut DecodeActivations,
         state: &GdnState,
-        snapshots: &mut GdnState,
+        verified: &mut GdnVerification,
         scratch: &mut GdnBlockScratch,
         layout: &VerificationLayout<'_>,
         stream: &Q35Stream,
@@ -564,7 +564,7 @@ impl GdnBlock {
                 rows: span.rows,
                 slot: span.slot,
             };
-            self.recurrent.verify(&input, state, snapshots, &mut scratch.gdn, span.offset, stream)?;
+            self.recurrent.verify(&input, state, verified, &mut scratch.gdn, span.offset, stream)?;
         }
         self.projections.finish(
             scratch.gdn.output(),

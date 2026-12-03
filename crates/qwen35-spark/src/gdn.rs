@@ -18,6 +18,8 @@ const KEY_WIDTH: usize = qwen35::SSM_GROUP_COUNT * qwen35::SSM_STATE_SIZE;
 const CONV_WIDTH: usize = 2 * KEY_WIDTH + qwen35::SSM_INNER_SIZE;
 const HISTORY_ELEMENTS: usize = (qwen35::SSM_CONV_KERNEL - 1) * CONV_WIDTH;
 const STATE_ELEMENTS: usize = qwen35::SSM_INNER_SIZE * qwen35::SSM_STATE_SIZE;
+// Matches the 16-byte aligned RecurrentUpdate in qwen38_gdn.cu.
+const UPDATE_ELEMENTS: usize = qwen35::SSM_TIME_STEP_RANK * (2 * qwen35::SSM_STATE_SIZE + 4);
 const MAX_ROWS: usize = 16;
 
 unsafe extern "C" {
@@ -83,10 +85,18 @@ unsafe extern "C" {
         initial_history: *const u16,
         initial_state: *const f32,
         histories: *mut u16,
-        states: *mut f32,
+        updates: *mut f32,
         convolved: *mut u16,
         output: *mut u16,
         rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_gdn_commit(
+        updates: *const f32,
+        history_snapshot: *const u16,
+        state: *mut f32,
+        history: *mut u16,
+        accepted: i32,
         stream: Qwen35Stream,
     ) -> i32;
 }
@@ -273,7 +283,7 @@ impl GdnLayer {
         &self,
         input: &GdnPrefillInput<'_>,
         state: &GdnState,
-        snapshots: &mut GdnState,
+        verified: &mut GdnVerification,
         scratch: &mut GdnScratch,
         offset: usize,
         stream: &Q35Stream,
@@ -281,11 +291,11 @@ impl GdnLayer {
         let GdnPrefillInput { qkvz, ba, rows, slot } = *input;
         let end = offset + rows;
         ensure!(
-            (1..=MAX_ROWS).contains(&rows) && end <= scratch.rows && end <= snapshots.rows
+            (1..=MAX_ROWS).contains(&rows) && end <= scratch.rows && end <= verified.rows
                 && slot < state.rows && qkvz.len() >= end * QKVZ_WIDTH && ba.len() >= end * BA_WIDTH,
             "incompatible Gated DeltaNet verification inputs"
         );
-        // SAFETY: The source slot and chronological snapshot rows fit separate
+        // SAFETY: The source slot and chronological updates fit separate
         // allocations. Projection and scratch buffers cover the entire suffix.
         let code = unsafe {
             qwen38_gdn_verify(
@@ -297,8 +307,8 @@ impl GdnLayer {
                 self.norm.as_ptr(),
                 state.history.as_ptr().wrapping_add(slot * HISTORY_ELEMENTS),
                 state.recurrent.as_ptr().wrapping_add(slot * STATE_ELEMENTS),
-                snapshots.history.as_mut_ptr().wrapping_add(offset * HISTORY_ELEMENTS),
-                snapshots.recurrent.as_mut_ptr().wrapping_add(offset * STATE_ELEMENTS),
+                verified.history.as_mut_ptr().wrapping_add(offset * HISTORY_ELEMENTS),
+                verified.updates.as_mut_ptr().wrapping_add(offset * UPDATE_ELEMENTS),
                 scratch.convolved.as_mut_ptr().wrapping_add(offset * CONV_WIDTH),
                 scratch.output.as_mut_ptr().wrapping_add(offset * qwen35::SSM_INNER_SIZE),
                 i32::try_from(rows)?,
@@ -489,11 +499,6 @@ impl GdnState {
         Self::allocate(rows, active_layers, stream)
     }
 
-    pub(crate) fn alloc_verification(rows: usize, active_layers: usize, stream: &Q35Stream) -> Result<Self> {
-        ensure!((1..=QWEN38_VERIFICATION_ROWS).contains(&rows), "invalid Gated DeltaNet verification capacity {rows}");
-        Self::allocate(rows, active_layers, stream)
-    }
-
     fn allocate(rows: usize, active_layers: usize, stream: &Q35Stream) -> Result<Self> {
         ensure!(
             (1..=qwen35::NUM_TRUNK_LAYERS).contains(&active_layers),
@@ -540,6 +545,86 @@ impl GdnState {
         self.recurrent.copy_within_device(
             from * STATE_ELEMENTS..(from + 1) * STATE_ELEMENTS, dst * STATE_ELEMENTS, stream,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compare_slots(&self, a: usize, b: usize, stream: &Q35Stream) -> Result<usize> {
+        let rows = a.max(b) + 1;
+        ensure!(rows <= self.rows, "GDN comparison slot exceeds capacity");
+        let mut history = vec![0_u16; rows * HISTORY_ELEMENTS];
+        let mut state = vec![0_f32; rows * STATE_ELEMENTS];
+        self.history.copy_to_host(&mut history, stream)?;
+        self.recurrent.copy_to_host(&mut state, stream)?;
+        stream.sync()?;
+        ensure!(
+            history[a * HISTORY_ELEMENTS..(a + 1) * HISTORY_ELEMENTS]
+                == history[b * HISTORY_ELEMENTS..(b + 1) * HISTORY_ELEMENTS],
+            "BF16 convolution histories differ"
+        );
+        let a_state = &state[a * STATE_ELEMENTS..(a + 1) * STATE_ELEMENTS];
+        let b_state = &state[b * STATE_ELEMENTS..(b + 1) * STATE_ELEMENTS];
+        ensure!(
+            a_state.iter().zip(b_state).all(|(&x, &y)| x.to_bits() == y.to_bits()),
+            "FP32 recurrent states differ"
+        );
+        Ok(HISTORY_ELEMENTS + STATE_ELEMENTS)
+    }
+}
+
+/// Convolution history and the exact FP32 recurrence operands for verified rows.
+#[derive(Debug)]
+pub(crate) struct GdnVerification {
+    history: Q35Buf<u16>,
+    updates: Q35Buf<f32>,
+    rows: usize,
+}
+
+impl GdnVerification {
+    pub(crate) const fn bytes(rows: usize) -> usize {
+        rows * (HISTORY_ELEMENTS * size_of::<u16>() + UPDATE_ELEMENTS * size_of::<f32>())
+    }
+
+    pub(crate) fn alloc(rows: usize) -> Result<Self> {
+        ensure!(
+            (1..=QWEN38_VERIFICATION_ROWS).contains(&rows),
+            "invalid Gated DeltaNet verification capacity {rows}"
+        );
+        Ok(Self {
+            history: Q35Buf::alloc(rows * HISTORY_ELEMENTS)?,
+            updates: Q35Buf::alloc(rows * UPDATE_ELEMENTS)?,
+            rows,
+        })
+    }
+
+    pub(crate) fn commit(
+        &self,
+        state: &mut GdnState,
+        slot: usize,
+        offset: usize,
+        accepted: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(
+            slot < state.rows
+                && (1..=MAX_ROWS).contains(&accepted)
+                && offset <= self.rows
+                && accepted <= self.rows - offset,
+            "invalid Gated DeltaNet verified prefix"
+        );
+        let last = offset + accepted - 1;
+        // SAFETY: The source rows and destination state are valid, disjoint
+        // allocations ordered after verification on the model stream.
+        let code = unsafe {
+            qwen38_gdn_commit(
+                self.updates.as_ptr().wrapping_add(offset * UPDATE_ELEMENTS),
+                self.history.as_ptr().wrapping_add(last * HISTORY_ELEMENTS),
+                state.recurrent.as_mut_ptr().wrapping_add(slot * STATE_ELEMENTS),
+                state.history.as_mut_ptr().wrapping_add(slot * HISTORY_ELEMENTS),
+                i32::try_from(accepted)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "commit verified NVIDIA Qwen Gated DeltaNet state")
     }
 }
 
