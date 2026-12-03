@@ -2,6 +2,8 @@
 
 use std::{collections::HashMap, ops::Range};
 
+use ds_config::hw::SM_COUNT;
+
 use super::{
     AttentionChunk, Context, DFlash2Features, Q35Buf, Q35Stream, Qwen38Decode,
     Qwen38VerificationScratch, Result, VOCAB_SIZE, VerificationLayout, ensure,
@@ -63,6 +65,8 @@ pub(crate) struct Qwen38Speculation {
     anchors: Q35Buf<u32>,
     positions: Q35Buf<i32>,
     sampled: Q35Buf<i32>,
+    sample_stripe_values: Q35Buf<f32>,
+    sample_stripe_ids: Q35Buf<i32>,
     committed_features: DFlash2Features,
     selected_ancestors: [usize; MAX_DECODE_BATCH],
 }
@@ -90,6 +94,8 @@ impl Qwen38Speculation {
             anchors: Q35Buf::alloc(slots)?,
             positions: Q35Buf::alloc(slots)?,
             sampled: Q35Buf::alloc(WIDTH * slots)?,
+            sample_stripe_values: Q35Buf::alloc(WIDTH * slots * SM_COUNT)?,
+            sample_stripe_ids: Q35Buf::alloc(WIDTH * slots * SM_COUNT)?,
             committed_features: DFlash2Features::alloc(WIDTH * slots)?,
             selected_ancestors: [0; MAX_DECODE_BATCH],
         })
@@ -316,23 +322,20 @@ impl Qwen38Speculation {
             model.stream(),
         )?;
         model.forward_verifications(layout, &mut self.scratch, Some(&mut self.features))?;
-        for row in 0..layout.rows {
-            // SAFETY: Each logits row and output ID are within the fixed verifier allocations.
-            let code = unsafe {
-                ffi::qwen38_sample_top_k_p_bf16(
-                    self.scratch.logits.as_ptr().wrapping_add(row * VOCAB_SIZE),
-                    self.sampled.as_mut_ptr().wrapping_add(row),
-                    i32::try_from(VOCAB_SIZE)?,
-                    0.0,
-                    1,
-                    1.0,
-                    0,
-                    model.stream().raw(),
-                )
-            };
-            check_cuda(code, "sample target verification")?;
-        }
-        Ok(())
+        // SAFETY: The validated layout fits the verifier's logits and sampling buffers.
+        // Each row has a disjoint output word and scratch for all SMs.
+        let code = unsafe {
+            ffi::qwen38_argmax_bf16_rows(
+                self.scratch.logits.as_ptr(),
+                self.sample_stripe_values.as_mut_ptr(),
+                self.sample_stripe_ids.as_mut_ptr(),
+                self.sampled.as_mut_ptr(),
+                i32::try_from(VOCAB_SIZE)?,
+                i32::try_from(layout.rows)?,
+                model.stream().raw(),
+            )
+        };
+        check_cuda(code, "sample target verification")
     }
 
     /// Verify one block per slot using the worker's stable full-context page table.

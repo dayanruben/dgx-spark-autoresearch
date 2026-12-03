@@ -2090,13 +2090,19 @@ residual_add_f32_kernel(
 __device__ __forceinline__ float sample_logit(float x) { return x; }
 __device__ __forceinline__ float sample_logit(__nv_bfloat16 x) { return __bfloat162float(x); }
 
-template <typename T>
+template <typename T, bool Batched = false>
 __global__ void __launch_bounds__(256, 4)
 argmax_stage1_kernel(
     const T* __restrict__ logits,
     float* __restrict__ block_vals,
     int32_t* __restrict__ block_idxs,
     int vocab_size) {
+    if constexpr (Batched) {
+        const size_t row = blockIdx.y;
+        logits += row * vocab_size;
+        block_vals += row * gridDim.x;
+        block_idxs += row * gridDim.x;
+    }
     const int tid = threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
     float best_v = -FLT_MAX;
@@ -2150,12 +2156,19 @@ argmax_stage1_kernel(
     }
 }
 
+template <bool Batched = false>
 __global__ void __launch_bounds__(64, 1)
 argmax_stage2_kernel(
     const float* __restrict__ block_vals,
     const int32_t* __restrict__ block_idxs,
     int32_t* __restrict__ out_token,
     int n_blocks) {
+    if constexpr (Batched) {
+        const size_t row = blockIdx.x;
+        block_vals += row * n_blocks;
+        block_idxs += row * n_blocks;
+        out_token += row;
+    }
     const int tid = threadIdx.x;
     float v = (tid < n_blocks) ? block_vals[tid] : -FLT_MAX;
     int32_t idx = (tid < n_blocks) ? block_idxs[tid] : INT32_MAX;
@@ -2622,7 +2635,7 @@ int launch_argmax(const T* logits, int32_t* out_token, int vocab_size, qwen35_st
     const int blocks = min(ARGMAX_BLOCKS, (vocab_size + 255) / 256);
     argmax_stage1_kernel<<<blocks, 256, 0, st>>>(
         logits, rt_ctx().argmax_vals, rt_ctx().argmax_idxs, vocab_size);
-    argmax_stage2_kernel<<<1, 64, 0, st>>>(
+    argmax_stage2_kernel<><<<1, 64, 0, st>>>(
         rt_ctx().argmax_vals, rt_ctx().argmax_idxs, out_token, blocks);
     return static_cast<int>(cudaGetLastError());
 }
@@ -3455,6 +3468,20 @@ int qwen38_sample_top_k_p_bf16(
     int top_k, float top_p, uint64_t seed, qwen35_stream_t stream) {
     return launch_sample(reinterpret_cast<const __nv_bfloat16*>(logits),
         out_token, vocab_size, temperature, top_k, top_p, seed, stream);
+}
+
+int qwen38_argmax_bf16_rows(
+    const uint16_t* logits, float* stripe_values, int32_t* stripe_ids, int32_t* output,
+    int vocabulary, int rows, qwen35_stream_t stream) {
+    if (rows <= 0 || vocabulary <= 0) return -3;
+    const int blocks = min(ARGMAX_BLOCKS, (vocabulary + 255) / 256);
+    const auto s = static_cast<cudaStream_t>(stream);
+    argmax_stage1_kernel<__nv_bfloat16, true><<<dim3(blocks, rows), 256, 0, s>>>(
+        reinterpret_cast<const __nv_bfloat16*>(logits), stripe_values, stripe_ids, vocabulary);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) return static_cast<int>(status);
+    argmax_stage2_kernel<true><<<rows, 64, 0, s>>>(stripe_values, stripe_ids, output, blocks);
+    return static_cast<int>(cudaGetLastError());
 }
 
 int qwen35_extract_topk_f32(

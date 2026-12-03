@@ -471,6 +471,16 @@ pub mod ffi {
             seed: u64,
             stream: Qwen35Stream,
         ) -> i32;
+        /// Greedy BF16 sampling with up to `SM_COUNT` stripes per row.
+        pub fn qwen38_argmax_bf16_rows(
+            logits: *const u16,
+            stripe_values: *mut f32,
+            stripe_ids: *mut i32,
+            output: *mut i32,
+            vocab_size: i32,
+            rows: i32,
+            stream: Qwen35Stream,
+        ) -> i32;
         /// Sample one NVIDIA Qwen row directly from BF16 vocabulary logits.
         pub fn qwen38_sample_top_k_p_bf16(
             logits: *const u16,

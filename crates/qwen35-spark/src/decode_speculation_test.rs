@@ -1,6 +1,6 @@
 //! Compare real-weight greedy speculative generation with serial native decode.
 
-use ds_config::qwen35::CONTEXT_LENGTH;
+use ds_config::{hw::SM_COUNT, qwen35::CONTEXT_LENGTH};
 
 use super::*;
 use crate::{
@@ -50,6 +50,52 @@ impl Sampler {
         ensure!(tokens.iter().all(|&id| id >= 0));
         Ok(tokens.map(i32::cast_unsigned))
     }
+}
+
+#[test]
+#[ignore = "requires the idle fixed GB10"]
+fn batched_verifier_argmax_preserves_row_results() -> Result<()> {
+    const ROWS: usize = crate::QWEN38_VERIFICATION_ROWS;
+    let mut host = vec![0x7fc0_u16; ROWS * VOCAB_SIZE];
+    let expected: [u32; ROWS] = std::array::from_fn(|row| {
+        let first = 1 + row * 257;
+        let logits = &mut host[row * VOCAB_SIZE..(row + 1) * VOCAB_SIZE];
+        logits[first] = 0x3f80;
+        logits[first + VOCAB_SIZE / 2] = 0x3f80;
+        logits[VOCAB_SIZE - 1] = 0x3f00;
+        u32::try_from(first).expect("test token fits the vocabulary")
+    });
+    crate::cuda::Q35Device::init()?;
+    let stream = Q35Stream::new()?;
+    let mut logits = Q35Buf::alloc(host.len())?;
+    let mut stripe_values = Q35Buf::alloc(ROWS * SM_COUNT)?;
+    let mut stripe_ids = Q35Buf::alloc(ROWS * SM_COUNT)?;
+    let mut output = Q35Buf::alloc(ROWS)?;
+    logits.copy_from_host(&host, &stream)?;
+    stream.sync()?;
+    let mut serial = Sampler(Q35Buf::alloc(ROWS)?);
+    ensure!(serial.run::<ROWS>(&logits, &stream)? == expected);
+    Q35Graph::begin_capture(&stream)?;
+    // SAFETY: The input, scratch, and output allocations match the requested rows.
+    let code = unsafe {
+        ffi::qwen38_argmax_bf16_rows(
+            logits.as_ptr(),
+            stripe_values.as_mut_ptr(),
+            stripe_ids.as_mut_ptr(),
+            output.as_mut_ptr(),
+            i32::try_from(VOCAB_SIZE)?,
+            i32::try_from(ROWS)?,
+            stream.raw(),
+        )
+    };
+    let graph = Q35Graph::end_capture(&stream);
+    check_cuda(code, "record batched target argmax")?;
+    graph?.launch(&stream)?;
+    let mut actual = [0_i32; ROWS];
+    output.copy_to_host(&mut actual, &stream)?;
+    stream.sync()?;
+    ensure!(actual.map(i32::cast_unsigned) == expected);
+    Ok(())
 }
 
 fn prime(
