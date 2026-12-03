@@ -26,7 +26,7 @@ use crate::{
 pub(crate) const MAX_ROWS: usize = 16;
 // The pinned PyTorch handle uses 32 MiB on GB10. A smaller workspace changes
 // the selected BA GEMM and can change the rounded gates.
-const PREFILL_BLAS_WORKSPACE: usize = 32 * 1024 * 1024;
+pub(crate) const PREFILL_BLAS_WORKSPACE: usize = 32 * 1024 * 1024;
 
 unsafe extern "C" {
     fn qwen38_embed(
@@ -116,10 +116,10 @@ impl BlockRows {
 }
 
 #[derive(Debug)]
-struct BlasHandle(NonNull<c_void>);
+pub(crate) struct BlasHandle(NonNull<c_void>);
 
 impl BlasHandle {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let mut raw = null_mut();
         // SAFETY: The caller initialized the fixed CUDA device. This out pointer is writable.
         let status = unsafe { qwen38_blas_create(&raw mut raw) };
@@ -130,6 +130,10 @@ impl BlasHandle {
         Ok(Self(
             NonNull::new(raw).context("cuBLAS returned a null handle")?,
         ))
+    }
+
+    pub(crate) fn raw(&self) -> *mut c_void {
+        self.0.as_ptr()
     }
 }
 
@@ -188,25 +192,7 @@ impl DecodeActivations {
         rows: usize,
         stream: &Q35Stream,
     ) -> Result<()> {
-        ensure!(
-            embeddings.len() == VOCAB_SIZE * HIDDEN_SIZE
-                && (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows)
-                && ids.len() >= rows
-                && self.residual.len() >= rows * HIDDEN_SIZE,
-            "invalid Qwen token embedding geometry"
-        );
-        // SAFETY: The decoder uploads only validated IDs. The table and destination
-        // span the complete vector loads for each selected row.
-        let code = unsafe {
-            qwen38_embed(
-                embeddings.as_ptr(),
-                ids.as_ptr(),
-                self.residual.as_mut_ptr(),
-                i32::try_from(rows)?,
-                stream.raw(),
-            )
-        };
-        check_cuda(code, "gather NVIDIA Qwen token embeddings")
+        gather_tokens(embeddings, ids, &mut self.residual, rows, stream)
     }
 
     pub(crate) fn normalize_final(
@@ -298,6 +284,34 @@ impl DecodeActivations {
     pub fn residual(&self) -> &Q35Buf<u16> {
         &self.residual
     }
+}
+
+pub(crate) fn gather_tokens(
+    embeddings: &Q35Buf<u16>,
+    ids: &Q35Buf<u32>,
+    output: &mut Q35Buf<u16>,
+    rows: usize,
+    stream: &Q35Stream,
+) -> Result<()> {
+    ensure!(
+        embeddings.len() == VOCAB_SIZE * HIDDEN_SIZE
+            && (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows)
+            && ids.len() >= rows
+            && output.len() >= rows * HIDDEN_SIZE,
+        "invalid Qwen token embedding geometry"
+    );
+    // SAFETY: The decoder uploads only validated IDs. The table and destination
+    // span the complete vector loads for each selected row.
+    let code = unsafe {
+        qwen38_embed(
+            embeddings.as_ptr(),
+            ids.as_ptr(),
+            output.as_mut_ptr(),
+            i32::try_from(rows)?,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "gather NVIDIA Qwen token embeddings")
 }
 
 #[derive(Debug)]

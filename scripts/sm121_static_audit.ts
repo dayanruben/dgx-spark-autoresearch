@@ -50,6 +50,7 @@ const CU_TARGETS: readonly CuTarget[] = [
   { stem: "qwen38_gdn_prefill", src: "crates/qwen35-spark/csrc/qwen38_gdn_prefill.cu", incDir: "crates/qwen35-spark/csrc", extraFlags: [] },
   { stem: "qwen38_block", src: "crates/qwen35-spark/csrc/qwen38_block.cu", incDir: "crates/qwen35-spark/csrc", extraFlags: [] },
   { stem: "qwen38_attention", src: "crates/qwen35-spark/csrc/qwen38_attention.cu", incDir: "crates/qwen35-spark/csrc", extraFlags: [] },
+  { stem: "qwen38_dflash2", src: "crates/qwen35-spark/csrc/qwen38_dflash2.cu", incDir: "crates/qwen35-spark/csrc", extraFlags: [] },
 ];
 
 const COMMON_HEADERS = [

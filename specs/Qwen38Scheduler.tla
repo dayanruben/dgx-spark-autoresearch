@@ -4,7 +4,7 @@
 \* all ready slots. Cancellation and completion both release the slot.
 EXTENDS Naturals, Sequences
 
-CONSTANTS Slots, Chunk, Context, PromptLengths, AllowForeignPrefix
+CONSTANTS Slots, Chunk, Context, PromptLengths, AllowForeignPrefix, DraftWidth, AllowDraftOverflow
 VARIABLE arena
 
 Idle == [stage |-> "idle", key |-> 0, pos |-> 0, len |-> 0,
@@ -77,6 +77,13 @@ PackedDecode ==
         IF arena[i].stage = "decode" THEN [arena[i] EXCEPT !.pos = @ + 1]
         ELSE arena[i]]
 
+Speculate(i, committed) ==
+    /\ arena[i].stage = "decode"
+    /\ \A j \in 1..Slots : j # i => arena[j].stage = "idle"
+    /\ arena[i].pos + DraftWidth <= Context \/ AllowDraftOverflow
+    /\ committed \in 1..DraftWidth
+    /\ arena' = [arena EXCEPT ![i].pos = @ + committed]
+
 Release(i) ==
     /\ arena[i].stage # "idle"
     /\ arena' = [arena EXCEPT ![i] =
@@ -87,6 +94,7 @@ Next ==
     \/ \E i \in 1..Slots : Prefill(i) \/ Release(i)
     \/ \E i \in 1..Slots, j \in 1..Slots, saved \in BOOLEAN : Import(i, j, saved)
     \/ PackedDecode
+    \/ \E i \in 1..Slots, committed \in 1..DraftWidth : Speculate(i, committed)
 
 Spec == Init /\ [][Next]_<<arena>>
 ====

@@ -2186,7 +2186,7 @@ argmax_stage2_kernel(
 // Top-K stage 1: each of 48 blocks extracts exact top-K (K <= 64) from its vocab stripe
 // using a 2-pass SMEM filter (thread-max lower bound + shared candidate array) to avoid
 // 64 full passes over global memory.
-template <typename T>
+template <typename T, bool Batched = false>
 __global__ void __launch_bounds__(256, 4)
 topk_stage1_kernel(
     const T* __restrict__ logits,
@@ -2200,6 +2200,12 @@ topk_stage1_kernel(
     const int stride = gridDim.x * blockDim.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
+    if constexpr (Batched) {
+        const size_t row = blockIdx.y;
+        logits += row * vocab_size;
+        out_vals += row * gridDim.x * k_cand;
+        out_idxs += row * gridDim.x * k_cand;
+    }
 
     __shared__ float thread_max_v[256];
     __shared__ float kept_v[KEPT_CAP];
@@ -2409,6 +2415,7 @@ __device__ __forceinline__ void topk_stage2_select(
     }
 }
 
+template <bool Batched = false>
 __global__ void __launch_bounds__(256, 1)
 topk_extract_stage2_kernel(
     const float* __restrict__ cand_vals,
@@ -2417,6 +2424,13 @@ topk_extract_stage2_kernel(
     int32_t* __restrict__ out_idxs,
     int n_cands,
     int k_eff) {
+    if constexpr (Batched) {
+        const size_t row = blockIdx.y;
+        cand_vals += row * n_cands;
+        cand_idxs += row * n_cands;
+        out_vals += row * k_eff;
+        out_idxs += row * k_eff;
+    }
     __shared__ float top_v[SAMPLE_MAX_K];
     __shared__ int32_t top_i[SAMPLE_MAX_K];
     topk_stage2_select(cand_vals, cand_idxs, n_cands, k_eff, top_v, top_i);
@@ -3439,8 +3453,23 @@ int qwen35_extract_topk_f32(
 
     topk_stage1_kernel<<<blocks, 256, 0, st>>>(
         logits, rt_ctx().sample_vals, rt_ctx().sample_idxs, vocab_size, k_eff);
-    topk_extract_stage2_kernel<<<1, 256, 0, st>>>(
+    topk_extract_stage2_kernel<><<<1, 256, 0, st>>>(
         rt_ctx().sample_vals, rt_ctx().sample_idxs, out_vals, out_idxs, blocks * k_eff, k_eff);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int qwen38_extract_topk_bf16_batch(
+    const uint16_t* logits, float* stripe_values, int32_t* stripe_ids,
+    float* values, int32_t* ids, int vocabulary, int k, int rows, qwen35_stream_t stream) {
+    if (rows <= 0 || vocabulary <= 0 || k <= 0 || k > SAMPLE_MAX_K || k > vocabulary) return -3;
+    const int blocks = min(ARGMAX_BLOCKS, (vocabulary + 255) / 256);
+    auto s = static_cast<cudaStream_t>(stream);
+    topk_stage1_kernel<__nv_bfloat16, true><<<dim3(blocks, rows), 256, 0, s>>>(
+        reinterpret_cast<const __nv_bfloat16*>(logits), stripe_values, stripe_ids, vocabulary, k);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) return static_cast<int>(status);
+    topk_extract_stage2_kernel<true><<<dim3(1, rows), 256, 0, s>>>(
+        stripe_values, stripe_ids, values, ids, blocks * k, k);
     return static_cast<int>(cudaGetLastError());
 }
 

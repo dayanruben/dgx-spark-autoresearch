@@ -18,6 +18,7 @@ use crate::{
         MAX_ROWS, PrefillChunk,
     },
     cuda::{Q35Buf, Q35Device, Q35Stream},
+    dflash2::DFlash2Features,
     engine::{RUNTIME_HEADROOM_BYTES, SCRATCH_BUDGET_BYTES},
     gdn::{GdnSlotMap, GdnState, GdnStep},
     nvfp4::{Nvfp4DecodeScratch, Nvfp4Linear, Qwen38Checkpoint},
@@ -25,6 +26,7 @@ use crate::{
 
 #[path = "decode_verify.rs"]
 mod verification;
+pub(crate) use verification::{DraftPrefix, Qwen38Speculation};
 pub use verification::{Qwen38VerificationScratch, Qwen38VerifiedSuffix};
 
 const ATTENTION_LAYERS: usize = NUM_TRUNK_LAYERS / FULL_ATTENTION_INTERVAL;
@@ -236,6 +238,30 @@ impl Qwen38Decode {
         scratch: &mut Qwen38PromptScratch,
         output: PromptOutput,
     ) -> Result<()> {
+        self.prefill_chunk(chunk, scratch, output, None)
+    }
+
+    /// Prefill a prompt chunk and collect the auxiliary features used by the draft.
+    /// # Errors
+    /// Returns an error for incompatible inputs or failed target operations.
+    pub fn prefill_with_draft_features(
+        &mut self,
+        chunk: &AttentionChunk<'_>,
+        scratch: &mut Qwen38PromptScratch,
+        output: PromptOutput,
+        features: &mut DFlash2Features,
+    ) -> Result<()> {
+        features.require_rows(chunk.rows())?;
+        self.prefill_chunk(chunk, scratch, output, Some(features))
+    }
+
+    fn prefill_chunk(
+        &mut self,
+        chunk: &AttentionChunk<'_>,
+        scratch: &mut Qwen38PromptScratch,
+        output: PromptOutput,
+        mut features: Option<&mut DFlash2Features>,
+    ) -> Result<()> {
         chunk.validate_arena(self.rows, self.pages, self.positions)?;
         let rows = chunk.rows();
         ensure!(scratch.rows == rows, "stage {rows} Qwen prompt IDs first");
@@ -247,7 +273,7 @@ impl Qwen38Decode {
             rows,
             slot: chunk.slot(),
         };
-        for layer in &mut self.layers {
+        for (index, layer) in self.layers.iter_mut().enumerate() {
             match layer {
                 Layer::Recurrent(block, state) => block.prefill(
                     &mut scratch.activations,
@@ -264,6 +290,9 @@ impl Qwen38Decode {
                     &mut scratch.attention,
                     stream,
                 )?,
+            }
+            if let Some(features) = features.as_deref_mut() {
+                features.capture(index, &scratch.activations, rows, stream)?;
             }
         }
         if matches!(output, PromptOutput::LastTokenLogits) {
@@ -460,6 +489,24 @@ impl Qwen38Decode {
     #[must_use]
     pub fn logits(&self) -> &Q35Buf<u16> {
         &self.logits
+    }
+    pub(crate) fn embed_draft(
+        &self,
+        tokens: &Q35Buf<u32>,
+        output: &mut Q35Buf<u16>,
+        rows: usize,
+    ) -> Result<()> {
+        crate::block::gather_tokens(&self.embeddings, tokens, output, rows, self.stream())
+    }
+
+    pub(crate) fn score_draft(
+        &self,
+        hidden: &Q35Buf<u16>,
+        logits: &mut Q35Buf<u16>,
+        scratch: &mut Nvfp4DecodeScratch,
+        rows: usize,
+    ) -> Result<()> {
+        self.head.decode(hidden, logits, rows, scratch, self.stream())
     }
 }
 

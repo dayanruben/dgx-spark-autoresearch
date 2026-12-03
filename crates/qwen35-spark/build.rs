@@ -20,11 +20,12 @@ fn main() {
     let gdn_prefill = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_gdn_prefill");
     let block = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_block");
     let attention = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_attention");
+    let dflash2 = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_dflash2");
     let lib_path = out_dir.join("libqwen35_kernels.a");
     let ar_status = Command::new("ar")
         .arg("crs")
         .arg(&lib_path)
-        .args([kernels, nvfp4, fp8, gdn, gdn_prefill, block, attention])
+        .args([kernels, nvfp4, fp8, gdn, gdn_prefill, block, attention, dflash2])
         .status()
         .expect("failed to invoke ar");
     assert!(

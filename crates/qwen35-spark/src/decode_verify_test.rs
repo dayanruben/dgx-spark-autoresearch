@@ -14,6 +14,9 @@ use crate::{
     gdn::GdnSlotMap,
 };
 
+#[path = "decode_speculation_test.rs"]
+mod speculation;
+
 const SHAPES: &[(usize, usize)] = &[(1, 0), (2, 1), (4, 2), (7, 7), (8, 3), (9, 9)];
 const SAVED_PREFIX: usize = 8192;
 // Most shapes cross the next page boundary during verification.
@@ -132,7 +135,7 @@ fn verify_and_commit(
     model.stage_verification(chunk, scratch, tokens)?;
     model.stream().sync()?;
     Q35Graph::begin_capture(model.stream())?;
-    let forward = model.forward_verification(chunk, scratch);
+    let forward = model.forward_verification(chunk, scratch, None);
     let graph = Q35Graph::end_capture(model.stream());
     forward?;
     let graph = graph?;

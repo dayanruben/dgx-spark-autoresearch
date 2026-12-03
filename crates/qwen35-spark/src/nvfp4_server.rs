@@ -13,7 +13,11 @@ use ds_config::qwen35::{CONTEXT_LENGTH, VOCAB_SIZE};
 use crate::QWEN38_PREFILL_CHUNK_ROWS;
 use crate::attention::{AttentionBatch, AttentionChunk, AttentionRow, PAGE_TOKENS};
 use crate::cuda::{Q35Buf, Q35Graph, Q35Stream, check_cuda, ffi};
-use crate::decode::{PromptOutput, Qwen38Decode, Qwen38PrefixState, Qwen38PromptScratch};
+use crate::decode::{
+    DraftPrefix, PromptOutput, Qwen38Decode, Qwen38PrefixState, Qwen38PromptScratch,
+    Qwen38Speculation,
+};
+use crate::dflash2::DRAFT_TOKENS;
 use crate::engine::{
     EngineEvent, EngineMetrics, FinishReason, MAX_DECODE_BATCH, RequestTimings, SamplingParams,
     build_top_kp_from_topk, sample_from_dist,
@@ -33,12 +37,29 @@ const GPU_TOP_K: i32 = 64;
 /// # Errors
 /// Returns an error if the port cannot bind, the checkpoint or allocation is
 /// incompatible, or the worker cannot start.
-pub fn run_server(mut config: ServerConfig, max_slots: usize) -> Result<()> {
+pub fn run_server(config: ServerConfig, max_slots: usize) -> Result<()> {
+    serve(config, max_slots, DecodeMode::Packed)
+}
+
+/// Serve with the pinned `DFlash2` draft for eligible greedy requests.
+/// # Errors
+/// Returns an error if either checkpoint cannot load or the server cannot start.
+pub fn run_server_with_dflash2(config: ServerConfig, max_slots: usize) -> Result<()> {
+    serve(config, max_slots, DecodeMode::Speculative)
+}
+
+#[derive(Clone, Copy)]
+enum DecodeMode {
+    Packed,
+    Speculative,
+}
+
+fn serve(mut config: ServerConfig, max_slots: usize, mode: DecodeMode) -> Result<()> {
     let listener = server::bind(&config)?;
     config.model_id = MODEL_ID.to_string();
     server::serve(
         &listener,
-        Box::new(Handle::load(max_slots)?),
+        Box::new(Handle::load(max_slots, mode)?),
         config.model_id,
     );
     Ok(())
@@ -60,12 +81,13 @@ struct Handle {
     command: Sender<Command>,
     tokenizer: Arc<Qwen35Tokenizer>,
     metrics: Arc<EngineMetrics>,
+    mode: DecodeMode,
     boot_ms: f64,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Handle {
-    fn load(max_slots: usize) -> Result<Self> {
+    fn load(max_slots: usize, mode: DecodeMode) -> Result<Self> {
         ensure!(
             (1..=MAX_DECODE_BATCH).contains(&max_slots),
             "NVIDIA Qwen needs 1..={MAX_DECODE_BATCH} request slots"
@@ -82,7 +104,7 @@ impl Handle {
             .name("qwen38-nvfp4".into())
             .spawn(move || {
                 // Keep the CUDA stream and its cuBLAS handles on their owning thread.
-                let mut worker = match Worker::load(max_slots, worker_tokenizer) {
+                let mut worker = match Worker::load(max_slots, worker_tokenizer, mode) {
                     Ok(worker) => worker,
                     Err(err) => {
                         let _ = ready.send(Err(err));
@@ -103,6 +125,7 @@ impl Handle {
             command,
             tokenizer,
             metrics,
+            mode,
             boot_ms: milliseconds(started),
             thread: Some(thread),
         })
@@ -112,7 +135,10 @@ impl Handle {
 impl ServingEngine for Handle {
     fn serving_config(&self) -> ServingConfig {
         ServingConfig {
-            mode: "qwen38_nvfp4",
+            mode: match self.mode {
+                DecodeMode::Packed => "qwen38_nvfp4",
+                DecodeMode::Speculative => "qwen38_nvfp4_dflash2",
+            },
             context_length: CONTEXT_LENGTH,
             temperature: 1.0,
             top_k: 20,
@@ -364,6 +390,7 @@ struct DecodeGraph {
 struct Worker {
     // Drop the graphs before releasing the allocations they reference.
     graphs: HashMap<u16, DecodeGraph>,
+    speculation: Option<Qwen38Speculation>,
     model: Qwen38Decode,
     prefill: AttentionBatch,
     scratch: Qwen38PromptScratch,
@@ -378,7 +405,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn load(count: usize, tokenizer: Arc<Qwen35Tokenizer>) -> Result<Self> {
+    fn load(count: usize, tokenizer: Arc<Qwen35Tokenizer>, mode: DecodeMode) -> Result<Self> {
         let arena_pages = count * PAGES_PER_SLOT + 1;
         let model = Qwen38Decode::load(count, arena_pages, CONTEXT_LENGTH)?;
         let pages: Vec<Vec<_>> = (0..count)
@@ -396,9 +423,14 @@ impl Worker {
         let scratch = model.prompt_scratch(CHUNK)?;
         let snapshots = model.prefix_state()?;
         let sampler = Sampler::new(count)?;
+        let speculation = match mode {
+            DecodeMode::Packed => None,
+            DecodeMode::Speculative => Some(Qwen38Speculation::load(&model, count)?),
+        };
         model.stream().sync()?;
         Ok(Self {
             graphs: HashMap::new(),
+            speculation,
             model,
             prefill,
             scratch,
@@ -462,10 +494,14 @@ impl Worker {
             if request.cancelled.load(Ordering::Relaxed) {
                 continue;
             }
-            if self.slots[slot].start(request) == 0 {
+            let position = self.slots[slot].start(request);
+            if position == 0 {
                 self.model.reset_row(slot)?;
             } else {
                 self.model.restore_prefix(slot, &self.snapshots)?;
+            }
+            if let Some(draft) = &mut self.speculation {
+                draft.restore(slot, position, self.model.stream())?;
             }
             metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -503,11 +539,12 @@ impl Worker {
         };
         self.model
             .set_prompt_tokens(&mut self.scratch, &prompt[begin..end])?;
-        self.model.prefill(
-            &AttentionChunk::new(&self.prefill, index, begin, end - begin)?,
-            &mut self.scratch,
-            output,
-        )?;
+        let chunk = AttentionChunk::new(&self.prefill, index, begin, end - begin)?;
+        if let Some(draft) = &mut self.speculation {
+            draft.prefill(&mut self.model, &chunk, &mut self.scratch, output)?;
+        } else {
+            self.model.prefill(&chunk, &mut self.scratch, output)?;
+        }
         if final_chunk {
             let [token, ..] = self.sampler.sample(
                 self.scratch.logits(),
@@ -547,6 +584,9 @@ impl Worker {
             if matches!(snapshot, SnapshotAction::Replace) {
                 slot.prefix.clear();
                 self.model.save_prefix(index, &mut self.snapshots)?;
+                if let Some(draft) = &mut self.speculation {
+                    draft.save(index, self.model.stream())?;
+                }
             }
             self.model.stream().sync()?;
             slot.commit_chunk(end, snapshot)?;
@@ -564,8 +604,19 @@ impl Worker {
             job.position..import.end,
             import.saved.then_some(&self.snapshots),
         )?;
+        if let Some(draft) = &mut self.speculation {
+            let prefix = if import.saved {
+                DraftPrefix::Saved(import.slot)
+            } else {
+                DraftPrefix::Live(import.slot)
+            };
+            draft.import(prefix, index, import.end, self.model.stream())?;
+        }
         if matches!(snapshot, SnapshotAction::Replace) {
             self.model.save_prefix(index, &mut self.snapshots)?;
+            if let Some(draft) = &mut self.speculation {
+                draft.save(index, self.model.stream())?;
+            }
         }
         self.model.stream().sync()?;
         slot.commit_import(import.end, snapshot)
@@ -590,6 +641,9 @@ impl Worker {
         }
         if count == 0 {
             return Ok(());
+        }
+        if count == 1 && self.can_speculate(indices[0]) {
+            return self.advance_speculative(indices[0], tokens[0], metrics);
         }
         let started = Instant::now();
         let rows = &indices[..count];
@@ -621,18 +675,53 @@ impl Worker {
                 slot.job = None;
             }
         }
-        let sample_count = f64::from(u32::try_from(count)?);
-        #[expect(
-            clippy::as_conversions,
-            clippy::cast_sign_loss,
-            clippy::cast_possible_truncation,
-            reason = "nonnegative throughput in fixed-point telemetry"
-        )]
-        let throughput = (sample_count * 100.0 / started.elapsed().as_secs_f64().max(1e-9)) as u64;
-        metrics
-            .last_decode_tps_x100
-            .store(throughput, Ordering::Relaxed);
-        Ok(())
+        record_decode_rate(count, started, metrics)
+    }
+
+    fn can_speculate(&self, slot: usize) -> bool {
+        let (Some(draft), Some(job)) = (&self.speculation, &self.slots[slot].job) else {
+            return false;
+        };
+        job.request.sampling.temperature == 0.0
+            && job.request.sampling.max_tokens.saturating_sub(job.emitted) > 1
+            && draft.ready(slot, job.position)
+            && self.queue.is_empty()
+            && self
+                .slots
+                .iter()
+                .filter(|state| state.job.is_some())
+                .count()
+                == 1
+    }
+
+    fn advance_speculative(
+        &mut self,
+        index: usize,
+        anchor: u32,
+        metrics: &EngineMetrics,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let slot = &mut self.slots[index];
+        let job = slot.job.as_mut().context("selected speculative job")?;
+        let draft = self
+            .speculation
+            .as_mut()
+            .context("missing speculative workspace")?;
+        let chunk = AttentionChunk::new(&self.prefill, index, job.position, DRAFT_TOKENS + 1)?;
+        let (tokens, count) = draft.score(&mut self.model, &chunk, anchor)?;
+        let emitted = job.emitted;
+        for &token in &tokens[..count] {
+            if job.request.cancelled.load(Ordering::Relaxed)
+                || !job.accept(token, &self.tokenizer, metrics)
+            {
+                let total = job.emitted - emitted;
+                slot.job = None;
+                return record_decode_rate(total, start, metrics);
+            }
+        }
+        draft.commit(&mut self.model, &chunk, count)?;
+        job.position += count;
+        record_decode_rate(count, start, metrics)
     }
 
     fn capture(
@@ -687,6 +776,21 @@ fn page_row(pages: &[usize]) -> AttentionRow<'_> {
 
 fn milliseconds(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
+}
+
+fn record_decode_rate(count: usize, started: Instant, metrics: &EngineMetrics) -> Result<()> {
+    let sample_count = f64::from(u32::try_from(count)?);
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        reason = "nonnegative throughput in fixed-point telemetry"
+    )]
+    let throughput = (sample_count * 100.0 / started.elapsed().as_secs_f64().max(1e-9)) as u64;
+    metrics
+        .last_decode_tps_x100
+        .store(throughput, Ordering::Relaxed);
+    Ok(())
 }
 
 struct Sampler {
@@ -911,6 +1015,15 @@ mod tests {
         trace.push(state(&slots));
 
         slots[1].job = None;
+        trace.push(state(&slots));
+        let job = slots[0].job.as_mut().context("live speculative job")?;
+        for token in [14, 15, 16] {
+            ensure!(
+                job.record_token(token),
+                "speculative block should leave output capacity"
+            );
+        }
+        job.position += 3;
         trace.push(state(&slots));
         ensure!(
             slots[1].start(request(1, CHUNK + 3)) == 0,

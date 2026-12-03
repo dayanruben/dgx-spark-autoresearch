@@ -1,0 +1,1018 @@
+//! Native BF16 `DFlash2` proposals for the NVIDIA Sync Qwen3.8 checkpoint.
+
+use std::{ffi::c_void, fs, ptr::null_mut};
+
+use anyhow::{Context, Result, ensure};
+use ds_config::{
+    hw,
+    qwen35::{CONTEXT_LENGTH, HIDDEN_SIZE, VOCAB_SIZE},
+    read_proc_meminfo_bytes,
+};
+use ds_weights::{DType, SafetensorsStore};
+use serde_json::{Value, json};
+
+use crate::{
+    block::{BlasHandle, DecodeActivations, PREFILL_BLAS_WORKSPACE},
+    cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
+    decode::Qwen38Decode,
+    engine::{RUNTIME_HEADROOM_BYTES, SCRATCH_BUDGET_BYTES},
+    nvfp4::Nvfp4DecodeScratch,
+};
+
+const LAYERS: usize = 5;
+const WIDTH: usize = 17_408;
+const HEAD: usize = 128;
+const QUERY_HEADS: usize = 32;
+const KV_HEADS: usize = 8;
+const QUERY_WIDTH: usize = QUERY_HEADS * HEAD;
+const KV_WIDTH: usize = KV_HEADS * HEAD;
+const QKV_WIDTH: usize = QUERY_WIDTH + 2 * KV_WIDTH;
+const CONV_GROUP: usize = 16;
+const CONV_COEFFS: usize = 4 * HIDDEN_SIZE / CONV_GROUP;
+const RANK: usize = 256;
+const CANDIDATES: usize = 16;
+const WINDOW: usize = 2_048;
+const RING: usize = 4_096;
+const ATTENTION_SPLITS: usize = hw::SM_COUNT / KV_HEADS;
+const MASK: u32 = 248_070;
+/// Decoder layers whose residual outputs condition the NVIDIA Sync draft.
+pub const TARGET_LAYERS: [usize; LAYERS] = [5, 19, 33, 47, 61];
+/// BF16 features in one concatenated target row.
+pub const TARGET_FEATURE_WIDTH: usize = HIDDEN_SIZE * LAYERS;
+/// Proposals per draft block. The preceding target token supplies the anchor.
+pub const DRAFT_TOKENS: usize = 8;
+const QUERIES: usize = DRAFT_TOKENS + 1;
+
+unsafe extern "C" {
+    fn qwen38_dflash2_linear(
+        handle: *mut c_void,
+        weight: *const u16,
+        input: *const u16,
+        output: *mut u16,
+        rows: i32,
+        n: i32,
+        k: i32,
+        workspace: *mut u8,
+        workspace_bytes: usize,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_dflash2_norm(
+        input: *const u16,
+        residual: *mut u16,
+        weight: *const u16,
+        output: *mut u16,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_dflash2_convolve(
+        input: *const u16,
+        coefficients: *const u16,
+        kernel: *const u16,
+        output: *mut u16,
+        side: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_dflash2_swiglu(gate_up: *const u16, output: *mut u16, stream: Qwen35Stream) -> i32;
+    fn qwen38_dflash2_collect(
+        hidden: *const u16,
+        residual: *const u16,
+        features: *mut u16,
+        tap: i32,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_dflash2_rope(
+        frequencies: *const f32,
+        table: *mut u16,
+        positions: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_dflash2_store_context(
+        projection: *const u16,
+        k_norm: *const u16,
+        rope: *const u16,
+        cache: *mut u8,
+        rows: i32,
+        start: i32,
+        layer: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_dflash2_attention(
+        qkv: *const u16,
+        q_norm: *const u16,
+        k_norm: *const u16,
+        rope: *const u16,
+        position: *const i32,
+        cache: *mut u8,
+        query: *mut u16,
+        output: *mut u16,
+        partials: *mut f32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_extract_topk_bf16_batch(
+        logits: *const u16,
+        stripes: *mut f32,
+        stripe_ids: *mut i32,
+        values: *mut f32,
+        ids: *mut i32,
+        vocabulary: i32,
+        k: i32,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_dflash2_select(
+        projected: *const u16,
+        predecessor: *const u16,
+        successor: *const u16,
+        unary: *const f32,
+        ids: *const i32,
+        query_ids: *const u32,
+        tokens: *mut u32,
+        stream: Qwen35Stream,
+    ) -> i32;
+}
+
+/// Concatenated BF16 auxiliary states from one target prefill or verification pass.
+#[derive(Debug)]
+pub struct DFlash2Features {
+    data: Q35Buf<u16>,
+}
+
+impl DFlash2Features {
+    /// Reserve space for a target chunk on the initialized GB10.
+    /// # Errors
+    /// Returns an error for invalid capacity or insufficient device memory.
+    pub fn alloc(rows: usize) -> Result<Self> {
+        ensure!(
+            (1..=RING).contains(&rows),
+            "invalid target feature capacity"
+        );
+        require_memory(rows * TARGET_FEATURE_WIDTH * size_of::<u16>())?;
+        Ok(Self {
+            data: Q35Buf::alloc(rows * TARGET_FEATURE_WIDTH)?,
+        })
+    }
+
+    /// Device rows laid out in token, target layer, then hidden dimension order.
+    #[must_use]
+    pub fn data(&self) -> &Q35Buf<u16> {
+        &self.data
+    }
+
+    pub(crate) fn require_rows(&self, rows: usize) -> Result<()> {
+        ensure!(
+            self.data.len() / TARGET_FEATURE_WIDTH >= rows,
+            "DFlash2 target feature buffer is too small"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn capture(
+        &mut self,
+        layer: usize,
+        activations: &DecodeActivations,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let Some(tap) = TARGET_LAYERS.iter().position(|&index| index == layer) else {
+            return Ok(());
+        };
+        // SAFETY: The decoder validated the feature capacity before processing the
+        // chunk. Each feature segment receives the BF16 sum of distinct inputs.
+        let code = unsafe {
+            qwen38_dflash2_collect(
+                activations.hidden().as_ptr(),
+                activations.residual().as_ptr(),
+                self.data.as_mut_ptr(),
+                i32::try_from(tap)?,
+                i32::try_from(rows)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "capture NVIDIA Qwen target features")
+    }
+}
+
+#[derive(Debug)]
+struct Linear {
+    weight: Q35Buf<u16>,
+    n: usize,
+    k: usize,
+}
+
+impl Linear {
+    fn load(
+        store: &SafetensorsStore,
+        weights: &[(&str, usize)],
+        k: usize,
+        stream: &Q35Stream,
+    ) -> Result<Self> {
+        let slices = weights
+            .iter()
+            .map(|&(name, n)| tensor(store, name, &[n, k]))
+            .collect::<Result<Vec<_>>>()?;
+        let n = weights.iter().map(|&(_, n)| n).sum();
+        let mut weight = Q35Buf::alloc(n * k)?;
+        if let [only] = slices.as_slice() {
+            weight.copy_from_bytes_staged(only, stream)?;
+        } else {
+            weight.copy_from_bytes_staged(&slices.concat(), stream)?;
+        }
+        Ok(Self { weight, n, k })
+    }
+
+    fn run(
+        &self,
+        blas: &mut Blas,
+        input: &Q35Buf<u16>,
+        out: &mut Q35Buf<u16>,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(
+            rows > 0 && input.len() >= rows * self.k && out.len() >= rows * self.n,
+            "invalid DFlash2 BF16 projection geometry"
+        );
+        // SAFETY: The loaded matrix and checked buffers cover these distinct rows.
+        let status = unsafe {
+            qwen38_dflash2_linear(
+                blas.handle.raw(),
+                self.weight.as_ptr(),
+                input.as_ptr(),
+                out.as_mut_ptr(),
+                i32::try_from(rows)?,
+                i32::try_from(self.n)?,
+                i32::try_from(self.k)?,
+                blas.workspace.as_mut_ptr(),
+                blas.workspace.len(),
+                stream.raw(),
+            )
+        };
+        ensure!(
+            status == 0,
+            "DFlash2 BF16 projection failed, cuBLAS status {status}"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Blas {
+    handle: BlasHandle,
+    workspace: Q35Buf<u8>,
+}
+
+#[derive(Debug)]
+struct Convolution {
+    kernel: Q35Buf<u16>,
+    coefficients: Linear,
+}
+
+impl Convolution {
+    fn load(store: &SafetensorsStore, prefix: &str, stream: &Q35Stream) -> Result<Self> {
+        let kernel = upload(
+            store,
+            &format!("{prefix}.base_kernel"),
+            &[2, 2, HIDDEN_SIZE],
+            stream,
+        )?;
+        let coefficients = Linear::load(
+            store,
+            &[(&format!("{prefix}.kernel_projection.weight"), CONV_COEFFS)],
+            HIDDEN_SIZE,
+            stream,
+        )?;
+        Ok(Self {
+            kernel,
+            coefficients,
+        })
+    }
+
+    fn apply(
+        &self,
+        input: &Q35Buf<u16>,
+        coefficients: &Q35Buf<u16>,
+        output: &mut Q35Buf<u16>,
+        side: i32,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        // SAFETY: Both sides use the fixed nine-query block and the loaded two-tap kernels.
+        let code = unsafe {
+            qwen38_dflash2_convolve(
+                input.as_ptr(),
+                coefficients.as_ptr(),
+                self.kernel.as_ptr(),
+                output.as_mut_ptr(),
+                side,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "apply DFlash2 grouped convolution")
+    }
+}
+
+#[derive(Debug)]
+struct Layer {
+    input_norm: Q35Buf<u16>,
+    attention_conv: Convolution,
+    qkv: Linear,
+    q_norm: Q35Buf<u16>,
+    k_norm: Q35Buf<u16>,
+    output: Linear,
+    middle_norm: Q35Buf<u16>,
+    mlp_conv: Convolution,
+    gate_up: Linear,
+    down: Linear,
+}
+
+impl Layer {
+    fn load(store: &SafetensorsStore, i: usize, stream: &Q35Stream) -> Result<Self> {
+        let layer = format!("layers.{i}");
+        let attn = format!("{layer}.self_attn");
+        let mlp = format!("{layer}.mlp");
+        Ok(Self {
+            input_norm: upload(
+                store,
+                &format!("{layer}.input_layernorm.weight"),
+                &[HIDDEN_SIZE],
+                stream,
+            )?,
+            attention_conv: Convolution::load(store, &format!("{layer}.attention_conv"), stream)?,
+            qkv: Linear::load(
+                store,
+                &[
+                    (&format!("{attn}.q_proj.weight"), QUERY_WIDTH),
+                    (&format!("{attn}.k_proj.weight"), KV_WIDTH),
+                    (&format!("{attn}.v_proj.weight"), KV_WIDTH),
+                ],
+                HIDDEN_SIZE,
+                stream,
+            )?,
+            q_norm: upload(store, &format!("{attn}.q_norm.weight"), &[HEAD], stream)?,
+            k_norm: upload(store, &format!("{attn}.k_norm.weight"), &[HEAD], stream)?,
+            output: Linear::load(
+                store,
+                &[(&format!("{attn}.o_proj.weight"), HIDDEN_SIZE)],
+                QUERY_WIDTH,
+                stream,
+            )?,
+            middle_norm: upload(
+                store,
+                &format!("{layer}.post_attention_layernorm.weight"),
+                &[HIDDEN_SIZE],
+                stream,
+            )?,
+            mlp_conv: Convolution::load(store, &format!("{layer}.mlp_conv"), stream)?,
+            gate_up: Linear::load(
+                store,
+                &[
+                    (&format!("{mlp}.gate_proj.weight"), WIDTH),
+                    (&format!("{mlp}.up_proj.weight"), WIDTH),
+                ],
+                HIDDEN_SIZE,
+                stream,
+            )?,
+            down: Linear::load(
+                store,
+                &[(&format!("{mlp}.down_proj.weight"), HIDDEN_SIZE)],
+                WIDTH,
+                stream,
+            )?,
+        })
+    }
+
+    fn attend(
+        &self,
+        buffers: &mut Buffers,
+        cache: &mut Q35Buf<u8>,
+        rope: &Q35Buf<u16>,
+        blas: &mut Blas,
+        layer: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        norm(
+            &buffers.hidden,
+            (layer != 0).then_some(&mut buffers.residual),
+            &self.input_norm,
+            &mut buffers.normalized,
+            QUERIES,
+            stream,
+        )?;
+        self.attention_conv.coefficients.run(
+            blas,
+            &buffers.normalized,
+            &mut buffers.coefficients,
+            QUERIES,
+            stream,
+        )?;
+        self.attention_conv.apply(
+            &buffers.normalized,
+            &buffers.coefficients,
+            &mut buffers.convolved,
+            0,
+            stream,
+        )?;
+        self.qkv
+            .run(blas, &buffers.convolved, &mut buffers.qkv, QUERIES, stream)?;
+        // SAFETY: The context ring, rotary table and all fixed-block buffers were
+        // allocated by the drafter. The staged position bounds all KV and RoPE indices.
+        let code = unsafe {
+            qwen38_dflash2_attention(
+                buffers.qkv.as_ptr(),
+                self.q_norm.as_ptr(),
+                self.k_norm.as_ptr(),
+                rope.as_ptr(),
+                buffers.position.as_ptr(),
+                cache.as_mut_ptr(),
+                buffers.query.as_mut_ptr(),
+                buffers.attention.as_mut_ptr(),
+                buffers.partials.as_mut_ptr(),
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "run DFlash2 sliding attention")?;
+        self.output.run(
+            blas,
+            &buffers.attention,
+            &mut buffers.projected,
+            QUERIES,
+            stream,
+        )?;
+        self.attention_conv.apply(
+            &buffers.projected,
+            &buffers.coefficients,
+            &mut buffers.hidden,
+            1,
+            stream,
+        )
+    }
+
+    fn feed_forward(
+        &self,
+        buffers: &mut Buffers,
+        blas: &mut Blas,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        norm(
+            &buffers.hidden,
+            Some(&mut buffers.residual),
+            &self.middle_norm,
+            &mut buffers.normalized,
+            QUERIES,
+            stream,
+        )?;
+        self.mlp_conv.coefficients.run(
+            blas,
+            &buffers.normalized,
+            &mut buffers.coefficients,
+            QUERIES,
+            stream,
+        )?;
+        self.mlp_conv.apply(
+            &buffers.normalized,
+            &buffers.coefficients,
+            &mut buffers.convolved,
+            0,
+            stream,
+        )?;
+        self.gate_up.run(
+            blas,
+            &buffers.convolved,
+            &mut buffers.gate_up,
+            QUERIES,
+            stream,
+        )?;
+        // SAFETY: Both buffers contain the fixed merged gate/up and activation geometries.
+        let code = unsafe {
+            qwen38_dflash2_swiglu(
+                buffers.gate_up.as_ptr(),
+                buffers.activated.as_mut_ptr(),
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "apply DFlash2 SwiGLU")?;
+        self.down.run(
+            blas,
+            &buffers.activated,
+            &mut buffers.projected,
+            QUERIES,
+            stream,
+        )?;
+        self.mlp_conv.apply(
+            &buffers.projected,
+            &buffers.coefficients,
+            &mut buffers.hidden,
+            1,
+            stream,
+        )
+    }
+}
+
+#[derive(Debug)]
+struct Buffers {
+    query_ids: Q35Buf<u32>,
+    position: Q35Buf<i32>,
+    hidden: Q35Buf<u16>,
+    residual: Q35Buf<u16>,
+    normalized: Q35Buf<u16>,
+    coefficients: Q35Buf<u16>,
+    convolved: Q35Buf<u16>,
+    qkv: Q35Buf<u16>,
+    query: Q35Buf<u16>,
+    attention: Q35Buf<u16>,
+    partials: Q35Buf<f32>,
+    projected: Q35Buf<u16>,
+    gate_up: Q35Buf<u16>,
+    activated: Q35Buf<u16>,
+    sampled_hidden: Q35Buf<u16>,
+    head: Nvfp4DecodeScratch,
+    logits: Q35Buf<u16>,
+    stripes: Q35Buf<f32>,
+    stripe_ids: Q35Buf<i32>,
+    unary: Q35Buf<f32>,
+    candidate_ids: Q35Buf<i32>,
+    selection: Q35Buf<u16>,
+    proposals: Q35Buf<u32>,
+}
+
+impl Buffers {
+    fn alloc() -> Result<Self> {
+        let hidden = QUERIES * HIDDEN_SIZE;
+        let candidate_slots = DRAFT_TOKENS * CANDIDATES;
+        Ok(Self {
+            query_ids: Q35Buf::alloc(QUERIES)?,
+            position: Q35Buf::alloc(1)?,
+            hidden: Q35Buf::alloc(hidden)?,
+            residual: Q35Buf::alloc(hidden)?,
+            normalized: Q35Buf::alloc(hidden)?,
+            coefficients: Q35Buf::alloc(QUERIES * CONV_COEFFS)?,
+            convolved: Q35Buf::alloc(hidden)?,
+            qkv: Q35Buf::alloc(QUERIES * QKV_WIDTH)?,
+            query: Q35Buf::alloc(QUERIES * QUERY_WIDTH)?,
+            attention: Q35Buf::alloc(QUERIES * QUERY_WIDTH)?,
+            partials: Q35Buf::alloc(QUERIES * QUERY_HEADS * ATTENTION_SPLITS * (HEAD + 2))?,
+            projected: Q35Buf::alloc(hidden)?,
+            gate_up: Q35Buf::alloc(QUERIES * 2 * WIDTH)?,
+            activated: Q35Buf::alloc(QUERIES * WIDTH)?,
+            sampled_hidden: Q35Buf::alloc(DRAFT_TOKENS * HIDDEN_SIZE)?,
+            head: Nvfp4DecodeScratch::alloc(DRAFT_TOKENS, HIDDEN_SIZE)?,
+            logits: Q35Buf::alloc(DRAFT_TOKENS * VOCAB_SIZE)?,
+            stripes: Q35Buf::alloc(candidate_slots * hw::SM_COUNT)?,
+            stripe_ids: Q35Buf::alloc(candidate_slots * hw::SM_COUNT)?,
+            unary: Q35Buf::alloc(candidate_slots)?,
+            candidate_ids: Q35Buf::alloc(candidate_slots)?,
+            selection: Q35Buf::alloc(DRAFT_TOKENS * RANK)?,
+            proposals: Q35Buf::alloc(DRAFT_TOKENS)?,
+        })
+    }
+}
+
+/// Private E4M3 sliding-window cache for one draft sequence.
+#[derive(Debug)]
+pub struct DFlash2Context {
+    layers: Vec<Q35Buf<u8>>,
+    start: usize,
+    next: usize,
+}
+
+impl DFlash2Context {
+    pub(crate) const fn position(&self) -> usize {
+        self.next
+    }
+
+    pub(crate) fn copy_from(&mut self, source: &Self, stream: &Q35Stream) -> Result<()> {
+        for (target, layer) in self.layers.iter_mut().zip(&source.layers) {
+            target.copy_range_from_device(0, layer, 0, layer.len(), stream)?;
+        }
+        self.start = source.start;
+        self.next = source.next;
+        Ok(())
+    }
+
+    /// Reset the logical context at `position`. Populate the visible window before proposing.
+    /// # Errors
+    /// Returns an error if the position exceeds the checkpoint context limit.
+    pub fn reset(&mut self, position: usize) -> Result<()> {
+        ensure!(
+            position <= CONTEXT_LENGTH,
+            "DFlash2 context position is out of range"
+        );
+        self.start = position;
+        self.next = position;
+        Ok(())
+    }
+}
+
+/// Five BF16 draft layers, their context projection, and the `DFlash2` candidate selector.
+#[derive(Debug)]
+pub struct DFlash2Draft {
+    layers: Vec<Layer>,
+    rope: Q35Buf<u16>,
+    context_in: Linear,
+    context_norm: Q35Buf<u16>,
+    context_kv: Linear,
+    context_rows: usize,
+    context_hidden: Q35Buf<u16>,
+    context_projected: Q35Buf<u16>,
+    context_packed: Q35Buf<u16>,
+    final_norm: Q35Buf<u16>,
+    selector: Linear,
+    predecessor: Q35Buf<u16>,
+    successor: Q35Buf<u16>,
+    blas: Blas,
+    buffers: Buffers,
+}
+
+impl DFlash2Draft {
+    /// Load the fixed draft snapshot and allocate reusable workspace on the target stream.
+    /// # Errors
+    /// Returns an error for incompatible weights or capacity, insufficient memory, or CUDA failure.
+    pub fn load(target: &Qwen38Decode, context_rows: usize) -> Result<Self> {
+        ensure!(
+            (1..=RING).contains(&context_rows),
+            "invalid DFlash2 context batch capacity"
+        );
+        let dir = ds_config::require_qwen38_dflash2()?;
+        validate_config(&serde_json::from_slice(&fs::read(
+            dir.join("config.json"),
+        )?)?)?;
+        let store = SafetensorsStore::open_single_file(&dir)?;
+        let bytes = store
+            .iter_metas()
+            .try_fold(0_usize, |total, meta| total.checked_add(meta.byte_len))
+            .context("DFlash2 checkpoint size overflow")?;
+        require_memory(bytes + SCRATCH_BUDGET_BYTES)?;
+        let stream = target.stream();
+        let layers = (0..LAYERS)
+            .map(|i| Layer::load(&store, i, stream))
+            .collect::<Result<_>>()?;
+        let kv_names: Vec<_> = (0..LAYERS)
+            .flat_map(|i| {
+                ["k", "v"].map(move |kind| format!("layers.{i}.self_attn.{kind}_proj.weight"))
+            })
+            .collect();
+        let kv_parts: Vec<_> = kv_names
+            .iter()
+            .map(|name| (name.as_str(), KV_WIDTH))
+            .collect();
+        let result = Self {
+            layers,
+            rope: rotary_table(stream)?,
+            context_in: Linear::load(
+                &store,
+                &[("fc.weight", HIDDEN_SIZE)],
+                TARGET_FEATURE_WIDTH,
+                stream,
+            )?,
+            context_norm: upload(&store, "hidden_norm.weight", &[HIDDEN_SIZE], stream)?,
+            context_kv: Linear::load(&store, &kv_parts, HIDDEN_SIZE, stream)?,
+            context_rows,
+            context_hidden: Q35Buf::alloc(context_rows * HIDDEN_SIZE)?,
+            context_projected: Q35Buf::alloc(context_rows * HIDDEN_SIZE)?,
+            context_packed: Q35Buf::alloc(context_rows * LAYERS * 2 * KV_WIDTH)?,
+            final_norm: upload(&store, "norm.weight", &[HIDDEN_SIZE], stream)?,
+            selector: Linear::load(
+                &store,
+                &[("candidate_selector.hidden_projection.weight", RANK)],
+                HIDDEN_SIZE,
+                stream,
+            )?,
+            predecessor: upload(
+                &store,
+                "candidate_selector.predecessor_codebook",
+                &[VOCAB_SIZE, RANK],
+                stream,
+            )?,
+            successor: upload(
+                &store,
+                "candidate_selector.successor_codebook",
+                &[VOCAB_SIZE, RANK],
+                stream,
+            )?,
+            blas: Blas {
+                handle: BlasHandle::new()?,
+                workspace: Q35Buf::alloc(PREFILL_BLAS_WORKSPACE)?,
+            },
+            buffers: Buffers::alloc()?,
+        };
+        stream.sync()?;
+        Ok(result)
+    }
+
+    /// Reserve a window cache for one request, on the same device as this drafter.
+    /// # Errors
+    /// Returns an error if the cache cannot be allocated within device headroom.
+    pub fn context(&self) -> Result<DFlash2Context> {
+        require_memory(LAYERS * RING * 2 * KV_WIDTH)?;
+        let layers = (0..LAYERS)
+            .map(|_| Q35Buf::alloc(RING * 2 * KV_WIDTH))
+            .collect::<Result<_>>()?;
+        Ok(DFlash2Context {
+            layers,
+            start: 0,
+            next: 0,
+        })
+    }
+
+    /// Project `rows` target features and append their `accepted` prefix to the draft cache.
+    /// Keeping the complete verifier batch for projection preserves its BF16 reduction shape.
+    /// # Errors
+    /// Returns an error for incompatible geometry, chronology, or failed CUDA operations.
+    pub fn append_context(
+        &mut self,
+        context: &mut DFlash2Context,
+        target: &Qwen38Decode,
+        start: usize,
+        features: &Q35Buf<u16>,
+        rows: usize,
+        accepted: usize,
+    ) -> Result<()> {
+        ensure!(
+            start == context.next
+                && (1..=self.context_rows).contains(&rows)
+                && start <= CONTEXT_LENGTH - rows
+                && (1..=rows).contains(&accepted)
+                && features.len() >= rows * TARGET_FEATURE_WIDTH,
+            "invalid DFlash2 target context append"
+        );
+        let stream = target.stream();
+        self.context_in.run(
+            &mut self.blas,
+            features,
+            &mut self.context_hidden,
+            rows,
+            stream,
+        )?;
+        norm(
+            &self.context_hidden,
+            None,
+            &self.context_norm,
+            &mut self.context_projected,
+            rows,
+            stream,
+        )?;
+        self.context_kv.run(
+            &mut self.blas,
+            &self.context_projected,
+            &mut self.context_packed,
+            rows,
+            stream,
+        )?;
+        for (i, (layer, cache)) in self.layers.iter().zip(&mut context.layers).enumerate() {
+            // SAFETY: Each row has one checked, distinct ring position within this batch.
+            let code = unsafe {
+                qwen38_dflash2_store_context(
+                    self.context_packed.as_ptr(),
+                    layer.k_norm.as_ptr(),
+                    self.rope.as_ptr(),
+                    cache.as_mut_ptr(),
+                    i32::try_from(accepted)?,
+                    i32::try_from(start)?,
+                    i32::try_from(i)?,
+                    stream.raw(),
+                )
+            };
+            check_cuda(code, "append DFlash2 E4M3 context")?;
+        }
+        context.next += accepted;
+        Ok(())
+    }
+
+    /// Propose eight greedy tokens using the confirmed target context and preceding anchor.
+    /// The caller verifies and accepts tokens before appending their target features.
+    /// # Errors
+    /// Returns an error for an incomplete window, invalid anchor, or failed inference.
+    pub fn propose(
+        &mut self,
+        context: &mut DFlash2Context,
+        target: &Qwen38Decode,
+        anchor: u32,
+    ) -> Result<[u32; DRAFT_TOKENS]> {
+        self.stage(context, target, anchor)?;
+        self.forward(context, target)?;
+        self.read_proposals(target)
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        context: &DFlash2Context,
+        target: &Qwen38Decode,
+        anchor: u32,
+    ) -> Result<()> {
+        ensure!(
+            usize::try_from(anchor)? < VOCAB_SIZE
+                && context.next <= CONTEXT_LENGTH - QUERIES
+                && context.start <= context.next.saturating_sub(WINDOW - 1),
+            "DFlash2 proposal requires a complete context window and valid anchor"
+        );
+        let mut ids = [MASK; QUERIES];
+        ids[0] = anchor;
+        self.buffers
+            .query_ids
+            .copy_from_host(&ids, target.stream())?;
+        self.buffers
+            .position
+            .copy_from_host(&[i32::try_from(context.next)?], target.stream())
+    }
+
+    pub(crate) fn forward(
+        &mut self,
+        context: &mut DFlash2Context,
+        target: &Qwen38Decode,
+    ) -> Result<()> {
+        let stream = target.stream();
+        begin(&mut self.buffers, target)?;
+        let b = &mut self.buffers;
+        for (i, (layer, cache)) in self.layers.iter().zip(&mut context.layers).enumerate() {
+            layer.attend(b, cache, &self.rope, &mut self.blas, i, stream)?;
+            layer.feed_forward(b, &mut self.blas, stream)?;
+        }
+        norm(
+            &b.hidden,
+            Some(&mut b.residual),
+            &self.final_norm,
+            &mut b.normalized,
+            QUERIES,
+            stream,
+        )?;
+        b.sampled_hidden.copy_range_from_device(
+            0,
+            &b.normalized,
+            HIDDEN_SIZE,
+            DRAFT_TOKENS * HIDDEN_SIZE,
+            stream,
+        )?;
+        target.score_draft(&b.sampled_hidden, &mut b.logits, &mut b.head, DRAFT_TOKENS)?;
+        // SAFETY: Each position has one disjoint set of top-k scratch and output entries.
+        let code = unsafe {
+            qwen38_extract_topk_bf16_batch(
+                b.logits.as_ptr(),
+                b.stripes.as_mut_ptr(),
+                b.stripe_ids.as_mut_ptr(),
+                b.unary.as_mut_ptr(),
+                b.candidate_ids.as_mut_ptr(),
+                i32::try_from(VOCAB_SIZE)?,
+                i32::try_from(CANDIDATES)?,
+                i32::try_from(DRAFT_TOKENS)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "extract DFlash2 candidate logits")?;
+        self.select(stream)
+    }
+
+    fn select(&mut self, stream: &Q35Stream) -> Result<()> {
+        let b = &mut self.buffers;
+        self.selector.run(
+            &mut self.blas,
+            &b.sampled_hidden,
+            &mut b.selection,
+            DRAFT_TOKENS,
+            stream,
+        )?;
+        // SAFETY: The proposal IDs come from the vocabulary-sized head. The codebooks cover that vocabulary.
+        let code = unsafe {
+            qwen38_dflash2_select(
+                b.selection.as_ptr(),
+                self.predecessor.as_ptr(),
+                self.successor.as_ptr(),
+                b.unary.as_ptr(),
+                b.candidate_ids.as_ptr(),
+                b.query_ids.as_ptr(),
+                b.proposals.as_mut_ptr(),
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "select greedy DFlash2 proposals")
+    }
+
+    pub(crate) fn read_proposals(&self, target: &Qwen38Decode) -> Result<[u32; DRAFT_TOKENS]> {
+        let mut output = [0; DRAFT_TOKENS];
+        self.buffers
+            .proposals
+            .copy_to_host(&mut output, target.stream())?;
+        target.stream().sync()?;
+        Ok(output)
+    }
+
+    pub(crate) fn copy_suffix(&self, tokens: &mut Q35Buf<u32>, stream: &Q35Stream) -> Result<()> {
+        tokens.copy_range_from_device(0, &self.buffers.query_ids, 0, 1, stream)?;
+        tokens.copy_range_from_device(1, &self.buffers.proposals, 0, DRAFT_TOKENS, stream)
+    }
+}
+
+fn begin(buffers: &mut Buffers, target: &Qwen38Decode) -> Result<()> {
+    target.embed_draft(&buffers.query_ids, &mut buffers.hidden, QUERIES)?;
+    buffers
+        .residual
+        .copy_from_device(&buffers.hidden, QUERIES * HIDDEN_SIZE, target.stream())
+}
+
+fn require_memory(bytes: usize) -> Result<()> {
+    let (available, _) =
+        read_proc_meminfo_bytes().context("read GB10 unified memory from /proc/meminfo")?;
+    let required = bytes
+        .checked_add(RUNTIME_HEADROOM_BYTES)
+        .context("DFlash2 memory budget overflow")?;
+    ensure!(
+        available >= u64::try_from(required)?,
+        "DFlash2 needs {required} bytes including headroom"
+    );
+    Ok(())
+}
+
+fn validate_config(config: &Value) -> Result<()> {
+    let expected = json!({
+        "architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "attention_bias": false,
+        "is_causal": false, "dtype": "bfloat16", "hidden_act": "silu", "hidden_size": HIDDEN_SIZE,
+        "intermediate_size": WIDTH, "head_dim": HEAD, "num_attention_heads": QUERY_HEADS,
+        "num_key_value_heads": KV_HEADS, "num_hidden_layers": LAYERS, "num_target_layers": 64,
+        "max_position_embeddings": CONTEXT_LENGTH, "sliding_window": WINDOW, "rms_norm_eps": 1e-6,
+        "vocab_size": VOCAB_SIZE, "layer_types": vec!["sliding_attention"; LAYERS],
+        "rope_parameters": {"rope_theta": 10_000_000, "rope_type": "default"},
+        "dflash_config": {"block_size": DRAFT_TOKENS, "conv_group_size": CONV_GROUP, "conv_kernel_size": 2,
+                          "mask_token_id": MASK, "selector_rank": RANK, "selector_top_k": CANDIDATES,
+                          "target_layer_ids": TARGET_LAYERS},
+    });
+    for (field, value) in expected
+        .as_object()
+        .context("DFlash2 configuration contract")?
+    {
+        ensure!(
+            config.get(field) == Some(value),
+            "incompatible DFlash2 configuration field {field}"
+        );
+    }
+    Ok(())
+}
+
+fn tensor<'a>(store: &'a SafetensorsStore, name: &str, shape: &[usize]) -> Result<&'a [u8]> {
+    let meta = store
+        .get_meta(name)
+        .with_context(|| format!("missing DFlash2 tensor {name}"))?;
+    ensure!(
+        meta.dtype == DType::BF16 && meta.shape == shape,
+        "invalid DFlash2 BF16 tensor {name}"
+    );
+    store.tensor_bytes(name)
+}
+
+fn upload(
+    store: &SafetensorsStore,
+    name: &str,
+    shape: &[usize],
+    stream: &Q35Stream,
+) -> Result<Q35Buf<u16>> {
+    let bytes = tensor(store, name, shape)?;
+    let mut buffer = Q35Buf::alloc(bytes.len() / 2)?;
+    buffer.copy_from_bytes_staged(bytes, stream)?;
+    Ok(buffer)
+}
+
+fn rotary_table(stream: &Q35Stream) -> Result<Q35Buf<u16>> {
+    let host: Vec<_> = (0..64_u16)
+        .map(|i| 10_000_000_f32.powf(f32::from(i) / 64.0).recip())
+        .collect();
+    let mut frequencies = Q35Buf::alloc(host.len())?;
+    frequencies.copy_from_host(&host, stream)?;
+    let mut table = Q35Buf::alloc(CONTEXT_LENGTH * HEAD)?;
+    // SAFETY: The table spans every full 128-dimensional rotary row and the input spans 64 frequencies.
+    let code = unsafe {
+        qwen38_dflash2_rope(
+            frequencies.as_ptr(),
+            table.as_mut_ptr(),
+            i32::try_from(CONTEXT_LENGTH)?,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "build DFlash2 rotary table")?;
+    stream.sync()?;
+    Ok(table)
+}
+
+fn norm(
+    input: &Q35Buf<u16>,
+    residual: Option<&mut Q35Buf<u16>>,
+    weight: &Q35Buf<u16>,
+    output: &mut Q35Buf<u16>,
+    rows: usize,
+    stream: &Q35Stream,
+) -> Result<()> {
+    let residual = residual.map_or(null_mut(), Q35Buf::as_mut_ptr);
+    // SAFETY: The caller uses the drafter's distinct hidden, weight and residual allocations.
+    let code = unsafe {
+        qwen38_dflash2_norm(
+            input.as_ptr(),
+            residual,
+            weight.as_ptr(),
+            output.as_mut_ptr(),
+            i32::try_from(rows)?,
+            stream.raw(),
+        )
+    };
+    check_cuda(code, "normalize DFlash2 hidden rows")
+}
+
+#[cfg(test)]
+#[path = "dflash2_test.rs"]
+mod tests;

@@ -1,5 +1,62 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Native DFlash2 HTTP serving
+
+`qwen35-spark serve --nvfp4 --dflash2` uses the five-layer BF16 draft already
+installed by NVIDIA Sync. It projects the target's five auxiliary layers into
+a separate 2,048-token E4M3 window. The draft, candidate selector, target
+verifier, and greedy sampler run in one CUDA graph. The worker advances both
+models by the accepted input prefix. It uses packed decoding when requests
+overlap. Saved and shared prompt prefixes carry the draft window with the
+target's KV pages and recurrent state.
+
+The matched three-turn HTTP coding workload used four admitted slots, 262,144
+positions per slot, greedy generation with seed 42, and at most 96 output
+tokens per turn. Both engines used target snapshot
+`dbb8f445b3145f8a4c18ddc769f032d57d32867c`, draft snapshot
+`50307d4c4cde6860d4eee73e2547cd786fe8e8a4`, and E4M3 KV on the fixed GB10.
+All 15 request digests and input token counts matched pinned vLLM. The
+three one-stream output digests matched the native packed baseline. The vLLM
+output digests differed. Cross-engine output parity remains open.
+
+| Deployment | Streams | End-to-end tok/s | Cold TTFT | Warm TTFT | Cold decode tok/s per stream | Cold SSE gap p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native packed | 1 | 10.08 | 3.39 s | 0.44 s | 12.47 | 80.8 ms |
+| Native DFlash2 | 1 | 18.21 | 3.50 s | 0.45 s | 32.93 | 116.9 ms |
+| NVIDIA Sync vLLM DFlash2 | 1 | 14.30 | 6.78 s | 1.41 s | 44.20 | 122.9 ms |
+| Native packed | 4 | 30.60 | 4.23 s | 0.92 s | 10.04 | 91.8 ms |
+| Native DFlash2 | 4 | 30.19 | 4.28 s | 0.74 s | 9.87 | 93.3 ms |
+| NVIDIA Sync vLLM DFlash2 | 4 | 27.67 | 13.25 s | 1.51 s | 34.88 | 158.4 ms |
+
+Aggregate throughput includes all three turns. Decode and SSE gap columns
+use the median first-turn per-stream measurements. One SSE event can contain
+several tokens. The four-stream native trial reused 8,192 tokens in three
+first-turn requests. Stream throughput ranged from 7.56 to 7.75 tok/s in that
+trial and 6.82 to 7.13 tok/s in the pinned vLLM run.
+
+The in-process real-weight test emitted the identical 96 tokens as native
+serial decoding after a 9,122-token prompt. Speculation reduced post-first-token
+time from 7.77 s to 2.95 s. The target accepted 71 draft tokens across 25
+rounds. A separate pinned vLLM trace replay matched the isolated candidate
+selector on all 32 proposals and the native full draft on 24 of 32. The
+remaining round followed a complete rejection of the previous draft block.
+The split attention contraction reduced first-layer BF16 mean absolute error
+to at most 0.000020 across the four trace rounds. Reordering the tensor-core
+fragments reproduced the same proposal IDs and was discarded. `DFlash2` CUDA
+graph draft-only round medians were 17.6–17.9 ms, including the ID readback.
+
+Streaming and non-streaming Responses, function calls, and over-context
+rejection passed the HTTP smoke probe. The scheduler model checked 3,023
+states and caught the relaxed speculative context bound mutation. The live
+Rust conformance trace exercised a multi-token commit. The model loads with
+262,144 positions per slot. End-to-end generation at that context length and
+the same-checkpoint llama.cpp comparison are pending.
+
+Raw receipts are in `results/autoresearch-qwen38-dflash2-20261203/`. The
+first matched HTTP run is `cycle-20261203-030018.json`, the paired native
+test is `cycle-20261203-025935.json`, and the pinned proposal trace is
+`cycle-20261203-022703.json`.
+
 ## 2026-12-03 NVIDIA Qwen speculative target verification
 
 `Qwen38Decode::verify_suffix` scores a chronological suffix and reuses FP8 and

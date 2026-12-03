@@ -5,6 +5,7 @@ pub mod attention;
 pub mod block;
 pub mod cuda;
 pub mod decode;
+pub mod dflash2;
 pub mod engine;
 pub mod fp8;
 pub mod gdn;

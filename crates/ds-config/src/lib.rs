@@ -572,6 +572,17 @@ pub fn require_qwen38_nvfp4() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Resolve the `DFlash2` draft shipped with the NVIDIA Sync Qwen3.8 recipe.
+/// # Errors
+/// Returns an error if the fixed symlink or its safetensors checkpoint is missing.
+pub fn require_qwen38_dflash2() -> Result<PathBuf> {
+    let dir = PathBuf::from("models/qwen38-dflash2");
+    validate_checkpoint_symlink(&dir, "Link the installed NVIDIA Sync Qwen3.8 DFlash2 snapshot.")?;
+    let weights = dir.join("model.safetensors");
+    ensure!(weights.is_file(), "missing Qwen DFlash2 checkpoint {}", weights.display());
+    Ok(dir)
+}
+
 fn validate_model_symlink(path: &Path) -> Result<()> {
     validate_checkpoint_symlink(path, MODEL_DOWNLOAD_HELP)
 }

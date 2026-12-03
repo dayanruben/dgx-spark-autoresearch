@@ -1,5 +1,6 @@
 //! Verify a chronological suffix while reusing each layer's weight reads.
 
+use crate::dflash2::DFlash2Features;
 use anyhow::{Context, Result, ensure};
 
 use super::{
@@ -37,6 +38,10 @@ pub struct Qwen38VerifiedSuffix<'a> {
 #[cfg(test)]
 #[path = "decode_verify_test.rs"]
 mod tests;
+
+#[path = "decode_speculation.rs"]
+mod speculation;
+pub(crate) use speculation::{DraftPrefix, Qwen38Speculation};
 
 impl Qwen38VerifiedSuffix<'_> {
     /// Next-token BF16 logits for each evaluated token, in chronological order.
@@ -126,7 +131,27 @@ impl Qwen38Decode {
         tokens: &[u32],
     ) -> Result<Qwen38VerifiedSuffix<'a>> {
         self.stage_verification(chunk, scratch, tokens)?;
-        self.forward_verification(chunk, scratch)?;
+        self.forward_verification(chunk, scratch, None)?;
+        Ok(Qwen38VerifiedSuffix {
+            model: self,
+            scratch,
+            slot: chunk.slot(),
+            rows: chunk.rows(),
+        })
+    }
+
+    /// Score the suffix and collect auxiliary features for its draft context update.
+    /// # Errors
+    /// Returns an error for incompatible inputs or failed target operations.
+    pub fn verify_suffix_with_draft_features<'a>(
+        &'a mut self,
+        chunk: &AttentionChunk<'_>,
+        scratch: &'a mut Qwen38VerificationScratch,
+        features: &mut DFlash2Features,
+        tokens: &[u32],
+    ) -> Result<Qwen38VerifiedSuffix<'a>> {
+        self.stage_verification(chunk, scratch, tokens)?;
+        self.forward_verification(chunk, scratch, Some(features))?;
         Ok(Qwen38VerifiedSuffix {
             model: self,
             scratch,
@@ -157,9 +182,13 @@ impl Qwen38Decode {
         &mut self,
         chunk: &AttentionChunk<'_>,
         scratch: &mut Qwen38VerificationScratch,
+        mut features: Option<&mut DFlash2Features>,
     ) -> Result<()> {
         let stream = &self.stream;
         let rows = chunk.rows();
+        if let Some(features) = &features {
+            features.require_rows(rows)?;
+        }
         let gdn = PrefillChunk {
             rows,
             slot: chunk.slot(),
@@ -169,7 +198,7 @@ impl Qwen38Decode {
             .activations
             .begin_tokens(&self.embeddings, &scratch.tokens, rows, stream)?;
         let mut snapshots = scratch.snapshots.iter_mut();
-        for layer in &mut self.layers {
+        for (index, layer) in self.layers.iter_mut().enumerate() {
             match layer {
                 Layer::Recurrent(block, state) => block.verify(
                     &mut scratch.activations,
@@ -189,6 +218,9 @@ impl Qwen38Decode {
                     &mut scratch.attention,
                     stream,
                 )?,
+            }
+            if let Some(features) = features.as_deref_mut() {
+                features.capture(index, &scratch.activations, rows, stream)?;
             }
         }
         scratch.activations.normalize_verification(

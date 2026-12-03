@@ -162,6 +162,7 @@ and checkpoint metadata. Do not copy weights into the repository.
 | Provider / Model | Fixed symlink | Expected weights / contents |
 | --- | --- | --- |
 | NVIDIA Qwen3.8 27B NVFP4 (experimental) | `models/qwen38-nvfp4` | Indexed safetensors, model config, tokenizer, and chat template |
+| NVIDIA Sync DFlash2 draft | `models/qwen38-dflash2` | `z-lab/Qwen3.8-27B-DFlash2` BF16 safetensors and config |
 | Qwen3.8-3.6-27B-blend (experimental) | `models/qwen38-blend` | `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` |
 | DeepSeek-V4.1-Flash-1017 | `models/deepseek-4.1-flash-1017` | 475.24 GiB checkpoint; exceeds GB10's 121.7 GiB unified memory (retained for schema/mock tests) |
 | LiquidAI/d1-3B | `models/d1-3b` | `32,768`-token decision sidecar checkpoint |
@@ -212,6 +213,11 @@ Each slot reserves the full 262,144-token text context.
 cargo build --release -p qwen35-spark
 ./target/release/qwen35-spark serve --nvfp4 --host 127.0.0.1 --port 8002 --max-slots 4
 ```
+
+Add `--dflash2` to enable speculative greedy decoding when one request occupies
+the worker. Link the existing NVIDIA Sync draft snapshot at
+`models/qwen38-dflash2`. Overlapping requests use the packed decoder and can
+share completed prompt prefixes. The selected mode is reported by `/health`.
 
 For real inference on DGX Spark GB10 with `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf`:
 

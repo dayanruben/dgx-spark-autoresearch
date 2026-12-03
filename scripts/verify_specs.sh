@@ -123,5 +123,6 @@ check_expected_fail "Qwen35MtpStaleSyncBug"          specs/Qwen35MtpSchedulerBro
 check_expected_fail "Qwen35MtpRollbackBug"           specs/Qwen35MtpSchedulerBrokenRollback.cfg specs/Qwen35MtpScheduler.tla    12 invariant
 
 check_expected_fail "Qwen38ForeignPrefix"           specs/Qwen38SchedulerBrokenPrefix.cfg specs/Qwen38Scheduler.tla 12 invariant
+check_expected_fail "Qwen38DraftOverflow"           specs/Qwen38SchedulerBrokenDraft.cfg specs/Qwen38Scheduler.tla 12 invariant
 
 echo "=== All 25 specs (18 modules + 7 liveness) + 30 mutation checks verified ==="

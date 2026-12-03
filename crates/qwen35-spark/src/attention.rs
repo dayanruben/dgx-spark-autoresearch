@@ -400,6 +400,10 @@ impl<'batch> AttentionChunk<'batch> {
         self.slot
     }
 
+    pub(crate) const fn prefix(&self) -> usize {
+        self.prefix
+    }
+
     pub(crate) fn validate_arena(
         &self,
         rows: usize,

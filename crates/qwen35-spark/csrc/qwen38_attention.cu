@@ -495,6 +495,209 @@ __global__ void attention_tile_kernel(const BF* __restrict__ q,
     }
 }
 
+namespace draft {
+constexpr int WIDTH = 128;
+constexpr int QUERY_HEADS = 32;
+constexpr int KV_HEADS = 8;
+constexpr int ROWS = 9;
+constexpr int MAX_SPLITS = 6;  // One sequence, 48 SMs and eight KV heads.
+constexpr int TILE_GROUP = 4;
+constexpr int PARTIAL = WIDTH + 2;
+constexpr float MASKED = -1.0e5f;
+
+__device__ __forceinline__ int split_count(int sequence) {
+    return min(MAX_SPLITS, (sequence + TILE_GROUP * TILE - 1) / (TILE_GROUP * TILE));
+}
+
+// The drafter uses full-width heads and a bounded ring. The two 32-token
+// value paths round their normalized partials independently, matching XQA.
+__global__ void attend(const BF* __restrict__ queries, const uint8_t* __restrict__ cache,
+    const int* position, BF* __restrict__ output, float* __restrict__ partials) {
+    constexpr int width = WIDTH, heads = QUERY_HEADS / KV_HEADS, ring = 4096, window = 2048;
+    constexpr int grains_per_token = width / sizeof(uint4);
+    constexpr float scale = 0.08838834764831844f;
+    const int row = blockIdx.y, kv_head = blockIdx.x;
+    const int t = threadIdx.x, warp = t / WARP, lane = t % WARP;
+    const int group = lane / 4, p = (lane & 3) * 2;
+    const int prefix = *position;
+    const int end = prefix + ROWS;
+    const int splits = split_count(end), split = blockIdx.z;
+    if (split >= splits) return;
+    const int first = max(0, prefix + row - (window - 1));
+    // XQA assigns 32 query heads per CTA, covering eight adjacent token rows.
+    const int cta_first = max(0, prefix + row / 8 * 8 - (window - 1));
+    const int tile_start = (cta_first / (TILE_GROUP * TILE) + split) * TILE_GROUP;
+    const int q_index = row * QUERY_HEADS + kv_head * heads;
+    const size_t qoff = static_cast<size_t>(q_index) * width;
+    __shared__ __align__(16) uint8_t keys[TILE][width + 16], values[TILE][width + 16];
+    __shared__ __align__(16) BF q[8][width + 8];
+    __shared__ float scores[heads][TILE];
+    __shared__ BF probability[heads][TILE];
+    __shared__ float running_max[heads], hints[4][heads], alpha[heads], beta[heads];
+    const auto* qrow = queries + qoff;
+    for (int unit = t; unit < 8 * 2 * grains_per_token; unit += THREADS) {
+        const int head = unit / (2 * grains_per_token);
+        const int dim = (unit % (2 * grains_per_token)) * 8;
+        copy_grain(q[head] + dim, qrow + min(head, heads - 1) * width + dim, head < heads ? 16 : 0);
+    }
+    if (t < heads) running_max[t] = MASKED;
+    if (t < 4 * heads) hints[t / heads][t % heads] = MASKED;
+    asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    float accum[2][4][4]{};
+    float total = 0.0f;
+    for (int tile = tile_start; tile * TILE < end;
+         tile += tile % TILE_GROUP == TILE_GROUP - 1 ? (splits - 1) * TILE_GROUP + 1 : 1) {
+        const int begin = tile * TILE;
+        const int valid_from = max(0, first - begin);
+        const int count = min(TILE, end - begin);
+        if (valid_from >= count) continue;
+        const int padded = (count + 15) & ~15;
+        for (int unit = t; unit < padded * grains_per_token; unit += THREADS) {
+            const int token = unit / grains_per_token;
+            const int dim = (unit % grains_per_token) * sizeof(uint4);
+            const int pos = (begin + token) & (ring - 1);
+            const auto* src = cache + (kv_head * ring + pos) * (2 * width) + dim;
+            const int bytes = token >= valid_from && token < count ? 16 : 0;
+            copy_grain(keys[token] + dim, src, bytes);
+            copy_grain(values[token] + dim, src + width, bytes);
+        }
+        asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+
+        const int first_token = warp * 16;
+        if (first_token < count) {
+            const int token = first_token + group;
+            float a[4]{}, b[4]{};
+#pragma unroll 4
+            for (int d = 0; d < width; d += 16) {
+                const auto qr = load_matrix_pair(q[lane & 7] + d + (lane & 8), false);
+                const auto* k0 = reinterpret_cast<const uint16_t*>(keys[token] + d + p);
+                const auto* k1 = reinterpret_cast<const uint16_t*>(keys[token + 8] + d + p);
+                mma(a, qr.x, qr.y, bf16_pair_from_fp8(k0[0]), bf16_pair_from_fp8(k0[4]));
+                mma(b, qr.x, qr.y, bf16_pair_from_fp8(k1[0]), bf16_pair_from_fp8(k1[4]));
+            }
+            if (group < heads) {
+                scores[group][first_token + p] = a[0] * scale;
+                scores[group][first_token + p + 1] = a[1] * scale;
+                scores[group][first_token + p + 8] = b[0] * scale;
+                scores[group][first_token + p + 9] = b[1] * scale;
+            }
+        }
+        __syncthreads();
+
+        const int head = t / 16, c = t % 16;
+        if (head < heads) {
+            float peak = hints[tile % 4][head];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int token = c + i * 16;
+                if (token >= valid_from && token < count) peak = fmaxf(peak, scores[head][token]);
+            }
+#pragma unroll
+            for (int d = 8; d > 0; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffu << (t & 16), peak, d));
+            if (c == 0) {
+                const float combined = fmaxf(running_max[head], peak);
+                alpha[head] = __expf(running_max[head] - combined);
+                beta[head] = __expf(peak - combined);
+                if (peak != running_max[head]) hints[tile % 4][head] = combined;
+                running_max[head] = combined;
+            }
+            const float scaled_peak = peak * LOG2E;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int token = c + i * 16;
+                probability[head][token] = token >= valid_from && token < count
+                    ? bf(exp2f(fmaf(scores[head][token], LOG2E, -scaled_peak))) : bf(0.0f);
+            }
+        }
+        __syncthreads();
+
+        const float rescale = group < heads ? alpha[group] : 0.0f;
+        const float weight = group < heads ? beta[group] : 1.0f;
+        const uint32_t w = __bfloat16_as_ushort(bf(weight));
+        const uint32_t weight_pair = w | (w << 16);
+        float denominator[4]{};
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                accum[half][i][0] *= rescale;
+                accum[half][i][1] *= rescale;
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < TILE; k += 16) {
+            uint32_t a0 = group < heads ? pair(probability[group] + k + p) : 0;
+            uint32_t a1 = group < heads ? pair(probability[group] + k + p + 8) : 0;
+            mma(denominator, a0, a1, 0x3f803f80u, 0x3f803f80u);
+            if (k >= count) continue;
+            if (weight != 1.0f) {
+                asm("mul.bf16x2 %0, %0, %2; mul.bf16x2 %1, %1, %2;"
+                    : "+r"(a0), "+r"(a1) : "r"(weight_pair));
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int d = warp * 32 + i * 16;
+                const auto v = load_matrix_pair(values[k + (lane & 15)] + d, true);
+                const auto e0 = bf16_pair_from_fp8(static_cast<uint16_t>(__byte_perm(v.x, 0, 0x4420)));
+                const auto e1 = bf16_pair_from_fp8(static_cast<uint16_t>(__byte_perm(v.y, 0, 0x4420)));
+                const auto o0 = bf16_pair_from_fp8(static_cast<uint16_t>(__byte_perm(v.x, 0, 0x4431)));
+                const auto o1 = bf16_pair_from_fp8(static_cast<uint16_t>(__byte_perm(v.y, 0, 0x4431)));
+                mma(accum[k / 32][2 * i], a0, a1, e0, e1);
+                mma(accum[k / 32][2 * i + 1], a0, a1, o0, o1);
+            }
+        }
+        const float tile_sum = __shfl_sync(0xffffffffu, denominator[0], 0, 4);
+        total = total * rescale + tile_sum * weight;
+        __syncthreads();
+    }
+
+    if (group < heads) {
+        const float inv = total > 0.0f ? __frcp_rn(total) : 0.0f;
+        auto* out = output + qoff + group * width;
+        auto* partial = partials + ((q_index + group) * MAX_SPLITS + split) * PARTIAL;
+        if (splits > 1 && warp == 0 && p == 0) {
+            partial[width] = running_max[group];
+            partial[width + 1] = total;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = warp * 32 + (i / 2) * 16 + 2 * p + (i % 2);
+            const BF lo = __hadd(bf(accum[0][i][0] * inv), bf(accum[1][i][0] * inv));
+            const BF hi = __hadd(bf(accum[0][i][1] * inv), bf(accum[1][i][1] * inv));
+            if (splits > 1) {
+                partial[d] = as_float(lo);
+                partial[d + 2] = as_float(hi);
+            } else {
+                out[d] = lo;
+                out[d + 2] = hi;
+            }
+        }
+    }
+}
+
+__global__ void combine(const float* __restrict__ partials, const int* position,
+    BF* __restrict__ output) {
+    const int splits = split_count(*position + ROWS);
+    if (splits <= 1) return;
+    const int d = threadIdx.x;
+    const auto* parts = partials + blockIdx.x * MAX_SPLITS * PARTIAL;
+    float max_score = MASKED;
+    for (int i = 0; i < splits; ++i) max_score = fmaxf(max_score, parts[i * PARTIAL + WIDTH]);
+    float total[2]{}, sums[2]{};
+    for (int i = 0; i < splits; ++i) {
+        const auto* part = parts + i * PARTIAL;
+        const float weight = part[WIDTH + 1] * __expf(part[WIDTH] - max_score);
+        total[i % 2] += weight;
+        sums[i % 2] = __fadd_rn(sums[i % 2], __fmul_rn(part[d], weight));
+    }
+    const float inv = __frcp_rn(total[0] + total[1]);
+    output[blockIdx.x * WIDTH + d] = __hadd(bf(sums[0] * inv), bf(sums[1] * inv));
+}
+}  // namespace draft
+
 __global__ void join_splits(const float* __restrict__ partials, int splits,
                             const BF* __restrict__ gate, BF* __restrict__ output,
                             BF* __restrict__ debug_out) {
@@ -579,6 +782,18 @@ __global__ void match_reference_rope_rounding(BF* table, int positions) {
 }
 
 }  // namespace
+
+extern "C" int qwen38_dflash2_attend(const void* query, const uint8_t* cache, const int* position,
+    void* output, float* partials, void* stream) {
+    const auto s = static_cast<cudaStream_t>(stream);
+    draft::attend<<<dim3(draft::KV_HEADS, draft::ROWS, draft::MAX_SPLITS), THREADS, 0, s>>>(
+        static_cast<const BF*>(query), cache, position, static_cast<BF*>(output), partials);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    draft::combine<<<draft::ROWS * draft::QUERY_HEADS, draft::WIDTH, 0, s>>>(
+        partials, position, static_cast<BF*>(output));
+    return cudaGetLastError();
+}
 
 extern "C" int qwen38_prepare_attention(const void* qkv, const void* q_weight, const void* k_weight,
                                  const void* cos_sin, const int32_t* pages, int page_stride,

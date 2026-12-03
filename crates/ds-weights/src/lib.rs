@@ -201,12 +201,26 @@ impl SafetensorsStore {
         let model_dir = model_dir.as_ref().to_path_buf();
         let index = ds_config::SafetensorsIndex::load_from_dir(&model_dir)?;
         let shard_files = index.shard_files();
+        Self::open_shards(model_dir, &shard_files, hot_experts_per_layer)
+    }
 
+    /// Open a checkpoint stored in a single `model.safetensors` file.
+    /// # Errors
+    /// Returns an error if the file cannot be mapped or its tensor header is invalid.
+    pub fn open_single_file(model_dir: impl AsRef<Path>) -> Result<Self> {
+        Self::open_shards(model_dir.as_ref().to_path_buf(), &["model.safetensors"], 0)
+    }
+
+    fn open_shards(
+        model_dir: PathBuf,
+        shard_files: &[impl AsRef<Path> + Sync],
+        hot_experts_per_layer: usize,
+    ) -> Result<Self> {
         let parsed: Result<Vec<ParsedShard>> = shard_files
             .par_iter()
             .enumerate()
             .map(|(shard_idx, fname)| {
-                let path = model_dir.join(fname);
+                let path = model_dir.join(fname.as_ref());
                 let file = File::open(&path)
                     .with_context(|| format!("open shard {}", path.display()))?;
                 // SAFETY: Safetensors checkpoint files are immutable on disk.
