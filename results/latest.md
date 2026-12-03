@@ -1,5 +1,182 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Draft shortlist, FP8 split work, and shared KV reads
+
+The control was signed revision `56692f3` on the fixed GB10 with
+NVIDIA Qwen `dbb8f445`, DFlash2 `50307d4c`, full 262,144-token
+capacity per slot, and E4M3 target KV. The candidate capture
+expanded the DFlash2 shortlist from 16 to 64 using the existing
+BF16 score inputs. Across 715 anchors, all original 16 candidates
+and all predecessor-conditioned score values in the original
+16-by-16 tables matched bit for bit. Native serial verification
+also reproduced all recorded target tokens.
+
+At 13 tree nodes and tree temperature 1.5, the width-16 replay took
+20 rounds on the first cold coding turn, 51 across three training
+turns, and 119 across six held-out turns. Widths 24, 32, and 48
+took 21, 52, and 118 rounds. Width 64 took 21, 52, and 119. Using
+32 or 64 candidates at the first two depths and 16 afterward took
+20, 51, and 118 rounds. The correct first token was already present
+in the top 16 at all 95 positions on the first cold coding turn.
+Thirty additional replays varied tree temperature and multiplied
+the score by a factor of 0.70 to 1.30 at each depth. None lowered
+the first cold turn below 20 rounds. Selection on the three training
+turns retained the original temperature and per-depth weighting.
+
+The ordered FP8 trial assigned two, four, or eight warps to
+independent 128-product groups and accumulated their scaled FP32
+partials in the current order. The synthetic operator matched
+10,106,880 BF16 outputs across 30 cases and three variants. Four
+warps cut median operator time by 15.6–18.7% on the 5,120-by-6,144
+output projection for 9, 13, and 16 rows. Gains varied on the
+other two projection shapes. The four-warp two-tile kernel used
+48 registers per thread and 4 KiB of shared memory with zero
+spills. Active-warp, stall, and bandwidth counters were unavailable.
+
+Dispatching four warps specifically for that projection matched
+18,872,320 real-weight BF16 verification logits. Each graph had
+12 paired repetitions at each combination of prefix and row count.
+
+| Prefix tokens | Rows | Current graph median | Four-warp graph median |
+| ---: | ---: | ---: | ---: |
+| 9,122 | 9 | 85.749 ms | 85.382 ms |
+| 9,122 | 13 | 87.604 ms | 87.398 ms |
+| 9,122 | 16 | 88.605 ms | 88.573 ms |
+| 18,207 | 9 | 88.053 ms | 87.577 ms |
+| 18,207 | 13 | 90.223 ms | 90.027 ms |
+| 18,207 | 16 | 91.314 ms | 91.231 ms |
+
+The largest full target graph gain was 0.54%. The projection
+dispatch stayed in the experiment.
+
+The real-weight prefix probe used four requests with different
+suffix lengths in a single packed 36-row one-fork verifier. It
+compared four private copies with a shared read mapping introduced
+after the exact E4M3 prefix copy. Branch writes and commits used
+private pages. All 17,879,040 verification logits and 1,986,560
+continuation logits matched bit for bit, including after a primary
+commit, a fork commit, or zero accepted rows. The longer prompt
+repeated the same coding token sequence to exercise the longer KV
+working set. Each timing is the median of 12 paired graph replays.
+
+| Shared prefix tokens | Private copies | Shared read mapping | Lower graph time |
+| ---: | ---: | ---: | ---: |
+| 9,088 | 104.517 ms | 103.019 ms | 1.43% |
+| 18,112 | 119.458 ms | 117.742 ms | 1.44% |
+
+The HTTP prototype kept a separate verification page table and
+extended each alias only across contiguous byte copies from the
+same physical source. It restored private mappings before slot
+reassignment could overwrite either copy. The same release binary
+ran twice with each setting in opposite orders. Each run used six
+resident slots, three turns per client, seed 42, temperature zero,
+and a 96-token cap. All 144 native request and completion records
+matched the signed control across the two input lengths. On the
+short replay, the alias runs applied 80 mapping updates and 11
+invalidations. On the long replay they applied 144 updates and
+six invalidations. Values are the means of the per-run metrics.
+
+| Initial input tokens | Clients | Control / alias aggregate tok/s | Control / alias cold decode tok/s per stream | Control / alias cold SSE-gap p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 4 | 66.61 / 66.48 | 30.87 / 30.67 | 137.35 / 139.68 ms |
+| 9,122 | 8 | 90.50 / 91.30 | 23.75 / 23.58 | 159.07 / 216.26 ms |
+| 18,207 | 4 | 46.79 / 47.45 | 25.78 / 26.60 | 153.52 / 151.76 ms |
+| 18,207 | 8 | 67.57 / 67.47 | 21.43 / 21.58 | 182.44 / 178.47 ms |
+
+The eight-client short cold SSE-gap p95 increased in both replay
+orders. The alias-only change stayed in the experiment. The four
+short HTTP receipts are `cycle-20261203-143248.json`,
+`cycle-20261203-143336.json`, `cycle-20261203-143423.json`, and
+`cycle-20261203-143510.json`. The long HTTP receipts are
+`cycle-20261203-143608.json`, `cycle-20261203-143707.json`,
+`cycle-20261203-143807.json`, and `cycle-20261203-143906.json`.
+Both matrices and the replay data are in `shortlist-study/http/`.
+
+### Interleaved attention blocks
+
+The CUDA probe grouped the attention blocks for four requests by
+split and query pair. Each request kept its original 12 splits,
+E4M3 bytes, and BF16 reduction order. Four synthetic layers
+exercised distinct KV allocations. All 10,616,832 gated and
+ungated BF16 words matched across the three trial variants. The
+interleaved kernels used 80 to 90 registers per thread and about
+47.2 KiB of shared memory without spills. Times below are paired
+CUDA graph medians per layer across all four requests.
+
+| Shared prefix tokens | Query rows per request | Sequential private | Sequential shared | Interleaved private | Interleaved shared |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 9,088 | 7 | 482.47 µs | 416.14 µs | 512.08 µs | 362.17 µs |
+| 9,088 | 2 | 415.92 µs | 234.24 µs | 404.78 µs | 121.44 µs |
+| 18,112 | 7 | 950.48 µs | 945.26 µs | 1,052.48 µs | 671.31 µs |
+| 18,112 | 2 | 774.73 µs | 761.31 µs | 780.79 µs | 246.67 µs |
+
+The interleaved attention build and operator receipts are
+`cycle-20261203-144014.json` and `cycle-20261203-144019.json`.
+
+The full real-weight verifier used the same packing and arm order
+as the copied-KV probe. It compared the current private sequential
+path with the interleaved shared path. All 17,879,040 verification
+logits and 1,986,560 continuation logits matched. The interleaved
+path was faster in all 12 paired replays at each length.
+
+| Shared prefix tokens | Private sequential verifier | Shared interleaved verifier | Lower graph time |
+| ---: | ---: | ---: | ---: |
+| 9,088 | 104.923 ms | 102.445 ms | 2.36% |
+| 18,112 | 119.611 ms | 109.941 ms | 8.08% |
+
+The full verifier receipt is `cycle-20261203-144319.json`.
+
+The grouped HTTP trial used the interleaved graph when a majority
+of ready requests shared physical KV pages covering at least half
+of the shortest active prefix. It used the private verifier for
+other batches. Both arms ran from the same binary with six
+full-context slots, three turns per client, a 96-token cap, and
+greedy decoding. All 39 short requests and their completions
+matched the signed control. No one-client batch used the
+interleaved path.
+
+| Initial input tokens | Clients | Control / interleaved aggregate tok/s | Control / interleaved cold decode tok/s per stream | Control / interleaved cold SSE-gap p95 | Control / interleaved warm SSE-gap p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 21.38 / 21.85 | 40.05 / 40.31 | 108.13 / 107.56 ms | 112.57 / 107.17 ms |
+| 9,122 | 4 | 66.44 / 67.23 | 30.09 / 30.60 | 137.87 / 143.02 ms | 138.52 / 138.32 ms |
+| 9,122 | 8 | 89.83 / 93.19 | 23.54 / 24.80 | 166.48 / 156.99 ms | 177.75 / 223.43 ms |
+| 18,207 | 1 | 15.62 / 15.72 | 38.40 / 38.46 | 111.77 / 111.56 ms | 111.61 / 111.51 ms |
+| 18,207 | 4 | 47.36 / 48.87 | 26.70 / 28.30 | 153.26 / 143.98 ms | 152.83 / 143.19 ms |
+| 18,207 | 8 | 67.91 / 70.38 | 21.35 / 22.49 | 180.24 / 168.78 ms | 253.76 / 277.88 ms |
+
+The long rows average two opposite-order pairs. All 78 additional
+long requests and completions matched the signed control. Four
+and eight clients both improved long aggregate throughput and
+cold decode rate in each replay order. At eight clients, warm
+SSE-gap p95 went from 258.13 to 319.16 ms in the first long pair
+and from 249.39 to 236.61 ms in the second. The rollout stayed
+experimental because of the short and long eight-client warm tail.
+
+Pinned vLLM reached 19.92 and 29.72 aggregate tok/s at four and
+eight long-context clients. It still led the short one-client and
+four-client cold decode at 44.20 and 34.88 tok/s per stream, and
+the long one-client cold decode at 43.05 tok/s.
+
+The grouped server build receipt is `cycle-20261203-144527.json`.
+Short HTTP receipts are `cycle-20261203-144556.json` and
+`cycle-20261203-144653.json`. Rex disconnected during the first
+long candidate run. The fresh-server repeat and its reverse-order
+pair produced `cycle-20261203-144752.json`,
+`cycle-20261203-145147.json`, `cycle-20261203-145259.json`, and
+`cycle-20261203-145411.json`. The HTTP trials also verified the
+Responses lifecycle and function-call smoke workload. The patch,
+raw metrics, and comparison matrices are in `shortlist-study/http/`.
+
+Raw captures and replay outputs are in
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/`.
+The shortlist receipts are `cycle-20261203-141522.json`,
+`cycle-20261203-141629.json`, `cycle-20261203-141655.json`, and
+`cycles/results/cycle-20261203-141827.json`. The depth-weight
+replay receipt is `cycles/results/cycle-20261203-143530.json`. The ordered FP8
+operator and real-weight receipts are `cycle-20261203-142115.json`
+and `cycle-20261203-142832.json`. The shared prefix graph receipt is
+`cycle-20261203-142738.json`.
+
 ## 2026-12-03 Projection layout and wider verification tree
 
 The Spark control was signed revision `56692f3` with six slots of
