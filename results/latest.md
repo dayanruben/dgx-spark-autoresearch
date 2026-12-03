@@ -1,5 +1,105 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Batched Qwen recurrent state commits
+
+After DFlash2 verification, one CUDA launch commits the accepted
+Gated DeltaNet updates for all 48 recurrent layers and ready requests.
+Each accepted path applies the same FP32 updates in token order and
+restores its final BF16 convolution history. A canceled request contributes
+no path. The separate attention-cache commit still follows the chosen
+branch.
+
+The control was signed `f146e58`. The fixed GB10 used NVIDIA Sync target
+`dbb8f445`, DFlash2 draft `50307d4c`, E4M3 KV, and four slots with
+262,144 positions each. Each client ran three turns, starting with a
+9,122-token prompt, with temperature zero, seed 42, and a 96-token output cap.
+The two uninstrumented HTTP pairs ran in opposite orders. Each pair
+matched all 15 native requests and completions. The vLLM and llama.cpp runs used
+the same request records. The external engines generated different outputs.
+
+| Requests per graph | Control / signed recurrent launches | Control / signed median state commit |
+| ---: | ---: | ---: |
+| 1 | 48 / 1 | 1.66 / 1.40 ms |
+| 4 | 192 / 1 | 7.10 / 5.73 ms |
+
+The Nsight measurement spans the first recurrent kernel through the last
+recurrent or attention branch commit. The one-request medians each cover 68
+graphs. The four-request medians cover 19 control and 22 signed graphs.
+The batched kernel uses 40 registers per thread, up from 38, with zero
+local memory reported in the trace. Active-warp, stall, and measured memory
+bandwidth counters remain unavailable at the Spark's profiling access level.
+
+| Clients | Control / trial aggregate tok/s | Control / trial cold decode tok/s per stream | Control / trial cold SSE-gap p95 |
+| ---: | ---: | ---: | ---: |
+| 1 | 21.61 / 21.64 | 39.76 / 39.83 | 108.85 / 108.74 ms |
+| 4 | 65.35 / 65.62 | 30.10 / 29.62 | 140.45 / 139.44 ms |
+
+The clean signed revision `e344251` passed strict Clippy, 26 Rust unit
+tests, 25 formal checks, and 31 expected mutations. The mixed four-slot
+test exercised reordered slots, a canceled slot, a full primary path,
+and one- and two-token branch commits. All 8,939,520 verifier logits and
+993,280 continuation logits matched independent execution. The 9,122-
+and 12,279-token coding fixtures each matched all 96 serial output tokens.
+The longer fixture crossed the CUDA attention overlap cutoff. The HTTP
+smoke tests exercised streaming and non-streaming Responses, function
+calls, and over-context rejection.
+
+The signed replays matched all 78 native requests and completions across
+the two prompt lengths. The long vLLM comparison used its warmed replay.
+
+| Initial tokens | Clients | Control / signed / pinned vLLM aggregate tok/s | Signed / pinned vLLM cold decode tok/s per stream |
+| ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 21.51 / 21.62 / 14.30 | 39.84 / 44.20 |
+| 9,122 | 4 | 64.23 / 66.39 / 27.67 | 29.20 / 34.88 |
+| 9,122 | 8 | 76.31 / 79.62 / 29.78 | 28.92 / 14.78 |
+| 18,207 | 1 | 15.51 / 15.68 / 10.81 | 38.12 / 43.05 |
+| 18,207 | 4 | 46.08 / 47.05 / 19.92 | 25.41 / 24.65 |
+| 18,207 | 8 | 58.93 / 60.03 / 29.72 | 26.81 / 14.40 |
+
+One-client warm decode on the shorter replay was 27.63 tok/s natively,
+31.04 with pinned vLLM, and 28.98 with pinned llama.cpp. On the
+eight-client long replay, warm time to first token was 3.88 s natively
+and 1.44 s in warmed vLLM. The full-context quality check remains open.
+Full metrics and request matching are in `verified-e344251/signed-matrix.json`.
+The real-weight fork receipt is `cycle-20261203-112522.json`, and the
+signed HTTP receipts are `cycle-20261203-112709.json` and
+`cycle-20261203-112807.json`. The signed Nsight receipt is
+`cycle-20261203-112923.json`.
+
+### Projection and proposal trials
+
+| Kernel trial | One-request graph | Four-request graph |
+| --- | ---: | ---: |
+| Signed control | 104.88 ms | 127.27 ms |
+| Warp-local staged narrow projections | 103.87 ms | 128.53 ms |
+| Streaming cache priority | 103.55 ms | 135.41 ms |
+| Direct projection across 36 rows | 104.64 ms | 133.36 ms |
+| Reuse-sensitive cache priority | 104.39 ms | 128.48 ms |
+
+All four trials matched the 15 native HTTP completions for the instrumented
+replays. The streaming hint increased four-request FP8 projection time
+from 33.87 to 41.86 ms. Prioritizing reads of the FP8 tiles shared by two
+row groups brought it to 35.09 ms. The staged single-request kernel used
+up to 80 registers per thread and zero local memory, and yielded 21.41
+aggregate tok/s against 21.43 in the traced control. The signed build keeps
+the earlier projection kernels.
+
+Safetensors headers account for 21.60 GB of FP8, NVFP4 with scales, and
+BF16 projection weights referenced by one speculative graph. This count
+includes the vocabulary head in both the draft and target passes. Reading
+that volume at the Spark's rated 273 GB/s would take 79.13 ms, before
+considering cache hits, repeated loads, or other traffic. [NVIDIA DGX Spark hardware guide](https://docs.nvidia.com/dgx/dgx-spark/hardware.html).
+
+Offline replay tested 120 score calibrations against three coding trajectories.
+The best tuning setting used 56 verification rounds and 136 on six held-out
+trajectories, compared with 57 and 137 for the signed fork. Keeping all eight
+draft positions and widening the verifier to four alternate positions used
+56 and 127 rounds, with the cold tuning trajectory unchanged at 22 rounds.
+That wider policy has only offline results.
+
+The raw traces, checkpoint weight counts, HTTP comparisons, and
+bounded receipts are under `results/autoresearch-qwen38-weight-streaming-20261203/`.
+
 ## 2026-12-03 Prompt checkpoints for queued Qwen requests
 
 The server can import a checkpoint from a sibling slot when the

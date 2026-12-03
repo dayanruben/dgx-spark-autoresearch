@@ -12,6 +12,9 @@ model quality, or serving functionality.
 
 ## Measured performance on DGX Spark
 
+The [recurrent commit results](results/latest.md#2026-12-03-batched-qwen-recurrent-state-commits)
+measure post-verification CUDA launches and matched native, vLLM, and
+llama.cpp coding replays on the pinned NVIDIA Sync checkpoint.
 The [queued-checkpoint results](results/latest.md#2026-12-03-prompt-checkpoints-for-queued-qwen-requests)
 measure shared prompt reuse and warm latency under an eight-client queue.
 The [draft-cache projection results](results/latest.md#2026-12-03-concurrent-dflash2-context-projections)
