@@ -1,5 +1,117 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Concurrent DFlash2 context projections
+
+The draft-cache commit keeps each request's BF16 context-in GEMM at
+its original row count and runs the independent projections on separate
+streams with dedicated 32 MiB cuBLAS workspaces. One row-wise
+normalization and one context-KV GEMM cover the packed outputs. Each
+slot then writes its accepted chronological rows to its own E4M3
+ring. The path requires the validated cuBLAS and cuBLASLt 13.1.1.3
+builds and enough unified memory for the extra workspaces. Single
+updates use the existing projection path.
+[NVIDIA cuBLAS reproducibility](https://docs.nvidia.com/cuda/archive/13.1.2/pdf/CUBLAS_Library.pdf#page=18)
+
+The operator trial used the installed DFlash2 checkpoint's actual
+BF16 projection weights and three seeded activation fixtures. The
+following medians used four seven-row inputs and interleaved warm
+CUDA graph replays on the fixed GB10.
+
+| Draft projection | Independent | Retained strategy |
+| --- | ---: | ---: |
+| Context-in | 4.46 ms | 3.75 ms with independent streams |
+| Context-KV | 1.76 ms | 0.46 ms with one packed GEMM |
+
+The parallel context-in calls matched all 3,732,480 BF16 outputs
+from the independent control. A wider context-in GEMM differed in
+22,148 values. Strided batching had similar time to the control.
+The retained context-KV path matched 115,752,960 BF16 values across
+2,124 mixed-row cases, with 2 to 9 rows per input. A packed comparison
+with single-row inputs produced 806 differing values. The real-weight
+four-slot test matched all 167,772,160 E4M3 cache bytes, including
+partial acceptance and updates across the ring wrap.
+
+The paired HTTP trial kept four physical slots at 262,144 positions,
+E4M3 KV and the same NVIDIA Sync checkpoint and DFlash2 draft. It
+matched all 78 requests and completions from signed control
+`9622a20`. The replays used three turns, greedy decoding and a
+96-token output cap.
+
+| Initial prompt | Clients | Control / trial aggregate tok/s | Control / trial cold decode tok/s per stream | Control / trial cold SSE-gap p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 21.69 / 21.84 | 40.02 / 40.16 | 108.10 / 107.82 ms |
+| 9,122 | 4 | 65.93 / 66.42 | 29.06 / 29.22 | 141.45 / 139.74 ms |
+| 9,122 | 8 | 70.75 / 74.39 | 27.84 / 28.47 | 141.45 / 139.70 ms |
+| 18,207 | 1 | 15.69 / 15.64 | 38.23 / 38.15 | 112.25 / 112.32 ms |
+| 18,207 | 4 | 46.90 / 47.50 | 25.13 / 26.61 | 157.19 / 156.02 ms |
+| 18,207 | 8 | 41.26 / 39.37 | 23.94 / 17.94 | 156.07 / 155.60 ms |
+
+The eight-client long replay ran twice more in opposite orders. The
+trial reached 48.59 and 44.18 tok/s against 41.48 and 39.30. Across
+all three runs, the means were 44.05 and 40.68 tok/s respectively.
+The two repeats matched all 48 completions. The four physical
+slots yielded different queue order and prefix reuse across runs.
+In the first trial, four cold requests reused 18,112 tokens against
+seven in its control. In both repeats, seven trial requests reused
+that prefix against four in each control. The measured eight-client
+gain includes the cache variation.
+
+The operator receipts and trial evidence are under
+`results/autoresearch-qwen38-draft-projection-20261203/`. The
+operator timing receipt is `cycle-20261203-094701.json`, and the
+mixed-row parity receipt is `cycle-20261203-095103.json`.
+The four-slot ring receipt is `trial/cycle-20261203-095653.json`.
+The long-context comparisons, raw completion digests and cache
+counts are in `comparison.json`, `control/` and `trial/`.
+
+The clean signed `fa71cde` build used the control's Cargo.lock.
+It passed strict Clippy, 26 Rust tests, 25 formal configurations,
+31 expected mutation checks, the four-slot E4M3 ring test and all 96
+serial tokens on the 12,279-token cutoff fixture. The HTTP smoke
+covered streaming and non-streaming Responses and function calls.
+The signed replay matched all 78 native requests and completions.
+
+| Initial prompt | Clients | Signed aggregate tok/s | Signed cold decode tok/s per stream | Signed warm TTFT |
+| ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 21.67 | 39.93 | 127 ms |
+| 9,122 | 4 | 67.29 | 29.90 | 309 ms |
+| 9,122 | 8 | 68.55 | 28.05 | 3.76 s |
+| 18,207 | 1 | 15.66 | 38.20 | 152 ms |
+| 18,207 | 4 | 47.37 | 27.18 | 293 ms |
+| 18,207 | 8 | 45.16 | 19.16 | 6.89 s |
+
+The four-client long cold event-gap p95 went from 157.19 to 154.77 ms.
+The signed eight-client long replay increased aggregate throughput
+from 41.26 to 45.16 tok/s. Its median cold decode fell from 23.94 to
+19.16 tok/s per stream.
+
+The signed eight-client standard run was repeated twice with the
+measurement order reversed. The three signed runs averaged 69.85
+tok/s, compared with 69.90 for the three controls. Signed throughput
+ranged from 67.52 to 73.47 tok/s. Between four and eleven of sixteen
+warm turns reused at least 9,088 prompt tokens. All 48 repeat
+completions matched the signed control. The repeat receipts are
+`control/cycle-20261203-101547.json`,
+`verified-fa71cde/cycle-20261203-101625.json`,
+`verified-fa71cde/cycle-20261203-101700.json` and
+`control/cycle-20261203-101738.json`.
+
+Requests also matched the existing pinned vLLM replays. At 18,207
+tokens and four clients, native reached 47.37 aggregate tok/s and
+27.18 cold decode tok/s per stream, compared with warmed vLLM at
+19.92 and 24.65. vLLM still leads single-client cold decode at both
+lengths, four-client cold decode at 9,122 tokens and eight-client
+warm time to first token at 18,207 tokens. Full-context generation
+quality remains open.
+
+The signed binary digest, dependency-lock digest and test receipts
+are in `results/autoresearch-qwen38-draft-projection-20261203/verified-fa71cde/`.
+The formal, Clippy, Rust, ring and cutoff receipts begin at
+`cycle-20261203-101111.json` and end at `cycle-20261203-101203.json`.
+The primary HTTP receipts are `cycle-20261203-101232.json` and
+`cycle-20261203-101333.json`. The bounded locked build confirmation
+is `cycle-20261203-101546.json`.
+
 ## 2026-12-03 Paired verification for long Qwen contexts
 
 The signed `2beed97` control took 104.49 ms per speculative graph
