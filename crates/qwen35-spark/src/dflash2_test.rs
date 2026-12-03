@@ -396,6 +396,70 @@ fn capture_draft(target: &Qwen38Decode, run: impl FnOnce() -> Result<()>) -> Res
     Ok(graph)
 }
 
+#[test]
+#[ignore = "requires idle GB10 and the pinned DFlash2 weights and cuBLAS builds"]
+fn packed_context_commit_matches_independent_rings() -> Result<()> {
+    std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
+    let updates = [
+        DFlash2ContextUpdate { slot: 3, position: RING - 4, rows: 7, accepted: 6 },
+        DFlash2ContextUpdate { slot: 0, position: RING + 17, rows: 2, accepted: 2 },
+        DFlash2ContextUpdate { slot: 2, position: RING - 1, rows: 8, accepted: 4 },
+        DFlash2ContextUpdate { slot: 1, position: 302, rows: 5, accepted: 1 },
+    ];
+    let rows = updates.iter().map(|update| update.rows).sum::<usize>();
+    let target = Qwen38Decode::load(1, 2, 16)?;
+    let stream = target.stream();
+    let mut draft = DFlash2Draft::load_with_requests(&target, rows, updates.len())?;
+    ensure!(draft.can_batch_contexts(), "pinned DFlash2 context batch is unavailable");
+    let mut independent = (0..updates.len()).map(|_| draft.context()).collect::<Result<Vec<_>>>()?;
+    let mut packed = (0..updates.len()).map(|_| draft.context()).collect::<Result<Vec<_>>>()?;
+    for update in &updates {
+        for contexts in [&mut independent, &mut packed] {
+            let context = &mut contexts[update.slot];
+            context.reset(update.position)?;
+            for layer in &mut context.layers {
+                layer.zero(stream)?;
+            }
+        }
+    }
+    let host = (0..u32::try_from(rows * TARGET_FEATURE_WIDTH)?)
+        .map(|i| {
+            let bits = i.wrapping_mul(0x9e37_79b9).rotate_left(15);
+            let sign = if bits & 0x8000_0000 == 0 { 0 } else { 0x8000 };
+            (0x3b00 + u16::try_from(bits % 1280).expect("BF16 exponent and mantissa")) | sign
+        })
+        .collect::<Vec<_>>();
+    let mut features = Q35Buf::alloc(host.len())?;
+    features.copy_from_host(&host, stream)?;
+    let mut row = 0;
+    for update in &updates {
+        draft.append_context_rows(
+            &mut independent[update.slot],
+            &target,
+            update.position,
+            &features,
+            row..row + update.rows,
+            update.accepted,
+        )?;
+        row += update.rows;
+    }
+    draft.append_context_batch(&mut packed, &features, &updates, stream)?;
+    let mut expected = vec![0; RING * 2 * KV_WIDTH];
+    let mut actual = vec![0; expected.len()];
+    let mut compared = 0;
+    for (slot, (a, b)) in independent.iter().zip(&packed).enumerate() {
+        ensure!(a.next == b.next && a.start == b.start, "draft cursor differs in slot {slot}");
+        for (layer, (separate, together)) in a.layers.iter().zip(&b.layers).enumerate() {
+            separate.copy_to_host(&mut expected, stream)?;
+            together.copy_to_host(&mut actual, stream)?;
+            ensure!(expected == actual, "draft cache differs in slot {slot}, layer {layer}");
+            compared += expected.len();
+        }
+    }
+    println!("{}", json!({"slots": updates.len(), "rows": rows, "matching_e4m3_bytes": compared}));
+    Ok(())
+}
+
 fn measure_drafts(
     stream: &Q35Stream,
     independent: &Q35Graph,

@@ -62,7 +62,7 @@ unsafe extern "C" {
     ) -> i32;
     fn qwen38_blas_create(out: *mut *mut c_void) -> i32;
     fn qwen38_blas_destroy(handle: *mut c_void);
-    fn qwen38_blas_supports_prompt_checkpoints() -> bool;
+    fn qwen38_blas_supports_validated_reductions() -> bool;
     fn qwen38_gdn_ba(
         handle: *mut c_void,
         weights: *const u16,
@@ -137,9 +137,9 @@ impl BlasHandle {
         self.0.as_ptr()
     }
 
-    pub(crate) fn supports_prompt_checkpoints() -> bool {
+    pub(crate) fn supports_validated_reductions() -> bool {
         // SAFETY: This queries the loaded libraries and does not require a handle.
-        unsafe { qwen38_blas_supports_prompt_checkpoints() }
+        unsafe { qwen38_blas_supports_validated_reductions() }
     }
 }
 

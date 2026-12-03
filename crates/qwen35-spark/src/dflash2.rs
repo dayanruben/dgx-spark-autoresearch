@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::{
     block::{BlasHandle, DecodeActivations, PREFILL_BLAS_WORKSPACE},
-    cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
+    cuda::{Q35Buf, Q35Event, Q35Stream, check_cuda, ffi::Qwen35Stream},
     decode::Qwen38Decode,
     engine::{MAX_DECODE_BATCH, RUNTIME_HEADROOM_BYTES, SCRATCH_BUDGET_BYTES},
     nvfp4::Nvfp4DecodeScratch,
@@ -162,6 +162,15 @@ pub(crate) struct DFlashForkOutput<'a> {
     pub(crate) ancestors: &'a mut Q35Buf<i32>,
 }
 
+/// One accepted suffix in a packed, chronological feature batch.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DFlash2ContextUpdate {
+    pub(crate) slot: usize,
+    pub(crate) position: usize,
+    pub(crate) rows: usize,
+    pub(crate) accepted: usize,
+}
+
 /// Concatenated BF16 auxiliary states from one target prefill or verification pass.
 #[derive(Debug)]
 pub struct DFlash2Features {
@@ -287,9 +296,22 @@ impl Linear {
         out: &mut Q35Buf<u16>,
         stream: &Q35Stream,
     ) -> Result<()> {
+        self.run_rows_into(blas, input, source, out, 0, stream)
+    }
+
+    fn run_rows_into(
+        &self,
+        blas: &mut Blas,
+        input: &Q35Buf<u16>,
+        source: Range<usize>,
+        out: &mut Q35Buf<u16>,
+        first_output_row: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
         let rows = source.len();
         ensure!(
-            rows > 0 && input.len() / self.k >= source.end && out.len() >= rows * self.n,
+            rows > 0 && input.len() / self.k >= source.end
+                && out.len() / self.n >= first_output_row + rows,
             "invalid DFlash2 BF16 projection geometry"
         );
         // SAFETY: The loaded matrix and checked buffers cover these distinct rows.
@@ -298,7 +320,7 @@ impl Linear {
                 blas.handle.raw(),
                 self.weight.as_ptr(),
                 input.as_ptr().wrapping_add(source.start * self.k),
-                out.as_mut_ptr(),
+                out.as_mut_ptr().wrapping_add(first_output_row * self.n),
                 i32::try_from(rows)?,
                 i32::try_from(self.n)?,
                 i32::try_from(self.k)?,
@@ -319,6 +341,47 @@ impl Linear {
 struct Blas {
     handle: BlasHandle,
     workspace: Q35Buf<u8>,
+}
+
+#[derive(Debug)]
+struct ContextLane {
+    stream: Q35Stream,
+    done: Q35Event,
+    blas: Blas,
+}
+
+#[derive(Debug)]
+struct ContextBatch {
+    ready: Q35Event,
+    lanes: Vec<ContextLane>,
+}
+
+impl ContextBatch {
+    fn load(requests: usize) -> Result<Option<Self>> {
+        if requests == 1 || !BlasHandle::supports_validated_reductions() {
+            return Ok(None);
+        }
+        let extras = requests - 1;
+        if require_memory(extras * PREFILL_BLAS_WORKSPACE).is_err() {
+            return Ok(None);
+        }
+        let lanes = (0..extras)
+            .map(|_| {
+                Ok(ContextLane {
+                    stream: Q35Stream::new()?,
+                    done: Q35Event::new()?,
+                    blas: Blas {
+                        handle: BlasHandle::new()?,
+                        workspace: Q35Buf::alloc(PREFILL_BLAS_WORKSPACE)?,
+                    },
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some(Self {
+            ready: Q35Event::new()?,
+            lanes,
+        }))
+    }
 }
 
 #[derive(Debug)]
@@ -723,6 +786,7 @@ pub struct DFlash2Draft {
     context_hidden: Q35Buf<u16>,
     context_projected: Q35Buf<u16>,
     context_packed: Q35Buf<u16>,
+    context_batch: Option<ContextBatch>,
     final_norm: Q35Buf<u16>,
     selector: Linear,
     predecessor: Q35Buf<u16>,
@@ -791,6 +855,7 @@ impl DFlash2Draft {
             context_hidden: Q35Buf::alloc(context_rows * HIDDEN_SIZE)?,
             context_projected: Q35Buf::alloc(context_rows * HIDDEN_SIZE)?,
             context_packed: Q35Buf::alloc(context_rows * LAYERS * 2 * KV_WIDTH)?,
+            context_batch: ContextBatch::load(requests)?,
             final_norm: upload(&store, "norm.weight", &[HIDDEN_SIZE], stream)?,
             selector: Linear::load(
                 &store,
@@ -877,6 +942,90 @@ impl DFlash2Draft {
             &mut self.context_hidden,
             stream,
         )?;
+        self.project_context_kv(rows, stream)?;
+        self.store_context(context, start, 0, accepted, stream)
+    }
+
+    pub(crate) fn can_batch_contexts(&self) -> bool {
+        self.context_batch.is_some()
+    }
+
+    pub(crate) fn append_context_batch(
+        &mut self,
+        contexts: &mut [DFlash2Context],
+        features: &Q35Buf<u16>,
+        updates: &[DFlash2ContextUpdate],
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let batch = self.context_batch.as_mut().context("DFlash2 context batching is disabled")?;
+        let rows = updates.iter().map(|update| update.rows).sum::<usize>();
+        ensure!(
+            (2..=batch.lanes.len() + 1).contains(&updates.len())
+                && rows <= self.context_rows
+                && rows <= features.len() / TARGET_FEATURE_WIDTH,
+            "invalid packed DFlash2 context geometry"
+        );
+        let mut used_slots = 0_u16;
+        for update in updates {
+            ensure!(
+                update.slot < contexts.len().min(MAX_DECODE_BATCH)
+                    && used_slots & (1 << update.slot) == 0
+                    && (2..=QUERIES).contains(&update.rows)
+                    && (1..=update.rows).contains(&update.accepted)
+                    && update.position == contexts[update.slot].next
+                    && update.position <= CONTEXT_LENGTH - update.rows,
+                "invalid packed DFlash2 context append"
+            );
+            used_slots |= 1 << update.slot;
+        }
+
+        // Keep each context-in GEMM's row count and workspace while the CUDA
+        // streams run the independent projections concurrently.
+        batch.ready.record(stream)?;
+        let first = updates[0].rows;
+        let mut offset = first;
+        for (update, lane) in updates[1..].iter().zip(&mut batch.lanes) {
+            batch.ready.wait(&lane.stream)?;
+            self.context_in.run_rows_into(
+                &mut lane.blas,
+                features,
+                offset..offset + update.rows,
+                &mut self.context_hidden,
+                offset,
+                &lane.stream,
+            )?;
+            lane.done.record(&lane.stream)?;
+            offset += update.rows;
+        }
+        self.context_in.run_rows(
+            &mut self.blas,
+            features,
+            0..first,
+            &mut self.context_hidden,
+            stream,
+        )?;
+        for lane in &batch.lanes[..updates.len() - 1] {
+            lane.done.wait(stream)?;
+        }
+
+        // All validated 2..=9-row context-KV calls have the same FP32
+        // reduction as the combined shape. Single-row updates use the serial path.
+        self.project_context_kv(rows, stream)?;
+        let mut offset = 0;
+        for update in updates {
+            self.store_context(
+                &mut contexts[update.slot],
+                update.position,
+                offset,
+                update.accepted,
+                stream,
+            )?;
+            offset += update.rows;
+        }
+        Ok(())
+    }
+
+    fn project_context_kv(&mut self, rows: usize, stream: &Q35Stream) -> Result<()> {
         norm(
             &self.context_hidden,
             None,
@@ -891,12 +1040,24 @@ impl DFlash2Draft {
             &mut self.context_packed,
             rows,
             stream,
-        )?;
+        )
+    }
+
+    fn store_context(
+        &self,
+        context: &mut DFlash2Context,
+        start: usize,
+        first_row: usize,
+        accepted: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let projection = self.context_packed.as_ptr()
+            .wrapping_add(first_row * LAYERS * 2 * KV_WIDTH);
         for (i, (layer, cache)) in self.layers.iter().zip(&mut context.layers).enumerate() {
             // SAFETY: Each row has one checked, distinct ring position within this batch.
             let code = unsafe {
                 qwen38_dflash2_store_context(
-                    self.context_packed.as_ptr(),
+                    projection,
                     layer.k_norm.as_ptr(),
                     self.rope.as_ptr(),
                     cache.as_mut_ptr(),

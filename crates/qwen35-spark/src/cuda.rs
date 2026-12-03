@@ -84,6 +84,10 @@ pub mod ffi {
         pub fn qwen35_cuda_stream_destroy(stream: Qwen35Stream) -> i32;
         /// Synchronize a CUDA stream.
         pub fn qwen35_cuda_stream_sync(stream: Qwen35Stream) -> i32;
+        pub(crate) fn qwen35_cuda_event_create(out_event: *mut *mut c_void) -> i32;
+        pub(crate) fn qwen35_cuda_event_destroy(event: *mut c_void) -> i32;
+        pub(crate) fn qwen35_cuda_event_record(event: *mut c_void, stream: Qwen35Stream) -> i32;
+        pub(crate) fn qwen35_cuda_stream_wait(stream: Qwen35Stream, event: *mut c_void) -> i32;
         /// Return the last CUDA runtime error string.
         pub fn qwen35_cuda_last_error_str() -> *const c_char;
 
@@ -611,6 +615,40 @@ impl Drop for Q35Stream {
             // SAFETY: `self.raw` was created by `qwen35_cuda_stream_create` and is destroyed once.
             let _ = unsafe { ffi::qwen35_cuda_stream_destroy(self.raw) };
         }
+    }
+}
+
+/// An owned, reusable dependency between streams on the active device.
+#[derive(Debug)]
+pub(crate) struct Q35Event(std::ptr::NonNull<std::ffi::c_void>);
+
+impl Q35Event {
+    pub(crate) fn new() -> Result<Self> {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: The output pointer is a valid stack local.
+        let code = unsafe { ffi::qwen35_cuda_event_create(&raw mut raw) };
+        check_cuda(code, "create CUDA event")?;
+        let handle = std::ptr::NonNull::new(raw).context("CUDA returned a null event")?;
+        Ok(Self(handle))
+    }
+
+    pub(crate) fn record(&self, stream: &Q35Stream) -> Result<()> {
+        // SAFETY: Both handles are live on the current device.
+        let code = unsafe { ffi::qwen35_cuda_event_record(self.0.as_ptr(), stream.raw()) };
+        check_cuda(code, "record CUDA event")
+    }
+
+    pub(crate) fn wait(&self, stream: &Q35Stream) -> Result<()> {
+        // SAFETY: Both handles are live on the current device.
+        let code = unsafe { ffi::qwen35_cuda_stream_wait(stream.raw(), self.0.as_ptr()) };
+        check_cuda(code, "wait for CUDA event")
+    }
+}
+
+impl Drop for Q35Event {
+    fn drop(&mut self) {
+        // SAFETY: This event is uniquely owned and is destroyed once.
+        let _ = unsafe { ffi::qwen35_cuda_event_destroy(self.0.as_ptr()) };
     }
 }
 

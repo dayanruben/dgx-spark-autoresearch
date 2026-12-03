@@ -10,7 +10,7 @@ use crate::{
     QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     cuda::{Q35Graph, check_cuda, ffi},
     decode::{PrefillCheckpoint, PromptOutput, Qwen38PromptScratch},
-    dflash2::{DFlash2Context, DFlash2Draft, DFlashForkOutput, DRAFT_TOKENS},
+    dflash2::{DFlash2Context, DFlash2ContextUpdate, DFlash2Draft, DFlashForkOutput, DRAFT_TOKENS},
     engine::MAX_DECODE_BATCH,
 };
 
@@ -63,7 +63,7 @@ pub(crate) struct Qwen38Speculation {
     anchors: Q35Buf<u32>,
     positions: Q35Buf<i32>,
     sampled: Q35Buf<i32>,
-    fork_features: DFlash2Features,
+    committed_features: DFlash2Features,
     selected_ancestors: [usize; MAX_DECODE_BATCH],
 }
 
@@ -90,7 +90,7 @@ impl Qwen38Speculation {
             anchors: Q35Buf::alloc(slots)?,
             positions: Q35Buf::alloc(slots)?,
             sampled: Q35Buf::alloc(WIDTH * slots)?,
-            fork_features: DFlash2Features::alloc(WIDTH)?,
+            committed_features: DFlash2Features::alloc(WIDTH * slots)?,
             selected_ancestors: [0; MAX_DECODE_BATCH],
         })
     }
@@ -433,6 +433,12 @@ impl Qwen38Speculation {
             &self.selected_ancestors,
             &self.scratch.updates,
         )?;
+        let batch = self.draft.can_batch_contexts()
+            && counts.iter().filter(|&&count| count != 0).count() > 1;
+        let mut updates = [DFlash2ContextUpdate::default(); MAX_DECODE_BATCH];
+        let mut pending = 0;
+        let mut offset = 0;
+        let stream = model.stream();
         for (request, ((chunk, span), &count)) in
             chunks.iter().zip(layout.spans()).zip(counts).enumerate()
         {
@@ -440,7 +446,7 @@ impl Qwen38Speculation {
                 continue;
             }
             let ancestor = self.selected_ancestors[request];
-            if ancestor == 0 {
+            if !batch && ancestor == 0 {
                 self.append(
                     model,
                     span.slot,
@@ -448,26 +454,48 @@ impl Qwen38Speculation {
                     span.offset..span.offset + span.rows,
                     count,
                 )?;
-            } else {
-                let features = &mut self.fork_features;
-                let stream = model.stream();
-                features.copy_rows(&self.features, span.offset, ancestor, 0, stream)?;
+                continue;
+            }
+            let features = &mut self.committed_features;
+            let rows = if ancestor == 0 { span.rows } else { count };
+            let primary = if ancestor == 0 { rows } else { ancestor };
+            features.copy_rows(&self.features, span.offset, primary, offset, stream)?;
+            if ancestor != 0 {
                 features.copy_rows(
                     &self.features,
                     span.offset + span.rows,
                     count - ancestor,
-                    ancestor,
+                    offset + ancestor,
                     stream,
                 )?;
+            }
+            if batch {
+                updates[pending] = DFlash2ContextUpdate {
+                    slot: span.slot,
+                    position: chunk.prefix(),
+                    rows,
+                    accepted: count,
+                };
+                pending += 1;
+                offset += rows;
+            } else {
                 self.draft.append_context_rows(
                     &mut self.live[span.slot],
                     model,
                     chunk.prefix(),
                     features.data(),
-                    0..count,
+                    0..rows,
                     count,
                 )?;
             }
+        }
+        if batch {
+            self.draft.append_context_batch(
+                &mut self.live,
+                self.committed_features.data(),
+                &updates[..pending],
+                stream,
+            )?;
         }
         Ok(())
     }

@@ -31,6 +31,10 @@ int qwen35_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, qwen35_stre
 int qwen35_cuda_stream_create(qwen35_stream_t* out_stream);
 int qwen35_cuda_stream_destroy(qwen35_stream_t stream);
 int qwen35_cuda_stream_sync(qwen35_stream_t stream);
+int qwen35_cuda_event_create(void** out_event);
+int qwen35_cuda_event_destroy(void* event);
+int qwen35_cuda_event_record(void* event, qwen35_stream_t stream);
+int qwen35_cuda_stream_wait(qwen35_stream_t stream, void* event);
 const char* qwen35_cuda_last_error_str(void);
 
 int qwen35_graph_begin_capture(qwen35_stream_t stream);

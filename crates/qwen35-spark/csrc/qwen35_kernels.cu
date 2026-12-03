@@ -2796,6 +2796,28 @@ int qwen35_cuda_stream_sync(qwen35_stream_t stream) {
     return static_cast<int>(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
 }
 
+int qwen35_cuda_event_create(void** out_event) {
+    if (!out_event) return -1;
+    cudaEvent_t event = nullptr;
+    const auto status = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+    if (status == cudaSuccess) *out_event = event;
+    return static_cast<int>(status);
+}
+
+int qwen35_cuda_event_destroy(void* event) {
+    return static_cast<int>(cudaEventDestroy(static_cast<cudaEvent_t>(event)));
+}
+
+int qwen35_cuda_event_record(void* event, qwen35_stream_t stream) {
+    return static_cast<int>(cudaEventRecord(static_cast<cudaEvent_t>(event),
+                                            static_cast<cudaStream_t>(stream)));
+}
+
+int qwen35_cuda_stream_wait(qwen35_stream_t stream, void* event) {
+    return static_cast<int>(cudaStreamWaitEvent(static_cast<cudaStream_t>(stream),
+                                                static_cast<cudaEvent_t>(event)));
+}
+
 const char* qwen35_cuda_last_error_str(void) {
     return cudaGetErrorString(cudaGetLastError());
 }

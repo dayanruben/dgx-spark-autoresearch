@@ -446,7 +446,7 @@ impl Qwen38Decode {
         &self,
         draft_bytes: usize,
     ) -> Result<Option<Qwen38PrefixState>> {
-        if !crate::block::BlasHandle::supports_prompt_checkpoints() {
+        if !crate::block::BlasHandle::supports_validated_reductions() {
             return Ok(None);
         }
         let required = self.prefix_state_bytes() + draft_bytes + RUNTIME_HEADROOM_BYTES;

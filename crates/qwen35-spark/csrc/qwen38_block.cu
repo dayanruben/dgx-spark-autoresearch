@@ -191,8 +191,8 @@ static bool loaded_library(const void* symbol, const char* filename) {
     return basename && std::strcmp(basename + 1, filename) == 0;
 }
 
-extern "C" bool qwen38_blas_supports_prompt_checkpoints() {
-    // The prompt BA reduction classes were measured with these runtime builds.
+extern "C" bool qwen38_blas_supports_validated_reductions() {
+    // The grouped Qwen projections were checked with these runtime builds.
     return loaded_library(reinterpret_cast<const void*>(&cublasGetProperty), "libcublas.so.13.1.1.3")
         && loaded_library(reinterpret_cast<const void*>(&cublasLtGetVersion), "libcublasLt.so.13.1.1.3");
 }
