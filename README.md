@@ -12,6 +12,8 @@ model quality, or serving functionality.
 
 ## Measured performance on DGX Spark
 
+The [six-slot DFlash2 results](results/latest.md#2026-12-03-six-resident-slots-for-nvidia-qwen-dflash2)
+measure admission latency, throughput, and streaming gaps at eight clients.
 The [verifier sampling results](results/latest.md#2026-12-03-batched-qwen-verifier-sampling)
 measure the batched BF16 reduction and compare end-to-end serving under matched requests.
 The [DFlash2 operator results](results/latest.md#2026-12-03-pinned-dflash2-operator-parity)

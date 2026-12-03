@@ -1,5 +1,63 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Six resident slots for NVIDIA Qwen DFlash2
+
+Signed revision `56692f3` defaults to six resident DFlash2 requests, each
+with 262,144 positions in the existing E4M3 target KV format. The
+`--max-slots` option accepts one through six slots. Draft context commits split
+larger updates into the groups of up to four used for the validated
+BF16 projection reductions. The target verifier packs all six requests.
+
+The clean signed build passed strict Clippy, 26 Rust tests, 25 formal
+checks, and 31 expected mutations. The six-request fork test matched
+13,409,280 verifier logits and 1,489,920 continuation logits bit for bit
+against independent paths. Tests of the same source also compared
+209,715,200 E4M3 cache bytes across five draft requests and 251,658,240
+across six, with exact matches. Both 96-token generation fixtures and the
+54-row sampling check passed.
+
+The signed default matched all 78 native HTTP completions across the
+9,122- and 18,207-token replays at one, four, and eight clients. Both
+eight-client runs recorded batches of six and left at least 40.4 GiB
+available after load. The HTTP smoke exercised streaming, non-streaming
+Responses, function tools, and over-context rejection. Pinned vLLM
+received the same requests and returned different completions.
+
+| Initial tokens | Eight-client engine | Aggregate tok/s | Cold / warm TTFT | Cold / warm decode tok/s per stream | Cold / warm SSE-gap p95 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 9,122 | Four-slot control | 80.56 | 5.33 / 3.18 s | 29.52 / 21.28 | 138.84 / 139.04 ms |
+| 9,122 | Signed six-slot default | 91.51 | 4.55 / 1.13 s | 23.10 / 19.06 | 161.07 / 216.81 ms |
+| 9,122 | Pinned vLLM | 29.78 | 23.62 / 4.87 s | 14.78 / 7.14 | 222.70 / 1293.08 ms |
+| 18,207 | Signed with explicit four slots | 60.73 | 10.24 / 3.75 s | 26.33 / 18.42 | 153.62 / 153.82 ms |
+| 18,207 | Signed six-slot default | 69.20 | 8.94 / 1.32 s | 21.30 / 15.36 | 180.65 / 327.28 ms |
+| 18,207 | Pinned warmed vLLM | 29.72 | 32.05 / 1.44 s | 14.40 / 9.56 | 922.24 / 1054.72 ms |
+
+Aggregate throughput also led pinned vLLM at one and four clients on
+both workloads. Pinned vLLM still led one-client cold decode at both
+lengths, four-client cold decode at 9,122 tokens, and one-client warm
+decode at 9,122 tokens. Pinned llama.cpp reached 28.98 tok/s against
+27.82 on that same short, one-client warm measurement. Full-context
+generation quality remains unverified.
+
+The slot sweep used the same NVIDIA Sync target and draft, full per-slot
+context, and matched three-turn coding workload as the signed replay.
+Seven and eight resident slots increased aggregate short-context
+throughput further in the initial sweep. Their cold SSE-gap p95 was
+256 and 275 ms, respectively, versus 158 ms at six and 223 ms in pinned
+vLLM. The six-slot build left roughly 37 to 41 GiB available after load.
+
+Warming DFlash2 projections only once per batch size reduced median warm
+TTFT from 1.09 to 0.84 s on one short eight-client replay and increased it
+from 1.01 to 1.20 s on the longer replay. The separate warmup trial also
+put the eight-slot short cold SSE-gap p95 at 274 ms. The warmup variant
+was discarded after the mixed replay results.
+
+The exact receipts, binary digests, and per-request comparison are in
+`results/autoresearch-qwen38-resident-admission-20261203/verified-56692f3/`.
+The signed HTTP receipts are `cycle-20261203-131124.json` and
+`cycle-20261203-131418.json`. The exact signed fork receipt is
+`cycle-20261203-131110.json`.
+
 ## 2026-12-03 Batched Qwen verifier sampling
 
 The speculative target verifier now samples its BF16 logits in two
