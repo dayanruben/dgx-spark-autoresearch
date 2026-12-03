@@ -60,6 +60,29 @@ Signed receipts live under `verified-8b1c541/`. The boundary receipt is
 `cycle-20261203-051524.json`, and the profiler receipt is
 `cycle-20261203-051619.json`.
 
+### Speculation during another request's prefill
+
+One trial allowed ready greedy requests to verify while another request
+was still prefilling. It preserved all 15 HTTP completions. Warm
+four-stream TTFT was 637 ms versus 711 ms in the control, while aggregate
+throughput was 50.44 versus 50.64 tokens/s and cold p95 was 147.5 versus
+145.5 ms. The scheduler variant was discarded after this replay.
+The formal and live-conformance checks and the matched HTTP runs are in
+`mixed-prefill/` with `cycle-20261203-052330.json`,
+`cycle-20261203-052428.json`, and `cycle-20261203-052509.json`.
+
+The scheduler review found that a valid request near 262,144 tokens
+could enter speculation with fewer than nine writable positions.
+Signed revision `0707e06453c839f64ca3fbe31bd3a785a7be07b0` checks
+the whole verification width and uses one-token decode near the arena
+boundary. The boundary test covers the last position where a block
+fits and the first position that falls back to one-token decode. Strict
+Clippy, 25 Rust unit tests, 25 specifications and 30 mutation checks passed
+on the signed build. Its HTTP replay matched all 15 completions from the
+attention build and produced 19.03 and 49.99 aggregate tokens/s on one
+and four streams. The signed checks are in `verified-0707e06/` with HTTP
+receipt `cycle-20261203-052842.json`.
+
 ## 2026-12-03 Verifying a second DFlash2 continuation
 
 The experiment used the fixed GB10, CUDA 13.0.88, and the NVIDIA Sync
