@@ -1,5 +1,91 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Draft projections and recurrent commit
+
+### BF16 draft projection sweep
+
+The fixed GB10 compared cuBLASLt heuristics with the signed
+cuBLAS GEMM using unchanged BF16 draft weights and FP32
+accumulation. The operator tested the QKV, attention output,
+gate/up and down projections from layers 0 and 4, with 9, 36
+and 54 input rows and three seeded activation fixtures. Of 128
+heuristic cases across those 24 shapes, 88 matched all tested
+BF16 output words. The full screen compared 154,275,840 words.
+
+The fastest exact choice that improved both layers in the same
+geometry was the 54-row gate/up heuristic. Its paired medians
+improved by 0.56% and 0.48%. The 36-row gate/up case reached
+1.96% in one layer and 1.19% in the other with different
+heuristics. The screen retained the existing GEMM dispatch.
+The build and GPU receipts are `cycle-20261203-191631.json` and
+`cycle-20261203-191633.json`.
+
+### Overlapping commits on separate CUDA streams
+
+The trial moved target recurrent state and accepted attention
+KV onto a separate CUDA stream while draft-cache projections
+and ring writes proceeded on the usual stream. A CUDA event
+joins the two streams before the worker can reuse state. The
+signed trace contained 19 four-slot commit phases. Median
+recurrent commit time was 5.60 ms, and combined target and
+draft commit elapsed time was 9.95 ms.
+
+The trial matched 22,348,800 real-weight verifier logits and
+2,483,200 continuation logits in the four- and six-request
+fixtures. The two opposite-order four-client Responses pairs
+matched all 24 completions with the same NVIDIA Qwen `dbb8f445`,
+DFlash2 `50307d4c`, E4M3 KV, and six 262,144-position slots. The
+initial coding prompt had 9,122 tokens, three turns and a 96-token
+output cap at temperature zero and seed 42.
+
+| Build | Aggregate tok/s | Cold / warm decode tok/s per stream | Cold / warm TTFT (ms) | Cold / warm SSE event-gap p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 68.97 | 31.85 / 21.61 | 3,923 / 268 | 132.52 / 133.00 |
+| Overlapped commit | 68.80 | 31.34 / 20.94 | 3,928 / 270 | 132.72 / 132.88 |
+| Pinned NVIDIA Sync vLLM | 27.67 | 34.88 / 15.22 | 13,248 / 1,514 | 158.40 / 1,209.37 |
+
+The overlap stayed experimental because both decode rates fell.
+SSE events can carry multiple output tokens. The archived vLLM
+run matched the requests and produced different greedy completions.
+The real-weight receipts are `cycle-20261203-191952.json` and
+`cycle-20261203-192028.json`. The serving receipts span
+`cycle-20261203-192042.json` to `cycle-20261203-192206.json`.
+
+A separate Nsight Systems pair matched another 12 completions.
+The median combined commit span was 9.90 ms in 19 control
+phases and 9.88 ms in 21 trial phases. The target and draft used
+distinct streams in every trial sample. GPU kernel activity
+overlapped in nine samples, for up to 0.55 ms, with zero median
+overlap. The trace cycles are logged in `overlap-trace.log`.
+The export of the control and the trial's serving run began in
+the same second and shared a receipt filename. The retained JSON
+is the serving receipt. The raw SQLite traces and the per-phase
+timings are under `bf16-draft-matmul/` in the packed-verifier
+experiment.
+
+### Recurrent commit block geometry
+
+The operator used all 48 recurrent layers, six physical slots,
+four active requests and mixed primary and alternate acceptance.
+Each shape matched the signed 32-value block on 230,916,096
+FP32 state or packed history words, including inactive slots.
+Each timing row uses 12 opposite-order CUDA event pairs.
+
+| Values updated per block | Paired control (ms) | Trial (ms) | Registers per thread |
+| ---: | ---: | ---: | ---: |
+| 16 | 5.744 | 5.778 | 42 |
+| 32 | 5.742 | 5.739 | 40 |
+| 64 | 5.747 | 5.747 | 54 |
+| 128 | 5.747 | 5.753 | 95 |
+
+PTXAS reported zero spills in all four layouts. The kernel reads
+and writes 1.208 GB of FP32 state per four-request commit, excluding
+history, keys and deltas. Geometry changes produced no speedup
+outside the same-shape timing variation. Hardware occupancy,
+achieved bandwidth and stall counters were unmeasured.
+The build and operator receipts are `cycle-20261203-192344.json`
+and `cycle-20261203-192347.json`.
+
 ## 2026-12-03 Short prompt scheduling at four clients
 
 ### Batching requests at their output limit
