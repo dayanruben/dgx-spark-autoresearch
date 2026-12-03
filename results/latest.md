@@ -1,4 +1,108 @@
 # DGX Spark validation and comparison
+
+## 2026-12-03 Batched recurrent fork verification
+
+The trial launched the recurrent convolution and state-update
+kernels once per layer across the ready fork batch. Four requests
+used 96 launches over 48 layers, down from 384. Each request kept
+its own history, FP32 state, and accepted-path metadata. The
+kernel kept the original reduction order and precision. Single
+requests and layouts outside the packed fork geometry kept their
+existing dispatch.
+
+Three real-weight fixtures each matched 8,939,520 BF16 verifier
+logits and 993,280 continuation logits. They covered mixed primary
+and alternate acceptance, a request accepting zero tokens, and
+accepted paths read from device memory. The device-path fixture
+measured 101.16 ms for batched verification with deferred writeback
+and 104.72 ms for batched verification with a separate commit.
+That fixture isolates writeback inside the batched kernel setup.
+The independent-serial fork fixture used physical slots 2, 0, 5
+and 3. Its target-only median was 98.90 ms. The validation receipts
+are `cycle-20261203-194800.json`, `cycle-20261203-194840.json` and
+`cycle-20261203-194857.json`.
+
+A direct real-weight pair kept deferred writeback enabled in
+both CUDA graphs and changed only dispatch. It matched another
+8,939,520 verifier logits and 993,280 continuation logits.
+The packed graph was faster in all eight opposite-order pairs.
+Median target-graph time fell from 103.63 to 101.40 ms. The
+receipt is `cycle-20261203-195625.json`.
+
+Two opposite-order Responses pairs used the same binary with
+deferred writeback enabled in both arms. The trial enabled the
+batched launch. All 24 short-prompt four-client completions
+matched. Aggregate throughput rose from 68.95 to 69.76 tok/s and
+warm decode from 21.90 to 22.64 tok/s per stream. Cold decode
+was 31.83 and 31.93 tok/s per stream. Warm first-token latency
+rose from 248 to 267 ms. Cold and warm event-gap p95 fell from
+131.74 to 129.45 ms and from 129.61 to 127.55 ms, respectively.
+Pinned vLLM reached 34.88 cold decode tok/s per stream on the
+matched short prompts. Its generated tokens differ from the
+native reference. The four serving receipts span
+`cycle-20261203-194911.json` through `cycle-20261203-195035.json`.
+
+An operator sweep compared 256 and 1,024 threads against the
+512-thread batched verifier. Both widths matched the state,
+history, verification outputs and journal bit for bit over two
+consecutive rounds. Twelve opposite-order samples per variant
+gave these medians for four requests over 48 recurrent layers.
+
+| Threads per block | Paired 512-thread control (ms) | Trial (ms) | Registers per thread |
+| ---: | ---: | ---: | ---: |
+| 256 | 11.06 | 13.24 | 176 |
+| 1,024 | 11.09 | 11.26 | 64 |
+
+The 512-thread kernel used 128 registers per thread. PTXAS
+reported zero spills across all three widths. The runtime trial
+kept 512 threads. The build and timing receipts span
+`cycle-20261203-195130.json` through `cycle-20261203-195136.json`.
+
+The Nsight Systems pair matched 12 more Responses completions.
+Captured four-request rounds showed 48 recurrent and 48
+convolution launches in the trial, versus 192 of each in the
+control. Recurrent registers per thread rose from 102 to 128.
+The control trace had 19 comparable consecutive four-request
+rounds and the trial had two. The serving counters recorded 47
+four-request batches in each process. The sparse trial trace
+limits the wall-clock comparison. Trace receipts span
+`cycle-20261203-195138.json` through `cycle-20261203-195240.json`.
+
+The longer-prompt workload used 18,207 initial tokens, six
+262,144-position slots, E4M3 KV, three turns, and a 96-token cap
+at temperature zero and seed 42. Both builds used Qwen `dbb8f445`
+and DFlash2 `50307d4c`. One pair at each concurrency matched all
+36 completions.
+
+| Clients | Control / batched aggregate tok/s | Control / batched cold decode tok/s per stream | Control / batched warm decode tok/s per stream | Control / batched warm SSE event-gap p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 48.66 / 49.81 | 27.85 / 28.14 | 24.24 / 23.95 | 145.22 / 142.91 |
+| 8 | 69.88 / 70.19 | 21.72 / 22.19 | 16.36 / 17.13 | 170.70 / 283.78 |
+
+The eight-client warm event-gap regression was measured in one
+pair. An SSE event can carry more than one token. The long
+serving receipts span `cycle-20261203-195347.json` through
+`cycle-20261203-195534.json`.
+
+Two opposite-order eight-client pairs at 9,122 initial tokens
+matched all 48 completions. Aggregate throughput reversed
+direction across the pairs and averaged 95.81 tok/s for control
+and 95.76 for the trial. Mean cold decode rose from 24.96 to
+25.24 tok/s per stream and warm decode from 20.31 to 22.59.
+Cold event-gap p95 rose from 152.24 to 244.39 ms in one pair and
+fell from 240.41 to 194.66 ms in the other. Mean warm event-gap
+p95 rose from 148.88 to 170.92 ms. The receipts are
+`cycle-20261203-195241.json`, `cycle-20261203-195315.json`,
+`cycle-20261203-195657.json` and `cycle-20261203-195731.json`.
+
+Across the serving comparisons, all 120 completions matched.
+Median GPU clocks for samples above 2 GHz ranged from 2,398 to
+2,411 MHz across logged runs. The packed launch stayed experimental
+because eight-client warm tail latency regressed. Source, traces,
+comparisons and receipts are under
+`shortlist-study/packed-verifier-stack/batched-recurrence/` in
+the resident-admission experiment.
+
 ## 2026-12-03 Deferred recurrent-state writeback
 
 The fused verifier reads each slot's FP32 recurrent state once,
