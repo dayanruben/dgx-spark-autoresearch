@@ -1,5 +1,65 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Overlapping verifier attention copies for active prefixes
+
+Signed revision `8b1c54138cce694750958418634b54c050776108` selects the
+existing overlapping E4M3 attention pipeline using the active suffix
+length. A sequence of up to 12,288 tokens fits the GB10's 24 MiB L2 by
+KV footprint. Each replay graph handles a group of suffixes that all fit
+or uses the immediate copy path. The full 262,144-token arena and its
+split count still determine the reduction geometry.
+
+| Requests per graph | Attention phase before | Attention phase after | Full graph before | Full graph after |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 4.48 ms | 3.31 ms | 106.54 ms | 105.61 ms |
+| 4 | 16.16 ms | 12.09 ms | 109.94 ms | 105.95 ms |
+
+Nsight Systems measured 25 single-request speculative graphs and seven
+four-request target verification graphs per revision. The overlapped
+kernel used 79 registers per thread versus 71 and zero bytes of local
+memory. Active-warp, stall, and achieved-bandwidth counters require
+administrative access on this Spark.
+
+The four-slot and two-slot real-weight checks matched all 13,409,280 BF16
+logits and 993,280 continuation logits. The serial test verified
+235,339,776 state and history values across six acceptance cases.
+At a 12,279-token prompt, all 96 greedy outputs matched serial decoding
+as the verifier crossed the cutoff and captured both CUDA graph variants.
+Strict Clippy, 24 Rust unit tests, 25 formal specifications and 30
+expected mutation checks passed.
+
+The clean signed HTTP replay matched all 15 native control requests and
+completions. It reached 18.98 and 50.51 aggregate tokens/s on one and four
+streams. An initial paired replay used a shared Cargo target directory
+and selected the same binary for both checkouts. That run was stopped
+and excluded. The replacement replay used distinct binary digests.
+
+| Deployment | Streams | End-to-end tok/s | Cold TTFT | Warm TTFT | Cold decode tok/s per stream | Cold SSE gap p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native immediate copies, paired mean | 1 | 18.83 | 3.50 s | 0.45 s | 34.75 | 110.3 ms |
+| Native overlapping copies, paired mean | 1 | 18.97 | 3.50 s | 0.45 s | 35.14 | 109.2 ms |
+| NVIDIA Sync vLLM DFlash2, pinned | 1 | 14.30 | 6.78 s | 1.41 s | 44.20 | 122.9 ms |
+| llama.cpp DFlash2 with BF16 draft KV, pinned | 1 | 12.98 | 8.87 s | 0.50 s | 31.24 | 133.6 ms |
+| Native immediate copies, paired mean | 4 | 49.67 | 4.34 s | 0.70 s | 21.54 | 150.6 ms |
+| Native overlapping copies, paired mean | 4 | 50.84 | 4.34 s | 0.78 s | 22.34 | 144.5 ms |
+| NVIDIA Sync vLLM DFlash2, pinned | 4 | 27.67 | 13.25 s | 1.51 s | 34.88 | 158.4 ms |
+| llama.cpp DFlash2 with BF16 draft KV, pinned | 4 | 22.22 | 24.37 s | 1.77 s | 19.31 | 179.6 ms |
+
+The two isolated native runs per revision replayed the same three coding
+turns in opposite order. All 30 signed request and completion records
+matched the paired control. Four-stream aggregate throughput increased
+2.3%, and the mean cold streaming p95 fell 4.1%. Mean four-stream warm
+TTFT rose by 85 ms. The pinned providers used the same requests and
+settings and produced different greedy outputs. vLLM still leads in
+post-first-token throughput. Full-context generation quality is open.
+The paired measurements are in `attention-isolated-http/means.json`.
+
+Raw data are in `results/autoresearch-qwen38-branches-20261203/`.
+Signed receipts live under `verified-8b1c541/`. The boundary receipt is
+`cycle-20261203-051439.json`, the HTTP receipt is
+`cycle-20261203-051524.json`, and the profiler receipt is
+`cycle-20261203-051619.json`.
+
 ## 2026-12-03 Verifying a second DFlash2 continuation
 
 The experiment used the fixed GB10, CUDA 13.0.88, and the NVIDIA Sync
@@ -51,11 +111,26 @@ split order. The real-weight check matched 13,409,280 BF16 logits and
 The four-request verifier took 110.00 ms at the median. On HTTP, packed
 attention produced 50.03 tokens/s across four streams versus 50.05 for
 per-request launches, and cold p95 was 150.6 versus 149.3 ms. All 15 HTTP
-request and completion records matched. The timing did not justify
-keeping the experimental kernel or allocating the larger split buffers.
+request and completion records matched. The experiment was discarded
+after the HTTP replays.
 The receipts are `packed-attention/cycle-20261203-050027.json`,
 `packed-attention/cycle-20261203-050148.json`, and
 `packed-attention/cycle-20261203-050229.json` in the same results directory.
+
+### Recurrent verifier thread count
+
+The 256-, 512-, and 1,024-thread blocks all matched the real-weight
+verification and partial-commit logits. Nsight measured a reduction from
+8.57 to 7.46 ms for the recurrent phase with 1,024 threads on four
+requests. Registers per thread fell from 104 to 64 with zero spills.
+Four-request graph time moved from 110.19 to 109.41 ms.
+
+Two HTTP runs per width, in opposite order, averaged 49.29 and 49.34
+aggregate tokens/s for 256 and 1,024 threads. Cold per-stream decode
+averaged 22.30 and 22.11 tokens/s. All response records matched.
+The wider launch was discarded after the HTTP replays.
+The profiles and cycle receipts are in `gdn-width/`. The replay
+summaries are in `gdn-width/http/summary.json`.
 
 ## 2026-12-03 Replaying accepted Gated DeltaNet updates
 
