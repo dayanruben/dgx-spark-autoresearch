@@ -55,6 +55,7 @@ impl ScoredSuffix {
 
 pub(crate) struct Qwen38Speculation {
     graphs: HashMap<u16, Q35Graph>,
+    warmed_draft_widths: u16,
     draft: DFlash2Draft,
     live: Vec<DFlash2Context>,
     saved: Vec<DFlash2Context>,
@@ -84,6 +85,7 @@ impl Qwen38Speculation {
         };
         Ok(Self {
             graphs: HashMap::new(),
+            warmed_draft_widths: 0,
             live: contexts()?,
             saved: contexts()?,
             saved_prompt: Vec::new(),
@@ -219,11 +221,18 @@ impl Qwen38Speculation {
         layout: &VerificationLayout<'_>,
         replay: Replay,
     ) -> Result<Q35Graph> {
-        if replay == Replay::Draft {
-            // Warm cuBLAS before capture. Only unconfirmed draft positions are written.
+        let draft_width = if replay == Replay::Draft {
+            1_u16 << layout.spans().len()
+        } else {
+            0
+        };
+        if draft_width & !self.warmed_draft_widths != 0 {
+            // Masks of the same width use the same draft GEMM dimensions,
+            // cuBLAS workspace, and stream. Warm them once before capture.
             self.propose(model, layout)?;
         }
         model.stream().sync()?;
+        self.warmed_draft_widths |= draft_width;
         Q35Graph::begin_capture(model.stream())?;
         let forward = match replay {
             Replay::Draft => self.forward(model, layout),

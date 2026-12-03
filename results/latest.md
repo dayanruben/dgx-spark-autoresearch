@@ -1,5 +1,124 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Qwen streaming latency and prompt scheduling
+
+The Spark trials used six 262,144-position slots, NVIDIA Qwen
+`dbb8f445`, the DFlash2 draft `50307d4c`, and E4M3 target KV. The
+coding replay measured three turns per client at greedy settings
+with a 96-token cap. Client SSE emissions and worker events used
+the same Spark clock. All 78 matched completions were identical
+in the instrumented private and interleaved comparisons.
+
+| Initial input tokens | Eight-client verifier | Aggregate tok/s | Warm SSE-gap p95 | Warm p95 gaps overlapping prefill / capture |
+| ---: | --- | ---: | ---: | ---: |
+| 9,122 | Private | 89.80 | 255.79 ms | 10 / 2 of 16 |
+| 9,122 | Interleaved | 89.45 | 154.21 ms | 7 / 5 of 16 |
+| 18,207 | Private | 65.67 | 267.44 ms | 9 / 2 of 16 |
+| 18,207 | Interleaved | 68.78 | 309.21 ms | 9 / 3 of 16 |
+
+The long interleaved replay's selected warm p95 gaps overlapped a
+median 169.12 ms of prefill and 154.15 ms of verification. The
+median overlap with graph capture was zero. Phases can overlap
+because verification includes capture on a cache miss. The table
+counts gaps with at least 1 ms of phase overlap. The short
+replay reversed the previous short warm-tail result. The traced
+ready batches and prefill overlap varied across the replays.
+
+The layer-sliced prefill trial yielded after 32 of the 64 target
+layers for cached final chunks up to 512 rows when at least two
+other requests were ready. Each chunk kept its original token
+geometry and reduction order, then committed its cache and draft
+features after the last layer. The same binary ran the control
+with complete layers and the candidate with two slices. All 39
+matched long-run requests and completions were identical. There
+were 64 slices across the sweep with an 84.89 ms median duration.
+
+| Long-workload clients | Control / sliced aggregate tok/s | Control / sliced warm TTFT | Control / sliced cold SSE-gap p95 | Control / sliced warm SSE-gap p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 15.63 / 15.70 | 150.36 / 148.36 ms | 112.46 / 112.29 ms | 111.95 / 112.28 ms |
+| 4 | 47.80 / 47.86 | 283.02 / 454.70 ms | 148.15 / 161.21 ms | 144.29 / 163.86 ms |
+| 8 | 68.36 / 64.31 | 1,107.87 / 1,672.48 ms | 166.06 / 208.84 ms | 297.97 / 259.99 ms |
+
+The lower eight-client warm gap came with about half a second of
+additional median warm TTFT and lower aggregate throughput. The
+layer-sliced scheduler stayed experimental.
+
+An offline screen tested 882 rules routing the 13-node draft tree
+between temperatures using the gap between its first two candidate
+scores at the root and next depth. The three training trajectories
+selected temperature 1.5 throughout. The cold turn stayed at 20
+rounds and six held-out turns stayed at 119. Even selecting each
+temperature with the target continuation in hand left the cold
+turn at 20 rounds. That oracle was used only to bound the grid.
+
+A second offline screen held the 16-candidate shortlist constant
+and varied the tree from 9 to 24 nodes at three temperatures. The
+smallest configuration that saved a round on the first cold turn
+used 21 nodes at temperature 1.25. It took 19 cold, 50 training,
+and 114 held-out rounds. The 13-node temperature-1.5 control took
+20, 51, and 119. The replay used exact recorded continuations.
+A live kernel timing for the larger width is pending.
+
+### Draft warm-up by batch width
+
+Each slot mask and attention mode owns its CUDA graph. The first
+capture at each packed draft width warms cuBLAS using DFlash2's
+fixed stream and workspace. In the instrumented private-verifier
+pair, the per-width policy executed six draft warm-ups per sweep,
+down from 16 on the shorter workload and 17 on the longer one.
+The pairs ran in opposite orders, and all 78 matched requests
+and completions were identical.
+
+| Initial input tokens | Eight-client median draft capture | Eight-client aggregate tok/s | Eight-client warm SSE-gap p95 |
+| ---: | ---: | ---: | ---: |
+| 9,122 | 37.20 / 12.63 ms | 93.60 / 93.19 | 225.94 / 159.44 ms |
+| 18,207 | 31.33 / 9.08 ms | 66.39 / 67.83 | 197.19 / 181.20 ms |
+
+Columns compare warm-up per mask with warm-up per width. The
+instrumented warm-up receipts are `cycle-20261203-151041.json`,
+`cycle-20261203-151154.json`, `cycle-20261203-151309.json`, and
+`cycle-20261203-151407.json`.
+
+The standalone native patch passed 26 Rust tests and both pinned
+real-weight greedy tests, including the transition across the
+attention-overlap limit. A fresh replay against signed `56692f3`
+matched another 78 requests and completions. The candidate source
+digest matched the source compiled on the Spark. The distinct
+native binaries passed the Responses and tool-call smoke checks.
+
+| Initial input tokens | Clients | Control / candidate aggregate tok/s | Control / candidate cold decode tok/s per stream | Control / candidate warm SSE-gap p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 21.61 / 21.54 | 39.92 / 39.79 | 108.68 / 108.72 ms |
+| 9,122 | 4 | 67.00 / 67.92 | 29.97 / 30.30 | 138.99 / 138.85 ms |
+| 9,122 | 8 | 90.99 / 91.80 | 24.22 / 24.36 | 161.78 / 208.87 ms |
+| 18,207 | 1 | 15.59 / 15.61 | 38.21 / 38.51 | 112.19 / 112.24 ms |
+| 18,207 | 4 | 47.13 / 47.04 | 26.03 / 25.67 | 153.30 / 152.51 ms |
+| 18,207 | 8 | 65.99 / 66.49 | 21.91 / 22.04 | 194.89 / 254.16 ms |
+
+Eight-client aggregate throughput improved at both input lengths
+in the standalone replay. The eight-client warm gap improved in
+the instrumented pair and increased in the standalone pair. The
+native change retains the repeatable reduction in capture work.
+Pinned vLLM still led standalone cold decode at one client on
+both lengths and at four clients on the shorter workload.
+
+The standalone build, unit, and real-weight receipts are
+`cycle-20261203-151607.json`, `cycle-20261203-151646.json`, and
+`cycle-20261203-151725.json`. Standalone HTTP receipts are
+`cycle-20261203-151822.json`, `cycle-20261203-151919.json`,
+`cycle-20261203-152017.json`, and `cycle-20261203-152131.json`
+in `shortlist-study/tail-study/production/`.
+
+The trace receipts are `cycle-20261203-150127.json`,
+`cycle-20261203-150241.json`, `cycle-20261203-150356.json`, and
+`cycle-20261203-150454.json`. The layer-sliced pair used
+`cycle-20261203-150709.json` and `cycle-20261203-150823.json`.
+Measurements are in `shortlist-study/tail-study/` under
+`results/autoresearch-qwen38-resident-admission-20261203/`.
+The offline tree receipts are `cycle-20261203-151156.json` and
+`cycle-20261203-151701.json` in the shortlist study's
+`cycles/results/`.
+
 ## 2026-12-03 Draft shortlist, FP8 split work, and shared KV reads
 
 The control was signed revision `56692f3` on the fixed GB10 with
