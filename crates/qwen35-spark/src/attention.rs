@@ -164,6 +164,20 @@ impl AttentionCache {
             pages,
         })
     }
+
+    pub(crate) fn copy_pages(
+        &mut self, source: std::ops::Range<usize>, dst: usize, stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(
+            source.end <= self.pages && dst < self.pages,
+            "invalid Qwen prefix page range"
+        );
+        self.data.copy_within_device(
+            source.start * PAGE_BYTES..source.end * PAGE_BYTES,
+            dst * PAGE_BYTES,
+            stream,
+        )
+    }
 }
 
 /// Physical page assignment and the length after appending the current token.

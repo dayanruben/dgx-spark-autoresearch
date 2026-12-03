@@ -89,6 +89,7 @@ check_pass "RtxSidecarMux (liveness)" specs/RtxSidecarMuxLiveness.cfg  specs/Rtx
 check_pass "VisionCache"              specs/VisionCache.cfg            specs/VisionCache.tla         auto
 check_pass "StructuredOutput"         specs/StructuredOutput.cfg       specs/StructuredOutput.tla    auto
 check_pass "Qwen35MtpScheduler"       specs/Qwen35MtpScheduler.cfg     specs/Qwen35MtpScheduler.tla  auto
+check_pass "Qwen38Scheduler"          specs/Qwen38Scheduler.cfg        specs/Qwen38Scheduler.tla     auto
 
 # 2. Broken-mutation configs must keep catching their exact real-world bugs.
 check_expected_fail "Gb300EngineDeadlock"            specs/Gb300EngineDeadlock.cfg            specs/Gb300Engine.tla         11 deadlock
@@ -121,4 +122,6 @@ check_expected_fail "StructuredOutputBroken"         specs/StructuredOutputBroke
 check_expected_fail "Qwen35MtpStaleSyncBug"          specs/Qwen35MtpSchedulerBrokenStaleSync.cfg specs/Qwen35MtpScheduler.tla    12 invariant
 check_expected_fail "Qwen35MtpRollbackBug"           specs/Qwen35MtpSchedulerBrokenRollback.cfg specs/Qwen35MtpScheduler.tla    12 invariant
 
-echo "=== All 24 specs (17 modules + 7 liveness) + 29 mutation checks verified ==="
+check_expected_fail "Qwen38ForeignPrefix"           specs/Qwen38SchedulerBrokenPrefix.cfg specs/Qwen38Scheduler.tla 12 invariant
+
+echo "=== All 25 specs (18 modules + 7 liveness) + 30 mutation checks verified ==="

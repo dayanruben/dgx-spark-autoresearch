@@ -1028,7 +1028,7 @@ fn top_k_effective(top_k: i32, vocab_size: usize) -> usize {
     }
 }
 
-fn build_top_kp_from_topk(
+pub(crate) fn build_top_kp_from_topk(
     vals: &[f32],
     idxs: &[i32],
     temperature: f32,
@@ -1085,7 +1085,7 @@ fn lookup_dist_prob(dist: &[(usize, f32)], tok_id: usize) -> f32 {
         .unwrap_or(0.0_f32)
 }
 
-fn sample_from_dist(dist: &[(usize, f32)], rng_state: &mut u64) -> u32 {
+pub(crate) fn sample_from_dist(dist: &[(usize, f32)], rng_state: &mut u64) -> u32 {
     let target = splitmix64_unit_f32(rng_state);
     let mut acc = 0.0_f32;
     let mut chosen = dist.first().map_or(0usize, |item| item.0);

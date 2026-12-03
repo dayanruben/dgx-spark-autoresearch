@@ -10,6 +10,7 @@ pub mod fp8;
 pub mod gdn;
 pub mod gguf;
 pub mod nvfp4;
+pub mod nvfp4_server;
 pub mod server;
 pub mod tokenizer;
 

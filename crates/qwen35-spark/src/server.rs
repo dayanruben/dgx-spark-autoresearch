@@ -11,7 +11,8 @@ use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,10 +21,11 @@ use ds_frontend::{IncompleteDetails, InputTokensDetails, OutputTokensDetails, Re
 use ds_server::sse_fsm::{SseEffect, SseInput, SseMachine, TerminalStatus};
 use serde_json::{Map, Value, json};
 
-use crate::engine::{EngineEvent, EngineHandle, FinishReason, RequestTimings, SamplingParams};
+use crate::engine::{EngineEvent, EngineHandle, EngineMetrics, FinishReason, RequestTimings, SamplingParams};
 use crate::tokenizer::{
     ChatFormatOptions, ChatMessage, ChatRole, DecodeMode, GenerationPrompt, ParsedToolCall,
-    ReasoningEffort, StreamEvent, StreamOutputParser, ThinkingHistory, ThinkingMode, ToolCall,
+    Qwen35Tokenizer, ReasoningEffort, StreamEvent, StreamOutputParser, ThinkingHistory,
+    ThinkingMode, ToolCall,
 };
 
 /// Default advertised model ID.
@@ -52,9 +54,86 @@ impl Default for ServerConfig {
 }
 
 struct ServerState {
-    engine: EngineHandle,
+    engine: Box<dyn ServingEngine>,
     model_id: String,
     req_seq: AtomicU64,
+}
+
+pub(crate) struct ServingConfig {
+    pub(crate) mode: &'static str,
+    pub(crate) context_length: usize,
+    pub(crate) temperature: f32,
+    pub(crate) top_k: i32,
+    pub(crate) top_p: f32,
+    pub(crate) default_effort: &'static str,
+    pub(crate) reject_over_context: bool,
+}
+
+pub(crate) struct GenerationEvents {
+    receiver: Receiver<EngineEvent>,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl GenerationEvents {
+    pub(crate) const fn new(receiver: Receiver<EngineEvent>, cancelled: Option<Arc<AtomicBool>>) -> Self {
+        Self { receiver, cancelled }
+    }
+}
+
+impl Iterator for GenerationEvents {
+    type Item = EngineEvent;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.receiver.recv().ok()
+    }
+}
+
+impl Drop for GenerationEvents {
+    fn drop(&mut self) {
+        if let Some(cancelled) = &self.cancelled {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) trait ServingEngine: Send + Sync {
+    fn serving_config(&self) -> ServingConfig;
+    fn tokenizer(&self) -> Arc<Qwen35Tokenizer>;
+    fn metrics(&self) -> &EngineMetrics;
+    fn boot_ms(&self) -> f64;
+    fn submit(&self, prompt: Vec<u32>, sampling: SamplingParams) -> Result<GenerationEvents>;
+    fn alive(&self) -> bool { true }
+}
+
+impl ServingEngine for EngineHandle {
+    fn serving_config(&self) -> ServingConfig {
+        let cfg = self.config();
+        ServingConfig {
+            mode: "qwen35_spark",
+            context_length: cfg.context_length,
+            temperature: cfg.default_temp,
+            top_k: cfg.default_top_k,
+            top_p: cfg.default_top_p,
+            default_effort: "medium",
+            reject_over_context: false,
+        }
+    }
+
+    fn tokenizer(&self) -> Arc<Qwen35Tokenizer> {
+        self.tokenizer()
+    }
+
+    fn metrics(&self) -> &EngineMetrics {
+        self.metrics()
+    }
+
+    fn boot_ms(&self) -> f64 {
+        self.boot_ms()
+    }
+
+    fn submit(&self, prompt: Vec<u32>, sampling: SamplingParams) -> Result<GenerationEvents> {
+        Ok(GenerationEvents::new(self.submit(prompt, sampling)?, None))
+    }
 }
 
 impl ServerState {
@@ -75,11 +154,20 @@ fn unix_timestamp() -> u64 {
 /// # Errors
 /// Returns an error if binding the TCP listener fails.
 pub fn run_server(engine: EngineHandle, config: ServerConfig) -> Result<()> {
+    let listener = bind(&config)?;
+    serve(&listener, Box::new(engine), config.model_id);
+    Ok(())
+}
+
+pub(crate) fn bind(config: &ServerConfig) -> Result<TcpListener> {
     let addr = format!("{}:{}", config.host, config.port);
-    let listener = TcpListener::bind(&addr).with_context(|| format!("failed to bind {addr}"))?;
+    TcpListener::bind(&addr).with_context(|| format!("failed to bind {addr}"))
+}
+
+pub(crate) fn serve(listener: &TcpListener, engine: Box<dyn ServingEngine>, model_id: String) {
     let state = Arc::new(ServerState {
         engine,
-        model_id: config.model_id,
+        model_id,
         req_seq: AtomicU64::new(0),
     });
 
@@ -92,7 +180,6 @@ pub fn run_server(engine: EngineHandle, config: ServerConfig) -> Result<()> {
             let _ = handle_connection(stream, &st);
         });
     }
-    Ok(())
 }
 
 struct HttpRequest {
@@ -231,16 +318,18 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     };
 
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") => write_json(
-            &mut stream,
-            "200 OK",
-            &json!({
-                "status": "ok",
-                "engine_mode": "qwen35_spark",
-                "model": state.model_id,
-                "context_length": state.engine.config().context_length
-            }),
-        ),
+        ("GET", "/health") => {
+            let cfg = state.engine.serving_config();
+            let (status, health) = if state.engine.alive() {
+                ("200 OK", "ok")
+            } else {
+                ("503 Service Unavailable", "unavailable")
+            };
+            write_json(&mut stream, status, &json!({
+                "status": health, "engine_mode": cfg.mode, "model": state.model_id,
+                "context_length": cfg.context_length
+            }))
+        }
         ("GET", "/v1/models") => {
             let now = unix_timestamp();
             write_json(
@@ -383,7 +472,7 @@ fn parse_chat_messages(raw_msgs: &[Value]) -> Result<Vec<ChatMessage>> {
     Ok(messages)
 }
 
-fn parse_thinking_options(body: &Value) -> ChatFormatOptions {
+fn parse_thinking_options(body: &Value, default_effort: &str) -> ChatFormatOptions {
     let effort_str = body
         .get("reasoning_effort")
         .and_then(Value::as_str)
@@ -392,7 +481,8 @@ fn parse_thinking_options(body: &Value) -> ChatFormatOptions {
                 .and_then(|r| r.get("effort"))
                 .and_then(Value::as_str)
         })
-        .unwrap_or("medium");
+        .or_else(|| body.get("chat_template_kwargs")?.get("reasoning_effort")?.as_str())
+        .unwrap_or(default_effort);
     let enable_thinking = body
         .get("chat_template_kwargs")
         .and_then(|kw| kw.get("enable_thinking"))
@@ -414,7 +504,14 @@ fn parse_thinking_options(body: &Value) -> ChatFormatOptions {
         },
         reasoning_effort,
         generation_prompt: GenerationPrompt::Include,
-        thinking_history: ThinkingHistory::Preserve,
+        thinking_history: if body.get("chat_template_kwargs")
+            .and_then(|opts| opts.get("preserve_thinking"))
+            .and_then(Value::as_bool) == Some(false)
+        {
+            ThinkingHistory::StripPriorTurns
+        } else {
+            ThinkingHistory::Preserve
+        },
     }
 }
 
@@ -424,6 +521,39 @@ fn parse_requested_max_tokens(body: &Value) -> Option<usize> {
         .or_else(|| body.get("max_output_tokens"))
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
+}
+
+fn prompt_tools(body: &Value, mode: &str) -> Result<Vec<Value>> {
+    let Some(tools) = body.get("tools").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    if mode != "qwen38_nvfp4" {
+        return Ok(tools.clone());
+    }
+    // The retained checkpoint's vLLM renderer emits the Chat Completions
+    // function schema for both request formats.
+    tools.iter().map(|tool| {
+        anyhow::ensure!(tool.get("type").and_then(Value::as_str) == Some("function"),
+            "NVIDIA Qwen accepts function tools");
+        let source = tool.get("function").unwrap_or(tool);
+        let name = source.get("name").and_then(Value::as_str).context("tool name is required")?;
+        let mut function = json!({"name": name, "description": source["description"], "parameters": source["parameters"]});
+        for key in ["strict", "defer_loading"] {
+            if let Some(value) = source.get(key).filter(|value| !value.is_null()) {
+                function[key] = value.clone();
+            }
+        }
+        let mut normalized = json!({"type": "function", "function": function});
+        if tool.get("function").is_some()
+            && let Some(value) = tool.get("defer_loading").filter(|value| !value.is_null())
+        {
+            if source.get("defer_loading").is_none_or(Value::is_null) {
+                normalized["function"]["defer_loading"] = value.clone();
+            }
+            normalized["defer_loading"] = value.clone();
+        }
+        Ok(normalized)
+    }).collect()
 }
 
 fn parse_sampling(body: &Value, default_temp: f32, default_top_k: i32, default_top_p: f32) -> SamplingParams {
@@ -472,6 +602,16 @@ fn clamp_max_tokens_to_window(
         return None;
     }
     Some(requested_max.map_or(remaining, |req| req.clamp(1, remaining)))
+}
+
+impl ServingConfig {
+    fn output_limit(&self, requested: Option<usize>, prompt: usize) -> Option<usize> {
+        let remaining = self.context_length.saturating_sub(prompt);
+        if self.reject_over_context && requested.is_some_and(|tokens| tokens > remaining) {
+            return None;
+        }
+        clamp_max_tokens_to_window(requested, prompt, self.context_length)
+    }
 }
 
 fn format_openai_tool_call(index: usize, call: &ParsedToolCall, call_id: &str) -> Value {
@@ -544,15 +684,15 @@ fn handle_chat_completions(
             );
         }
     };
-    let tools = body
-        .get("tools")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let opts = parse_thinking_options(&body);
-    let cfg = state.engine.config();
+    let cfg = state.engine.serving_config();
+    let tools = match prompt_tools(&body, cfg.mode) {
+        Ok(tools) => tools,
+        Err(err) => return write_json(stream, "400 Bad Request",
+            &json!({"error": {"message": err.to_string(), "type": "invalid_request_error"}})),
+    };
+    let opts = parse_thinking_options(&body, cfg.default_effort);
     let requested_max = parse_requested_max_tokens(&body);
-    let mut sampling = parse_sampling(&body, cfg.default_temp, cfg.default_top_k, cfg.default_top_p);
+    let mut sampling = parse_sampling(&body, cfg.temperature, cfg.top_k, cfg.top_p);
     let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let tok = state.engine.tokenizer();
@@ -568,13 +708,13 @@ fn handle_chat_completions(
     };
     let total_prompt_tokens = prompt_tokens.len();
     let Some(clamped_max) =
-        clamp_max_tokens_to_window(requested_max, total_prompt_tokens, cfg.context_length)
+        cfg.output_limit(requested_max, total_prompt_tokens)
     else {
         return write_json(
             stream,
             "400 Bad Request",
             &json!({"error": {
-                "message": format!("Prompt length {total_prompt_tokens} meets or exceeds context limit {}", cfg.context_length),
+                "message": format!("Prompt of {total_prompt_tokens} tokens and requested output exceed the context limit of {}", cfg.context_length),
                 "type": "invalid_request_error",
                 "code": "context_length_exceeded"
             }}),
@@ -942,15 +1082,15 @@ fn handle_responses(
             );
         }
     };
-    let tools = body
-        .get("tools")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let opts = parse_thinking_options(&body);
-    let cfg = state.engine.config();
+    let cfg = state.engine.serving_config();
+    let tools = match prompt_tools(&body, cfg.mode) {
+        Ok(tools) => tools,
+        Err(err) => return write_json(stream, "400 Bad Request",
+            &json!({"error": {"message": err.to_string(), "type": "invalid_request_error"}})),
+    };
+    let opts = parse_thinking_options(&body, cfg.default_effort);
     let requested_max = parse_requested_max_tokens(&body);
-    let mut sampling = parse_sampling(&body, cfg.default_temp, cfg.default_top_k, cfg.default_top_p);
+    let mut sampling = parse_sampling(&body, cfg.temperature, cfg.top_k, cfg.top_p);
     let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let tok = state.engine.tokenizer();
@@ -966,13 +1106,13 @@ fn handle_responses(
     };
     let total_prompt_tokens = prompt_tokens.len();
     let Some(clamped_max) =
-        clamp_max_tokens_to_window(requested_max, total_prompt_tokens, cfg.context_length)
+        cfg.output_limit(requested_max, total_prompt_tokens)
     else {
         return write_json(
             stream,
             "400 Bad Request",
             &json!({"error": {
-                "message": format!("Prompt length {total_prompt_tokens} meets or exceeds context limit {}", cfg.context_length),
+                "message": format!("Prompt of {total_prompt_tokens} tokens and requested output exceed the context limit of {}", cfg.context_length),
                 "type": "invalid_request_error",
                 "code": "context_length_exceeded"
             }}),
@@ -1272,11 +1412,11 @@ mod tests {
     #[test]
     fn qwen_responses_respects_reasoning_effort_none() {
         assert_eq!(
-            parse_thinking_options(&json!({"reasoning": {"effort": "none"}})).thinking,
+            parse_thinking_options(&json!({"reasoning": {"effort": "none"}}), "medium").thinking,
             ThinkingMode::Disabled,
         );
         assert_eq!(
-            parse_thinking_options(&json!({"reasoning": {"effort": "medium"}})).thinking,
+            parse_thinking_options(&json!({"reasoning": {"effort": "medium"}}), "medium").thinking,
             ThinkingMode::Enabled,
         );
     }
@@ -1298,6 +1438,16 @@ mod tests {
         assert_eq!(msgs[2].reasoning_content.as_deref(), Some("thinking"));
         assert_eq!(msgs[2].tool_calls.len(), 1);
         assert_eq!(msgs[3].role, ChatRole::Tool);
+    }
+
+    #[test]
+    fn nvidia_qwen_normalizes_responses_function_tools() {
+        let flat = json!({"tools": [{"type":"function", "name":"check", "strict":true}]});
+        let nested = json!({"tools": [{"type":"function", "function": {"name":"check", "strict":true}}]});
+        let actual = super::prompt_tools(&flat, "qwen38_nvfp4").expect("Responses function tool");
+        assert_eq!(actual, super::prompt_tools(&nested, "qwen38_nvfp4").expect("chat function tool"));
+        assert_eq!(serde_json::to_string(&actual[0]).expect("normalized schema"),
+            r#"{"type":"function","function":{"name":"check","description":null,"parameters":null,"strict":true}}"#);
     }
 
     #[test]

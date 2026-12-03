@@ -8,9 +8,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fmt::{self, Write as _};
+use std::path::Path;
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -196,9 +197,10 @@ struct TokenizerMeta {
     pad_token_id: u32,
     add_bos_token: bool,
     chat_template: Option<String>,
+    hf_encoder: Option<Box<tokenizers::Tokenizer>>,
 }
 
-/// Exact Qwen3.5 GPT-2 byte-level BPE tokenizer loaded from GGUF metadata.
+/// Qwen text tokenization and streaming byte decoding from the checkpoint vocabulary.
 pub struct Qwen35Tokenizer {
     tokens: Vec<String>,
     token_types: Vec<TokenType>,
@@ -214,6 +216,7 @@ pub struct Qwen35Tokenizer {
     pad_token_id: u32,
     add_bos_token: bool,
     chat_template: Option<String>,
+    hf_encoder: Option<Box<tokenizers::Tokenizer>>,
 }
 
 impl fmt::Debug for Qwen35Tokenizer {
@@ -287,8 +290,59 @@ impl Qwen35Tokenizer {
             pad_token_id,
             add_bos_token,
             chat_template,
+            hf_encoder: None,
         };
         Self::from_parts(tokens, merges_raw, raw_types, meta)
+    }
+
+    pub(crate) fn from_hf_checkpoint(directory: &Path) -> Result<Self> {
+        use ds_config::qwen35::{BOS_TOKEN_ID, EOS_TOKEN_ID, NUM_MERGES, PAD_TOKEN_ID, VOCAB_SIZE};
+
+        #[derive(Deserialize)]
+        struct Model {
+            merges: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct Metadata {
+            model: Model,
+        }
+
+        let path = directory.join("tokenizer.json");
+        let hf = tokenizers::Tokenizer::from_file(&path)
+            .map_err(|err| anyhow!("load {}: {err}", path.display()))?;
+        let Metadata { model } = serde_json::from_reader(std::fs::File::open(&path)?)
+            .context("read NVIDIA Qwen BPE merge metadata")?;
+        ensure!(
+            model.merges.len() == NUM_MERGES
+                && hf.token_to_id("<|endoftext|>") == Some(BOS_TOKEN_ID)
+                && hf.token_to_id("<|im_end|>") == Some(EOS_TOKEN_ID),
+            "NVIDIA Qwen tokenizer is incompatible with the checkpoint"
+        );
+        let mut tokens = vec![String::new(); VOCAB_SIZE];
+        // Any model output rows past the tokenizer vocabulary are unused.
+        let mut types = vec![5; VOCAB_SIZE];
+        for (token, id) in hf.get_vocab(false) {
+            let index = usize::try_from(id)?;
+            ensure!(index < VOCAB_SIZE, "invalid NVIDIA Qwen vocabulary ID {id}");
+            tokens[index] = token;
+            types[index] = 1;
+        }
+        for (id, token) in hf.get_added_tokens_decoder() {
+            let index = usize::try_from(id)?;
+            ensure!(index < VOCAB_SIZE, "invalid NVIDIA Qwen added token ID {id}");
+            tokens[index] = token.content;
+            types[index] = if token.special { 3 } else { 4 };
+        }
+
+        let meta = TokenizerMeta {
+            bos_token_id: BOS_TOKEN_ID,
+            eos_token_id: EOS_TOKEN_ID,
+            pad_token_id: PAD_TOKEN_ID,
+            add_bos_token: false,
+            chat_template: Some(std::fs::read_to_string(directory.join("chat_template.jinja"))?),
+            hf_encoder: Some(Box::new(hf)),
+        };
+        Self::from_parts(tokens, &model.merges, Some(&types), meta)
     }
 
     fn from_parts(
@@ -387,6 +441,7 @@ impl Qwen35Tokenizer {
             pad_token_id: meta.pad_token_id,
             add_bos_token: meta.add_bos_token,
             chat_template: meta.chat_template,
+            hf_encoder: meta.hf_encoder,
         })
     }
 
@@ -546,6 +601,13 @@ impl Qwen35Tokenizer {
         tools: &[serde_json::Value],
         options: ChatFormatOptions,
     ) -> Result<Vec<u32>> {
+        if let Some(encoder) = &self.hf_encoder {
+            let prompt = render_chat_prompt(messages, tools, options, spaced_json)?;
+            return encoder
+                .encode(prompt, false)
+                .map(|encoded| encoded.get_ids().to_vec())
+                .map_err(|err| anyhow!("encode NVIDIA Qwen prompt: {err}"));
+        }
         let prompt = format_chat_prompt(messages, tools, options)?;
         Ok(self.encode_with_mode(&prompt, SpecialTokenMode::Parse))
     }
@@ -704,6 +766,46 @@ impl Qwen35Tokenizer {
             idx = symbols[idx].next;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the retained Spark checkpoint and QWEN38_CHAT_TOKEN_REFERENCE"]
+fn nvidia_qwen_chat_tokens_match_transformers() -> Result<()> {
+    #[derive(Deserialize)]
+    struct Trace {
+        name: String,
+        messages: Vec<ChatMessage>,
+        tools: Vec<serde_json::Value>,
+        thinking: bool,
+        effort: String,
+        preserve: bool,
+        ids: Vec<u32>,
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tokenizer = Qwen35Tokenizer::from_hf_checkpoint(&root.join("models/qwen38-nvfp4"))?;
+    let fixture = std::env::var_os("QWEN38_CHAT_TOKEN_REFERENCE").context(
+        "set the fixture generated by scripts/capture_qwen38_chat_tokens.py",
+    )?;
+    let scenarios: Vec<Trace> = serde_json::from_reader(std::fs::File::open(fixture)?)?;
+    ensure!(!scenarios.is_empty(), "empty reference tokenizer fixture");
+    for trace in scenarios {
+        let actual = tokenizer.encode_chat(&trace.messages, &trace.tools, ChatFormatOptions {
+            thinking: if trace.thinking { ThinkingMode::Enabled } else { ThinkingMode::Disabled },
+            reasoning_effort: match trace.effort.as_str() {
+                "low" => ReasoningEffort::Low,
+                "medium" => ReasoningEffort::Medium,
+                _ => ReasoningEffort::XHigh,
+            },
+            generation_prompt: GenerationPrompt::Include,
+            thinking_history: if trace.preserve { ThinkingHistory::Preserve } else { ThinkingHistory::StripPriorTurns },
+        })?;
+        let shared = actual.iter().zip(&trace.ids).take_while(|(left, right)| left == right).count();
+        ensure!(shared == actual.len() && shared == trace.ids.len(),
+            "{} token IDs diverge at index {shared}: actual {:?}, expected {:?}, lengths {}/{}",
+            trace.name, actual.get(shared), trace.ids.get(shared), actual.len(), trace.ids.len());
+    }
+    Ok(())
 }
 
 enum TextFragment<'a> {
@@ -970,6 +1072,17 @@ pub fn format_chat_prompt(
     tools: &[serde_json::Value],
     options: ChatFormatOptions,
 ) -> Result<String> {
+    render_chat_prompt(messages, tools, options, serde_json::to_string)
+}
+
+type JsonSerializer = fn(&serde_json::Value) -> serde_json::Result<String>;
+
+fn render_chat_prompt(
+    messages: &[ChatMessage],
+    tools: &[serde_json::Value],
+    options: ChatFormatOptions,
+    serialize: JsonSerializer,
+) -> Result<String> {
     ensure!(!messages.is_empty(), "No messages provided.");
 
     let reasoning_instructions = match options.thinking {
@@ -983,7 +1096,7 @@ pub fn format_chat_prompt(
 
     let last_query_index = find_last_user_query_index(messages)?;
     let mut out = String::with_capacity(512);
-    write_chat_system_header(&mut out, &messages[0], tools, reasoning_instructions)?;
+    write_chat_system_header(&mut out, &messages[0], tools, reasoning_instructions, serialize)?;
 
     for (idx, msg) in messages.iter().enumerate() {
         let content = msg.content.trim();
@@ -1004,7 +1117,7 @@ pub fn format_chat_prompt(
                 } else {
                     ThinkingMode::Disabled
                 };
-                write_assistant_message(&mut out, msg, content, history_mode)?;
+                write_assistant_message(&mut out, msg, content, history_mode, serialize)?;
             }
             ChatRole::Tool => {
                 let prev_is_tool = idx > 0 && messages[idx - 1].role == ChatRole::Tool;
@@ -1051,6 +1164,7 @@ fn write_chat_system_header(
     first: &ChatMessage,
     tools: &[serde_json::Value],
     reasoning_instructions: &str,
+    serialize: JsonSerializer,
 ) -> Result<()> {
     if !tools.is_empty() {
         out.push_str("<|im_start|>system\n");
@@ -1062,7 +1176,7 @@ fn write_chat_system_header(
         for tool in tools {
             out.push('\n');
             let serialized =
-                serde_json::to_string(tool).context("failed to serialize tool definition")?;
+                serialize(tool).context("failed to serialize tool definition")?;
             out.push_str(&serialized);
         }
         out.push_str("\n</tools>");
@@ -1103,6 +1217,7 @@ fn write_assistant_message(
     msg: &ChatMessage,
     content: &str,
     thinking_mode: ThinkingMode,
+    serialize: JsonSerializer,
 ) -> Result<()> {
     if thinking_mode == ThinkingMode::Enabled {
         let reasoning = msg.reasoning_content.as_deref().unwrap_or("").trim();
@@ -1129,7 +1244,7 @@ fn write_assistant_message(
             match arg_val {
                 serde_json::Value::String(s) => out.push_str(s),
                 other => {
-                    let json = serde_json::to_string(other)
+                    let json = serialize(other)
                         .context("failed to serialize tool argument")?;
                     out.push_str(&json);
                 }
@@ -1140,6 +1255,42 @@ fn write_assistant_message(
     }
     out.push_str("<|im_end|>\n");
     Ok(())
+}
+
+// Transformers supplies Jinja with json.dumps defaults and keeps Unicode text.
+fn spaced_json(value: &serde_json::Value) -> serde_json::Result<String> {
+    fn write_value(out: &mut String, value: &serde_json::Value) -> serde_json::Result<()> {
+        match value {
+            serde_json::Value::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index != 0 {
+                        out.push_str(", ");
+                    }
+                    write_value(out, item)?;
+                }
+                out.push(']');
+            }
+            serde_json::Value::Object(fields) => {
+                out.push('{');
+                for (index, (name, item)) in fields.iter().enumerate() {
+                    if index != 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&serde_json::to_string(name)?);
+                    out.push_str(": ");
+                    write_value(out, item)?;
+                }
+                out.push('}');
+            }
+            _ => out.push_str(&serde_json::to_string(value)?),
+        }
+        Ok(())
+    }
+
+    let mut out = String::new();
+    write_value(&mut out, value)?;
+    Ok(out)
 }
 
 // ============================================================================

@@ -1,0 +1,958 @@
+//! Chunked prompt execution and packed decode for the NVIDIA Qwen checkpoint.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use anyhow::{Context, Result, ensure};
+use ds_config::qwen35::{CONTEXT_LENGTH, VOCAB_SIZE};
+
+use crate::QWEN38_PREFILL_CHUNK_ROWS;
+use crate::attention::{AttentionBatch, AttentionChunk, AttentionRow, PAGE_TOKENS};
+use crate::cuda::{Q35Buf, Q35Graph, Q35Stream, check_cuda, ffi};
+use crate::decode::{PromptOutput, Qwen38Decode, Qwen38PrefixState, Qwen38PromptScratch};
+use crate::engine::{
+    EngineEvent, EngineMetrics, FinishReason, MAX_DECODE_BATCH, RequestTimings, SamplingParams,
+    build_top_kp_from_topk, sample_from_dist,
+};
+use crate::gdn::GdnSlotMap;
+use crate::server::{self, GenerationEvents, ServerConfig, ServingConfig, ServingEngine};
+use crate::tokenizer::Qwen35Tokenizer;
+
+/// Advertised ID for the fixed NVIDIA checkpoint.
+pub const MODEL_ID: &str = "nvidia/Qwen3.8-27B-NVFP4";
+const CHUNK: usize = QWEN38_PREFILL_CHUNK_ROWS;
+const PAGES_PER_SLOT: usize = CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
+const GPU_TOP_K: i32 = 64;
+
+/// Serve the fixed NVIDIA Qwen checkpoint with its full text context per slot.
+///
+/// # Errors
+/// Returns an error if the port cannot bind, the checkpoint or allocation is
+/// incompatible, or the worker cannot start.
+pub fn run_server(mut config: ServerConfig, max_slots: usize) -> Result<()> {
+    let listener = server::bind(&config)?;
+    config.model_id = MODEL_ID.to_string();
+    server::serve(
+        &listener,
+        Box::new(Handle::load(max_slots)?),
+        config.model_id,
+    );
+    Ok(())
+}
+
+struct Request {
+    prompt: Vec<u32>,
+    sampling: SamplingParams,
+    events: Sender<EngineEvent>,
+    cancelled: Arc<AtomicBool>,
+}
+
+enum Command {
+    Submit(Request),
+    Shutdown,
+}
+
+struct Handle {
+    command: Sender<Command>,
+    tokenizer: Arc<Qwen35Tokenizer>,
+    metrics: Arc<EngineMetrics>,
+    boot_ms: f64,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Handle {
+    fn load(max_slots: usize) -> Result<Self> {
+        ensure!(
+            (1..=MAX_DECODE_BATCH).contains(&max_slots),
+            "NVIDIA Qwen needs 1..={MAX_DECODE_BATCH} request slots"
+        );
+        let started = Instant::now();
+        let model = ds_config::require_qwen38_nvfp4()?;
+        let tokenizer = Arc::new(Qwen35Tokenizer::from_hf_checkpoint(&model)?);
+        let worker_tokenizer = Arc::clone(&tokenizer);
+        let metrics = Arc::new(EngineMetrics::default());
+        let worker_metrics = Arc::clone(&metrics);
+        let (command, receiver) = mpsc::channel();
+        let (ready, startup) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("qwen38-nvfp4".into())
+            .spawn(move || {
+                // Keep the CUDA stream and its cuBLAS handles on their owning thread.
+                let mut worker = match Worker::load(max_slots, worker_tokenizer) {
+                    Ok(worker) => worker,
+                    Err(err) => {
+                        let _ = ready.send(Err(err));
+                        return;
+                    }
+                };
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                if let Err(err) = worker.run(&receiver, &worker_metrics) {
+                    worker.fail_requests(&receiver, &format!("{err:#}"));
+                }
+            })?;
+        startup
+            .recv()
+            .context("NVIDIA Qwen worker exited during startup")??;
+        Ok(Self {
+            command,
+            tokenizer,
+            metrics,
+            boot_ms: milliseconds(started),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl ServingEngine for Handle {
+    fn serving_config(&self) -> ServingConfig {
+        ServingConfig {
+            mode: "qwen38_nvfp4",
+            context_length: CONTEXT_LENGTH,
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            default_effort: "xhigh",
+            reject_over_context: true,
+        }
+    }
+
+    fn tokenizer(&self) -> Arc<Qwen35Tokenizer> {
+        Arc::clone(&self.tokenizer)
+    }
+
+    fn metrics(&self) -> &EngineMetrics {
+        &self.metrics
+    }
+
+    fn boot_ms(&self) -> f64 {
+        self.boot_ms
+    }
+
+    fn submit(&self, prompt: Vec<u32>, sampling: SamplingParams) -> Result<GenerationEvents> {
+        ensure!(
+            !prompt.is_empty()
+                && sampling.max_tokens > 0
+                && prompt.len().saturating_add(sampling.max_tokens) <= CONTEXT_LENGTH,
+            "NVIDIA Qwen request exceeds its {CONTEXT_LENGTH}-token context or has no tokens"
+        );
+        ensure!(
+            sampling.temperature.is_finite()
+                && sampling.top_p.is_finite()
+                && sampling.top_p > 0.0
+                && sampling.top_p <= 1.0,
+            "invalid NVIDIA Qwen sampling parameters"
+        );
+        let (events, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.command
+            .send(Command::Submit(Request {
+                prompt,
+                sampling,
+                events,
+                cancelled: Arc::clone(&cancelled),
+            }))
+            .context("NVIDIA Qwen scheduler stopped")?;
+        Ok(GenerationEvents::new(receiver, Some(cancelled)))
+    }
+
+    fn alive(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.command.send(Command::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Job {
+    request: Request,
+    position: usize,
+    cached: usize,
+    started: Instant,
+    prompt_ms: f64,
+    decode_started: Option<Instant>,
+    next: Option<u32>,
+    emitted: usize,
+}
+
+#[derive(Clone, Copy)]
+enum SnapshotAction {
+    Keep,
+    Replace,
+}
+
+impl Job {
+    fn chunk_end(&self) -> usize {
+        (self.position + CHUNK).min(self.request.prompt.len())
+    }
+
+    fn snapshot_action(&self, end: usize) -> SnapshotAction {
+        let remaining = self.request.prompt.len() - end;
+        if (1..=CHUNK).contains(&remaining) {
+            SnapshotAction::Replace
+        } else {
+            SnapshotAction::Keep
+        }
+    }
+
+    fn send(&self, event: EngineEvent) -> bool {
+        self.request.events.send(event).is_ok()
+    }
+
+    fn accept(&mut self, token: u32, tokenizer: &Qwen35Tokenizer, metrics: &EngineMetrics) -> bool {
+        if tokenizer.is_eog(token) {
+            self.finish(FinishReason::Stop);
+            return false;
+        }
+        if !self.send(EngineEvent::Token(token)) {
+            return false;
+        }
+        let keep = self.record_token(token);
+        metrics
+            .generated_tokens_total
+            .fetch_add(1, Ordering::Relaxed);
+        if !keep {
+            self.finish(FinishReason::Length);
+        }
+        keep
+    }
+
+    fn record_token(&mut self, token: u32) -> bool {
+        self.emitted += 1;
+        self.next = Some(token);
+        self.emitted < self.request.sampling.max_tokens
+    }
+
+    fn finish(&self, finish_reason: FinishReason) {
+        let _ = self.send(EngineEvent::Done {
+            finish_reason,
+            timings: RequestTimings {
+                prompt_n: self.request.prompt.len() - self.cached,
+                cache_n: self.cached,
+                prompt_ms: self.prompt_ms,
+                predicted_n: self.emitted,
+                predicted_ms: self.decode_started.map_or(0.0, milliseconds),
+            },
+        });
+    }
+
+    fn sample_parameters(&self) -> (&SamplingParams, u64) {
+        let sampling = &self.request.sampling;
+        (
+            sampling,
+            sampling
+                .seed
+                .wrapping_add(u64::try_from(self.emitted).unwrap_or(0)),
+        )
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    prefix: Vec<u32>,
+    job: Option<Job>,
+}
+
+impl Slot {
+    fn reusable(&self, prompt: &[u32]) -> usize {
+        if self.prefix.len() < prompt.len() && prompt.starts_with(&self.prefix) {
+            self.prefix.len()
+        } else {
+            0
+        }
+    }
+
+    fn start(&mut self, request: Request) -> usize {
+        let cached = self.reusable(&request.prompt);
+        if cached == 0 {
+            self.prefix.clear();
+        }
+        self.job = Some(Job {
+            request,
+            position: cached,
+            cached,
+            started: Instant::now(),
+            prompt_ms: 0.0,
+            decode_started: None,
+            next: None,
+            emitted: 0,
+        });
+        cached
+    }
+
+    fn commit_chunk(&mut self, end: usize, snapshot: SnapshotAction) -> Result<&mut Job> {
+        let job = self.job.as_mut().context("selected prefill job")?;
+        job.position = end;
+        if matches!(snapshot, SnapshotAction::Replace) {
+            self.prefix.clear();
+            self.prefix.extend_from_slice(&job.request.prompt[..end]);
+        }
+        Ok(job)
+    }
+
+    fn commit_import(&mut self, end: usize, snapshot: SnapshotAction) -> Result<()> {
+        let begin = self
+            .job
+            .as_ref()
+            .context("prefix destination job")?
+            .position;
+        let job = self.commit_chunk(end, snapshot)?;
+        job.cached += end - begin;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrefixImport {
+    slot: usize,
+    end: usize,
+    saved: bool,
+}
+
+fn best_import(slots: &[Slot], index: usize) -> Option<PrefixImport> {
+    let job = slots[index].job.as_ref()?;
+    let mut best = None;
+    let mut longest = job.position;
+    for (slot, source) in slots.iter().enumerate() {
+        if slot == index {
+            continue;
+        }
+        let mut consider = |candidate: &[u32], saved| {
+            if candidate.len() > longest
+                && candidate.len() < job.request.prompt.len()
+                && job.request.prompt.starts_with(candidate)
+            {
+                longest = candidate.len();
+                best = Some(PrefixImport {
+                    slot,
+                    end: longest,
+                    saved,
+                });
+            }
+        };
+        consider(&source.prefix, true);
+        if let Some(active) = &source.job
+            && active.next.is_none()
+            && active.position < active.request.prompt.len()
+            && active.position.is_multiple_of(CHUNK)
+        {
+            consider(&active.request.prompt[..active.position], false);
+        }
+    }
+    best
+}
+
+struct DecodeGraph {
+    graph: Q35Graph,
+    batch: AttentionBatch,
+    _slots: GdnSlotMap,
+}
+
+struct Worker {
+    // Drop the graphs before releasing the allocations they reference.
+    graphs: HashMap<u16, DecodeGraph>,
+    model: Qwen38Decode,
+    prefill: AttentionBatch,
+    scratch: Qwen38PromptScratch,
+    snapshots: Qwen38PrefixState,
+    slots: Vec<Slot>,
+    pages: Vec<Vec<usize>>,
+    arena_pages: usize,
+    tokenizer: Arc<Qwen35Tokenizer>,
+    sampler: Sampler,
+    queue: VecDeque<Request>,
+    next_prefill: usize,
+}
+
+impl Worker {
+    fn load(count: usize, tokenizer: Arc<Qwen35Tokenizer>) -> Result<Self> {
+        let arena_pages = count * PAGES_PER_SLOT + 1;
+        let model = Qwen38Decode::load(count, arena_pages, CONTEXT_LENGTH)?;
+        let pages: Vec<Vec<_>> = (0..count)
+            .map(|slot| (slot * PAGES_PER_SLOT + 1..=(slot + 1) * PAGES_PER_SLOT).collect())
+            .collect();
+        let prefill = AttentionBatch::upload(
+            &pages
+                .iter()
+                .map(|pages| page_row(pages))
+                .collect::<Vec<_>>(),
+            arena_pages,
+            CONTEXT_LENGTH,
+            model.stream(),
+        )?;
+        let scratch = model.prompt_scratch(CHUNK)?;
+        let snapshots = model.prefix_state()?;
+        let sampler = Sampler::new(count)?;
+        model.stream().sync()?;
+        Ok(Self {
+            graphs: HashMap::new(),
+            model,
+            prefill,
+            scratch,
+            snapshots,
+            slots: (0..count).map(|_| Slot::default()).collect(),
+            pages,
+            arena_pages,
+            tokenizer,
+            sampler,
+            queue: VecDeque::new(),
+            next_prefill: 0,
+        })
+    }
+
+    fn run(&mut self, rx: &Receiver<Command>, metrics: &EngineMetrics) -> Result<()> {
+        loop {
+            if self.slots.iter().all(|slot| slot.job.is_none()) && self.queue.is_empty() {
+                match rx.recv() {
+                    Ok(Command::Submit(request)) => self.queue.push_back(request),
+                    Ok(Command::Shutdown) | Err(_) => return Ok(()),
+                }
+            }
+            for command in rx.try_iter().take(MAX_DECODE_BATCH) {
+                match command {
+                    Command::Submit(request) => self.queue.push_back(request),
+                    Command::Shutdown => return Ok(()),
+                }
+            }
+            for slot in &mut self.slots {
+                if slot
+                    .job
+                    .as_ref()
+                    .is_some_and(|job| job.request.cancelled.load(Ordering::Relaxed))
+                {
+                    slot.job = None;
+                }
+            }
+            self.admit(metrics)?;
+            metrics.active_slots.store(
+                self.slots.iter().filter(|slot| slot.job.is_some()).count(),
+                Ordering::Relaxed,
+            );
+            self.advance_prefill(metrics)?;
+            self.advance_decode(metrics)?;
+        }
+    }
+
+    fn admit(&mut self, metrics: &EngineMetrics) -> Result<()> {
+        while let Some(request) = self.queue.front() {
+            let Some((slot, _)) = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.job.is_none())
+                .map(|(index, slot)| (index, slot.reusable(&request.prompt)))
+                .max_by_key(|&(index, cached)| (cached, std::cmp::Reverse(index)))
+            else {
+                break;
+            };
+            let request = self.queue.pop_front().context("request queue head")?;
+            if request.cancelled.load(Ordering::Relaxed) {
+                continue;
+            }
+            if self.slots[slot].start(request) == 0 {
+                self.model.reset_row(slot)?;
+            } else {
+                self.model.restore_prefix(slot, &self.snapshots)?;
+            }
+            metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn advance_prefill(&mut self, metrics: &EngineMetrics) -> Result<()> {
+        let count = self.slots.len();
+        let Some(index) = (0..count)
+            .map(|i| (i + self.next_prefill) % count)
+            .find(|&i| {
+                self.slots[i]
+                    .job
+                    .as_ref()
+                    .is_some_and(|job| job.next.is_none())
+            })
+        else {
+            return Ok(());
+        };
+        self.next_prefill = (index + 1) % count;
+        if let Some(import) = best_import(&self.slots, index) {
+            return self.import_prefix(index, import);
+        }
+        let slot = &mut self.slots[index];
+        let job = slot.job.as_mut().context("selected prefill job")?;
+        let prompt = &job.request.prompt;
+        let begin = job.position;
+        let end = job.chunk_end();
+        let final_chunk = end == prompt.len();
+        let snapshot = job.snapshot_action(end);
+        let output = if final_chunk {
+            PromptOutput::LastTokenLogits
+        } else {
+            PromptOutput::CacheOnly
+        };
+        self.model
+            .set_prompt_tokens(&mut self.scratch, &prompt[begin..end])?;
+        self.model.prefill(
+            &AttentionChunk::new(&self.prefill, index, begin, end - begin)?,
+            &mut self.scratch,
+            output,
+        )?;
+        if final_chunk {
+            let [token, ..] = self.sampler.sample(
+                self.scratch.logits(),
+                std::iter::once(job.sample_parameters()),
+                self.model.stream(),
+            )?;
+            let job = slot.commit_chunk(end, SnapshotAction::Keep)?;
+            job.prompt_ms = milliseconds(job.started);
+            let prompt_n = end - job.cached;
+            metrics
+                .prompt_tokens_total
+                .fetch_add(u64::try_from(prompt_n)?, Ordering::Relaxed);
+            metrics
+                .prefix_cache_queries_total
+                .fetch_add(u64::try_from(end)?, Ordering::Relaxed);
+            if job.cached != 0 {
+                metrics
+                    .cached_tokens_total
+                    .fetch_add(u64::try_from(job.cached)?, Ordering::Relaxed);
+                metrics
+                    .prefix_cache_hits_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let live = job.send(EngineEvent::PrefillDone {
+                prompt_n,
+                cache_n: job.cached,
+                prompt_ms: job.prompt_ms,
+            });
+            job.decode_started = Some(Instant::now());
+            if !live || !job.accept(token, &self.tokenizer, metrics) {
+                slot.job = None;
+            }
+        } else {
+            // Save only the last completed chunk before scoring the prompt. Its
+            // KV pages stay in this slot and the recurrent state can be restored
+            // after decoding a different continuation.
+            if matches!(snapshot, SnapshotAction::Replace) {
+                slot.prefix.clear();
+                self.model.save_prefix(index, &mut self.snapshots)?;
+            }
+            self.model.stream().sync()?;
+            slot.commit_chunk(end, snapshot)?;
+        }
+        Ok(())
+    }
+
+    fn import_prefix(&mut self, index: usize, import: PrefixImport) -> Result<()> {
+        let slot = &mut self.slots[index];
+        let job = slot.job.as_ref().context("prefix destination job")?;
+        let snapshot = job.snapshot_action(import.end);
+        self.model.copy_prompt_prefix(
+            import.slot,
+            index,
+            job.position..import.end,
+            import.saved.then_some(&self.snapshots),
+        )?;
+        if matches!(snapshot, SnapshotAction::Replace) {
+            self.model.save_prefix(index, &mut self.snapshots)?;
+        }
+        self.model.stream().sync()?;
+        slot.commit_import(import.end, snapshot)
+    }
+
+    fn advance_decode(&mut self, metrics: &EngineMetrics) -> Result<()> {
+        let mut indices = [0; MAX_DECODE_BATCH];
+        let mut tokens = [0; MAX_DECODE_BATCH];
+        let mut lengths = [0; MAX_DECODE_BATCH];
+        let mut count = 0;
+        let mut mask = 0_u16;
+        for (slot, state) in self.slots.iter().enumerate() {
+            if let Some(job) = &state.job
+                && let Some(token) = job.next
+            {
+                mask |= 1 << slot;
+                indices[count] = slot;
+                tokens[count] = token;
+                lengths[count] = job.position + 1;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let rows = &indices[..count];
+        self.model.set_packed_tokens(&tokens[..count])?;
+        let graph = match self.graphs.entry(mask) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Self::capture(
+                &mut self.model,
+                rows,
+                &self.pages,
+                self.arena_pages,
+            )?),
+        };
+        graph
+            .batch
+            .set_lengths(&lengths[..count], self.model.stream())?;
+        graph.graph.launch(self.model.stream())?;
+        let samples = self.sampler.sample(
+            self.model.logits(),
+            rows.iter()
+                .filter_map(|&i| self.slots[i].job.as_ref().map(Job::sample_parameters)),
+            self.model.stream(),
+        )?;
+        for (&index, token) in rows.iter().zip(samples) {
+            let slot = &mut self.slots[index];
+            let job = slot.job.as_mut().context("selected decode job")?;
+            job.position += 1;
+            if !job.accept(token, &self.tokenizer, metrics) {
+                slot.job = None;
+            }
+        }
+        let sample_count = f64::from(u32::try_from(count)?);
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_sign_loss,
+            clippy::cast_possible_truncation,
+            reason = "nonnegative throughput in fixed-point telemetry"
+        )]
+        let throughput = (sample_count * 100.0 / started.elapsed().as_secs_f64().max(1e-9)) as u64;
+        metrics
+            .last_decode_tps_x100
+            .store(throughput, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn capture(
+        model: &mut Qwen38Decode,
+        indices: &[usize],
+        pages: &[Vec<usize>],
+        arena_pages: usize,
+    ) -> Result<DecodeGraph> {
+        let rows: Vec<_> = indices
+            .iter()
+            .map(|&index| page_row(&pages[index]))
+            .collect();
+        let batch = AttentionBatch::upload(&rows, arena_pages, CONTEXT_LENGTH, model.stream())?;
+        let slots = GdnSlotMap::upload(indices, pages.len(), model.stream())?;
+        Q35Graph::begin_capture(model.stream())?;
+        let launch = model.forward_indexed(&batch, &slots);
+        let graph = Q35Graph::end_capture(model.stream());
+        launch?;
+        Ok(DecodeGraph {
+            batch,
+            graph: graph?,
+            _slots: slots,
+        })
+    }
+
+    fn fail_requests(&mut self, rx: &Receiver<Command>, error: &str) {
+        for slot in &mut self.slots {
+            if let Some(job) = slot.job.take() {
+                let _ = job.send(EngineEvent::Error(error.to_string()));
+            }
+        }
+        for request in
+            self.queue
+                .drain(..)
+                .chain(rx.try_iter().filter_map(|command| match command {
+                    Command::Submit(request) => Some(request),
+                    Command::Shutdown => None,
+                }))
+        {
+            let _ = request.events.send(EngineEvent::Error(error.to_string()));
+        }
+    }
+}
+
+fn page_row(pages: &[usize]) -> AttentionRow<'_> {
+    AttentionRow {
+        pages,
+        shared_prefix_pages: 0,
+        length: 1,
+    }
+}
+
+fn milliseconds(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+struct Sampler {
+    tokens: Q35Buf<i32>,
+    host_logits: Vec<u16>,
+}
+
+impl Sampler {
+    fn new(rows: usize) -> Result<Self> {
+        Ok(Self {
+            tokens: Q35Buf::alloc(rows)?,
+            host_logits: Vec::new(),
+        })
+    }
+
+    fn sample<'a>(
+        &mut self,
+        logits: &Q35Buf<u16>,
+        requests: impl IntoIterator<Item = (&'a SamplingParams, u64)>,
+        stream: &Q35Stream,
+    ) -> Result<[u32; MAX_DECODE_BATCH]> {
+        let mut fallback = [None; MAX_DECODE_BATCH];
+        let mut count = 0;
+        let mut full_read = false;
+        for (row, (params, seed)) in requests.into_iter().enumerate() {
+            count += 1;
+            ensure!(
+                row < self.tokens.len() && row < logits.len() / VOCAB_SIZE,
+                "NVIDIA Qwen sampling output shape"
+            );
+            if params.temperature > 0.0 && !(1..=GPU_TOP_K).contains(&params.top_k) {
+                fallback[row] = Some((params, seed));
+                full_read = true;
+                continue;
+            }
+            // SAFETY: The packed logits have VOCAB_SIZE words per row, and row
+            // has a reserved output position. The buffers outlive stream sync.
+            let rc = unsafe {
+                ffi::qwen38_sample_top_k_p_bf16(
+                    logits.as_ptr().wrapping_add(row * VOCAB_SIZE),
+                    self.tokens.as_mut_ptr().wrapping_add(row),
+                    i32::try_from(VOCAB_SIZE)?,
+                    params.temperature,
+                    params.top_k,
+                    params.top_p,
+                    seed,
+                    stream.raw(),
+                )
+            };
+            check_cuda(rc, "sample NVIDIA Qwen BF16 logits")?;
+        }
+        let mut sampled = [0_i32; MAX_DECODE_BATCH];
+        self.tokens.copy_to_host(&mut sampled[..count], stream)?;
+        if full_read {
+            self.host_logits.resize(count * VOCAB_SIZE, 0);
+            logits.copy_to_host(&mut self.host_logits, stream)?;
+        }
+        stream.sync()?;
+        let mut result = [0; MAX_DECODE_BATCH];
+        for row in 0..count {
+            result[row] = if let Some((params, seed)) = fallback[row] {
+                sample_full(
+                    &self.host_logits[row * VOCAB_SIZE..(row + 1) * VOCAB_SIZE],
+                    params,
+                    seed,
+                )?
+            } else {
+                u32::try_from(sampled[row]).context("negative NVIDIA Qwen sample ID")?
+            };
+        }
+        Ok(result)
+    }
+}
+
+fn sample_full(logits: &[u16], params: &SamplingParams, mut seed: u64) -> Result<u32> {
+    let mut ranked = logits
+        .iter()
+        .enumerate()
+        .map(|(id, &bits)| Ok((f32::from_bits(u32::from(bits) << 16), i32::try_from(id)?)))
+        .collect::<Result<Vec<_>>>()?;
+    ranked.sort_unstable_by(|&(a, i), &(b, j)| b.total_cmp(&a).then_with(|| i.cmp(&j)));
+    if let Ok(k) = usize::try_from(params.top_k)
+        && k != 0
+    {
+        ranked.truncate(k);
+    }
+    let (values, ids): (Vec<_>, Vec<_>) = ranked.into_iter().unzip();
+    Ok(sample_from_dist(
+        &build_top_kp_from_topk(&values, &ids, params.temperature, params.top_p),
+        &mut seed,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::Command;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn request(key: u32, len: usize) -> Request {
+        let (events, _) = mpsc::channel();
+        Request {
+            prompt: vec![key; len],
+            sampling: SamplingParams::default(),
+            events,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn prefill(slot: &mut Slot) -> Result<()> {
+        let job = slot.job.as_ref().context("live prompt")?;
+        let end = job.chunk_end();
+        let last = end == job.request.prompt.len();
+        let snapshot = job.snapshot_action(end);
+        let job = slot.commit_chunk(end, snapshot)?;
+        if last {
+            ensure!(
+                job.record_token(12),
+                "first token should leave output capacity"
+            );
+        }
+        Ok(())
+    }
+
+    fn state(slots: &[Slot]) -> Value {
+        let arena: Vec<_> = slots
+            .iter()
+            .map(|slot| {
+                let saved_key = slot.prefix.first().copied().unwrap_or(0);
+                match &slot.job {
+                    Some(job) => json!({
+                        "stage": if job.next.is_some() { "decode" } else { "prefill" },
+                        "key": job.request.prompt[0],
+                        "pos": job.position,
+                        "len": job.request.prompt.len(),
+                        "saved": slot.prefix.len(),
+                        "savedKey": saved_key,
+                        "restoredKey": if job.cached != 0 { job.request.prompt[0] } else { 0 },
+                    }),
+                    None => json!({
+                        "stage": "idle", "key": 0, "pos": 0, "len": 0,
+                        "saved": slot.prefix.len(), "savedKey": saved_key, "restoredKey": 0,
+                    }),
+                }
+            })
+            .collect();
+        json!({"state": {"arena": arena}})
+    }
+
+    #[test]
+    fn live_slot_transitions_conform_to_scheduler() -> Result<()> {
+        let mut slots = [Slot::default(), Slot::default()];
+        let mut trace = vec![state(&slots)];
+        ensure!(
+            slots[0].start(request(1, 2 * CHUNK + 3)) == 0,
+            "new slot reused a prefix"
+        );
+        trace.push(state(&slots));
+        prefill(&mut slots[0])?;
+        trace.push(state(&slots));
+        ensure!(
+            slots[1].start(request(2, CHUNK + 3)) == 0,
+            "new slot reused a prefix"
+        );
+        trace.push(state(&slots));
+        ensure!(
+            best_import(&slots, 1).is_none(),
+            "a foreign prefix was eligible"
+        );
+        slots[1].job = None;
+        trace.push(state(&slots));
+        ensure!(
+            slots[1].start(request(1, CHUNK + 3)) == 0,
+            "idle slot unexpectedly reused a prefix"
+        );
+        trace.push(state(&slots));
+        let import = best_import(&slots, 1).context("live shared prefix")?;
+        ensure!(
+            (import.slot, import.end, import.saved) == (0, CHUNK, false),
+            "expected the source's completed live chunk"
+        );
+        slots[1].commit_import(import.end, SnapshotAction::Replace)?;
+        trace.push(state(&slots));
+        slots[1].job = None;
+        trace.push(state(&slots));
+        slots[0].job = None;
+        trace.push(state(&slots));
+
+        for (slot, key) in [(0, 1), (1, 2)] {
+            ensure!(
+                slots[slot].start(request(key, CHUNK + 3)) == 0,
+                "new prompt reused a prefix"
+            );
+            trace.push(state(&slots));
+            for _ in 0..2 {
+                prefill(&mut slots[slot])?;
+                trace.push(state(&slots));
+            }
+        }
+        for slot in &mut slots {
+            let job = slot.job.as_mut().context("live decode job")?;
+            job.position += 1;
+            ensure!(
+                job.record_token(13),
+                "packed decode should leave output capacity"
+            );
+        }
+        trace.push(state(&slots));
+
+        slots[0].job = None;
+        trace.push(state(&slots));
+        ensure!(
+            slots[0].start(request(1, CHUNK + 4)) == CHUNK,
+            "lost reusable prefix"
+        );
+        trace.push(state(&slots));
+        prefill(&mut slots[0])?;
+        trace.push(state(&slots));
+
+        slots[1].job = None;
+        trace.push(state(&slots));
+        ensure!(
+            slots[1].start(request(1, CHUNK + 3)) == 0,
+            "retained a foreign prefix"
+        );
+        trace.push(state(&slots));
+        check_conformance(&trace)
+    }
+
+    fn check_conformance(trace: &[Value]) -> Result<()> {
+        if Command::new("everystate")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return Ok(());
+        }
+        let file =
+            std::env::temp_dir().join(format!("qwen38-scheduler-{}.jsonl", std::process::id()));
+        let mut writer = std::fs::File::create(&file)?;
+        for step in trace {
+            writeln!(writer, "{step}")?;
+        }
+        drop(writer);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let output = Command::new("everystate")
+            .args([
+                "conform",
+                "-config",
+                "specs/Qwen38SchedulerConform.cfg",
+                "specs/Qwen38Scheduler.tla",
+            ])
+            .arg(&file)
+            .current_dir(root)
+            .output()?;
+        std::fs::remove_file(file)?;
+        ensure!(
+            output.status.success(),
+            "scheduler conformance failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+}

@@ -4,7 +4,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::fmt;
 use std::marker::PhantomData;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 /// Verified UUID of NVIDIA DGX Spark GB10 (SM 12.1, 48 SMs, 128 GiB unified LPDDR5X).
 pub const GB10_UUID: &str = ds_config::GB10_UUID;
@@ -459,6 +459,17 @@ pub mod ffi {
         /// GPU temperature + top-k + top-p sampling writing device `out_token[0]`.
         pub fn qwen35_sample_top_k_p_f32(
             logits: *const f32,
+            out_token: *mut i32,
+            vocab_size: i32,
+            temperature: f32,
+            top_k: i32,
+            top_p: f32,
+            seed: u64,
+            stream: Qwen35Stream,
+        ) -> i32;
+        /// Sample one NVIDIA Qwen row directly from BF16 vocabulary logits.
+        pub fn qwen38_sample_top_k_p_bf16(
+            logits: *const u16,
             out_token: *mut i32,
             vocab_size: i32,
             temperature: f32,
@@ -949,6 +960,37 @@ impl<T: Copy> Q35Buf<T> {
             )
         };
         check_cuda(code, "qwen35_cuda_memcpy_d2d_range")
+    }
+
+    /// Copy disjoint regions of one device allocation.
+    pub(crate) fn copy_within_device(
+        &mut self,
+        source: std::ops::Range<usize>,
+        dst: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let count = source.end.checked_sub(source.start).context("invalid D2D source range")?;
+        let dst_end = dst.checked_add(count).context("D2D destination overflow")?;
+        anyhow::ensure!(
+            source.end <= self.len && dst_end <= self.len
+                && (source.end <= dst || dst_end <= source.start),
+            "D2D ranges must be in bounds and disjoint"
+        );
+        if count == 0 {
+            return Ok(());
+        }
+        let base = self.as_mut_ptr();
+        // SAFETY: Both ranges are disjoint slices of this device allocation,
+        // which stays live for the stream operation.
+        let code = unsafe {
+            ffi::qwen35_cuda_memcpy_d2d(
+                base.wrapping_add(dst).cast(),
+                base.wrapping_add(source.start).cast(),
+                count * size_of::<T>(),
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "qwen35_cuda_memcpy_d2d_within")
     }
 }
 

@@ -2087,9 +2087,13 @@ residual_add_f32_kernel(
 // 15. Fast 2-stage Argmax & Top-K / Top-P Sampling (48 SMs, CUDA-graph safe)
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ float sample_logit(float x) { return x; }
+__device__ __forceinline__ float sample_logit(__nv_bfloat16 x) { return __bfloat162float(x); }
+
+template <typename T>
 __global__ void __launch_bounds__(256, 4)
 argmax_stage1_kernel(
-    const float* __restrict__ logits,
+    const T* __restrict__ logits,
     float* __restrict__ block_vals,
     int32_t* __restrict__ block_idxs,
     int vocab_size) {
@@ -2099,7 +2103,7 @@ argmax_stage1_kernel(
     int32_t best_i = 0;
 
     for (int i = blockIdx.x * blockDim.x + tid; i < vocab_size; i += stride) {
-        const float v = logits[i];
+        const float v = sample_logit(logits[i]);
         if (v > best_v) {
             best_v = v;
             best_i = i;
@@ -2182,9 +2186,10 @@ argmax_stage2_kernel(
 // Top-K stage 1: each of 48 blocks extracts exact top-K (K <= 64) from its vocab stripe
 // using a 2-pass SMEM filter (thread-max lower bound + shared candidate array) to avoid
 // 64 full passes over global memory.
+template <typename T>
 __global__ void __launch_bounds__(256, 4)
 topk_stage1_kernel(
-    const float* __restrict__ logits,
+    const T* __restrict__ logits,
     float* __restrict__ out_vals,
     int32_t* __restrict__ out_idxs,
     int vocab_size,
@@ -2209,7 +2214,7 @@ topk_stage1_kernel(
 
     float t_max_v = -FLT_MAX;
     for (int i = bid * blockDim.x + tid; i < vocab_size; i += stride) {
-        const float v = logits[i];
+        const float v = sample_logit(logits[i]);
         if (v > t_max_v) t_max_v = v;
     }
     thread_max_v[tid] = t_max_v;
@@ -2242,7 +2247,7 @@ topk_stage1_kernel(
     __syncthreads();
 
     for (int i = bid * blockDim.x + tid; i < vocab_size; i += stride) {
-        const float v = logits[i];
+        const float v = sample_logit(logits[i]);
         if (v >= lb) {
             const int slot = atomicAdd(&kept_count, 1);
             if (slot < KEPT_CAP) {
@@ -2275,7 +2280,7 @@ topk_stage1_kernel(
             }
         } else {
             for (int i = bid * blockDim.x + tid; i < vocab_size; i += stride) {
-                const float v = logits[i];
+                const float v = sample_logit(logits[i]);
                 if (v > best_v || (v == best_v && i < best_i)) {
                     if (v < cut_v || (v == cut_v && i > cut_i)) {
                         best_v = v;
@@ -2592,6 +2597,40 @@ int gemm_quant_f32_tiled(
 
     return gemm_quant_bf16_in_tiled<BlockT>(
         w_quant, x_bf16, y_f32, w_scratch, scratch_bytes - x_bytes, m, n, k, stream, dequant_fn);
+}
+
+template <typename T>
+int launch_argmax(const T* logits, int32_t* out_token, int vocab_size, qwen35_stream_t stream) {
+    if (vocab_size <= 0) return -3;
+    const auto init = rt_ctx().ensure_init();
+    if (init != cudaSuccess) return static_cast<int>(init);
+    const auto st = static_cast<cudaStream_t>(stream);
+    const int blocks = min(ARGMAX_BLOCKS, (vocab_size + 255) / 256);
+    argmax_stage1_kernel<<<blocks, 256, 0, st>>>(
+        logits, rt_ctx().argmax_vals, rt_ctx().argmax_idxs, vocab_size);
+    argmax_stage2_kernel<<<1, 64, 0, st>>>(
+        rt_ctx().argmax_vals, rt_ctx().argmax_idxs, out_token, blocks);
+    return static_cast<int>(cudaGetLastError());
+}
+
+template <typename T>
+int launch_sample(const T* logits, int32_t* out_token, int vocab_size, float temperature,
+                  int top_k, float top_p, uint64_t seed, qwen35_stream_t stream) {
+    if (vocab_size <= 0) return -3;
+    if (temperature <= 0.0f || top_k == 1) {
+        return launch_argmax(logits, out_token, vocab_size, stream);
+    }
+    const auto init = rt_ctx().ensure_init();
+    if (init != cudaSuccess) return static_cast<int>(init);
+    const int k_eff = min(vocab_size, (top_k > 0 && top_k <= SAMPLE_MAX_K) ? top_k : SAMPLE_MAX_K);
+    const int blocks = min(ARGMAX_BLOCKS, (vocab_size + 255) / 256);
+    const auto st = static_cast<cudaStream_t>(stream);
+    topk_stage1_kernel<<<blocks, 256, 0, st>>>(
+        logits, rt_ctx().sample_vals, rt_ctx().sample_idxs, vocab_size, k_eff);
+    topk_topp_stage2_kernel<<<1, 256, 0, st>>>(
+        rt_ctx().sample_vals, rt_ctx().sample_idxs, out_token,
+        blocks * k_eff, k_eff, 1.0f / temperature, top_p, seed);
+    return static_cast<int>(cudaGetLastError());
 }
 
 } // namespace
@@ -3360,18 +3399,7 @@ int qwen35_argmax_f32(
     int32_t* out_token,
     int vocab_size,
     qwen35_stream_t stream) {
-    if (vocab_size <= 0) return -3;
-    cudaError_t init_err = rt_ctx().ensure_init();
-    if (init_err != cudaSuccess) return static_cast<int>(init_err);
-    auto st = static_cast<cudaStream_t>(stream);
-    const int blocks = (vocab_size < ARGMAX_BLOCKS * 256)
-        ? max(1, (vocab_size + 255) / 256)
-        : ARGMAX_BLOCKS;
-    argmax_stage1_kernel<<<blocks, 256, 0, st>>>(
-        logits, rt_ctx().argmax_vals, rt_ctx().argmax_idxs, vocab_size);
-    argmax_stage2_kernel<<<1, 64, 0, st>>>(
-        rt_ctx().argmax_vals, rt_ctx().argmax_idxs, out_token, blocks);
-    return static_cast<int>(cudaGetLastError());
+    return launch_argmax(logits, out_token, vocab_size, stream);
 }
 
 int qwen35_sample_top_k_p_f32(
@@ -3383,26 +3411,14 @@ int qwen35_sample_top_k_p_f32(
     float top_p,
     uint64_t seed,
     qwen35_stream_t stream) {
-    if (vocab_size <= 0) return -3;
-    if (temperature <= 0.0f || top_k == 1) {
-        return qwen35_argmax_f32(logits, out_token, vocab_size, stream);
-    }
-    cudaError_t init_err = rt_ctx().ensure_init();
-    if (init_err != cudaSuccess) return static_cast<int>(init_err);
+    return launch_sample(logits, out_token, vocab_size, temperature, top_k, top_p, seed, stream);
+}
 
-    int k_eff = (top_k > 0 && top_k <= SAMPLE_MAX_K) ? top_k : SAMPLE_MAX_K;
-    if (k_eff > vocab_size) k_eff = vocab_size;
-    const int blocks = (vocab_size < ARGMAX_BLOCKS * 256)
-        ? max(1, (vocab_size + 255) / 256)
-        : ARGMAX_BLOCKS;
-    auto st = static_cast<cudaStream_t>(stream);
-
-    topk_stage1_kernel<<<blocks, 256, 0, st>>>(
-        logits, rt_ctx().sample_vals, rt_ctx().sample_idxs, vocab_size, k_eff);
-    topk_topp_stage2_kernel<<<1, 256, 0, st>>>(
-        rt_ctx().sample_vals, rt_ctx().sample_idxs, out_token,
-        blocks * k_eff, k_eff, 1.0f / temperature, top_p, seed);
-    return static_cast<int>(cudaGetLastError());
+int qwen38_sample_top_k_p_bf16(
+    const uint16_t* logits, int32_t* out_token, int vocab_size, float temperature,
+    int top_k, float top_p, uint64_t seed, qwen35_stream_t stream) {
+    return launch_sample(reinterpret_cast<const __nv_bfloat16*>(logits),
+        out_token, vocab_size, temperature, top_k, top_p, seed, stream);
 }
 
 int qwen35_extract_topk_f32(

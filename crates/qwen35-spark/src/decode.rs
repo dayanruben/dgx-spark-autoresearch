@@ -10,6 +10,7 @@ use crate::{
     QWEN38_PREFILL_CHUNK_ROWS,
     attention::{
         AttentionBatch, AttentionCache, AttentionChunk, AttentionRope, MAX_PAGES, PAGE_BYTES,
+        PAGE_TOKENS,
     },
     block::{
         DecodeActivations, FullAttentionBlock, FullAttentionBlockScratch,
@@ -18,7 +19,7 @@ use crate::{
     },
     cuda::{Q35Buf, Q35Device, Q35Stream},
     engine::{RUNTIME_HEADROOM_BYTES, SCRATCH_BUDGET_BYTES},
-    gdn::GdnState,
+    gdn::{GdnSlotMap, GdnState, GdnStep},
     nvfp4::{Nvfp4DecodeScratch, Nvfp4Linear, Qwen38Checkpoint},
 };
 
@@ -43,6 +44,7 @@ pub struct Qwen38Decode {
     positions: usize,
     embeddings: Q35Buf<u16>,
     tokens: Q35Buf<u32>,
+    token_rows: usize,
     layers: Vec<Layer>,
     rope: AttentionRope,
     activations: DecodeActivations,
@@ -55,6 +57,10 @@ pub struct Qwen38Decode {
     logits: Q35Buf<u16>,
     stream: Q35Stream,
 }
+
+/// Recurrent snapshots for completed prompt chunks, indexed by arena slot.
+#[derive(Debug)]
+pub(crate) struct Qwen38PrefixState(Vec<GdnState>);
 
 /// Buffers reused across all prompt chunks on the decoder's stream.
 #[derive(Debug)]
@@ -148,6 +154,7 @@ impl Qwen38Decode {
             positions,
             embeddings,
             tokens: Q35Buf::alloc_zeroed(rows, &stream)?,
+            token_rows: rows,
             layers,
             rope: AttentionRope::alloc(positions, &stream)?,
             activations: DecodeActivations::alloc(rows, &stream)?,
@@ -278,13 +285,24 @@ impl Qwen38Decode {
     /// # Errors
     /// Returns an error for an incompatible token batch or a failed copy.
     pub fn set_tokens(&mut self, tokens: &[u32]) -> Result<()> {
+        ensure!(tokens.len() == self.rows, "Qwen decode requires {} token IDs", self.rows);
+        self.set_packed_tokens(tokens)
+    }
+
+    /// Upload the token IDs for a packed subset of the arena's rows.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid token count, ID, or device operation.
+    pub fn set_packed_tokens(&mut self, tokens: &[u32]) -> Result<()> {
         let vocab = u32::try_from(VOCAB_SIZE)?;
         ensure!(
-            tokens.len() == self.rows && tokens.iter().all(|&id| id < vocab),
-            "Qwen decode requires {} valid vocabulary IDs",
+            (1..=self.rows).contains(&tokens.len()) && tokens.iter().all(|&id| id < vocab),
+            "Qwen decode requires up to {} valid vocabulary IDs",
             self.rows
         );
-        self.tokens.copy_from_host(tokens, &self.stream)
+        self.tokens.copy_from_host(tokens, &self.stream)?;
+        self.token_rows = tokens.len();
+        Ok(())
     }
 
     /// Advance one token in each row and write the next-token logits.
@@ -295,17 +313,33 @@ impl Qwen38Decode {
     /// # Errors
     /// Returns an error for an incompatible page table or a failed device operation.
     pub fn forward(&mut self, batch: &AttentionBatch) -> Result<()> {
-        batch.validate_arena(self.rows, self.pages, self.positions)?;
+        self.forward_step(batch, GdnStep { rows: self.rows, slots: None })
+    }
+
+    /// Advance packed rows whose page assignments and recurrent slots are in the same order.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible staging, slot maps, or device operations.
+    pub fn forward_indexed(&mut self, batch: &AttentionBatch, slots: &GdnSlotMap) -> Result<()> {
+        let rows = batch.rows();
+        ensure!(slots.matches(rows, self.rows), "invalid Qwen packed decode slots");
+        self.forward_step(batch, GdnStep { rows, slots: Some(slots) })
+    }
+
+    fn forward_step(&mut self, batch: &AttentionBatch, step: GdnStep<'_>) -> Result<()> {
+        let rows = step.rows;
+        batch.validate_arena(rows, self.pages, self.positions)?;
+        ensure!(self.token_rows == rows, "stage {rows} Qwen decode IDs first");
         let stream = &self.stream;
         self.activations
-            .begin_tokens(&self.embeddings, &self.tokens, self.rows, stream)?;
+            .begin_tokens(&self.embeddings, &self.tokens, rows, stream)?;
         for layer in &mut self.layers {
             match layer {
-                Layer::Recurrent(block, state) => block.decode(
+                Layer::Recurrent(block, state) => block.decode_step(
                     &mut self.activations,
                     state,
                     &mut self.recurrent,
-                    self.rows,
+                    step,
                     stream,
                 )?,
                 Layer::Attention(block, cache) => block.decode(
@@ -321,13 +355,13 @@ impl Qwen38Decode {
         self.activations.normalize_final(
             &self.final_norm,
             &mut self.normalized,
-            self.rows,
+            rows,
             stream,
         )?;
         self.head.decode(
             &self.normalized,
             &mut self.logits,
-            self.rows,
+            rows,
             &mut self.head_scratch,
             stream,
         )
@@ -347,6 +381,71 @@ impl Qwen38Decode {
         Ok(())
     }
 
+    pub(crate) fn prefix_state(&self) -> Result<Qwen38PrefixState> {
+        let required = (RECURRENT_LAYERS * GdnState::bytes(self.rows)) + RUNTIME_HEADROOM_BYTES;
+        let (available, _) =
+            read_proc_meminfo_bytes().context("read GB10 unified memory from /proc/meminfo")?;
+        ensure!(available >= u64::try_from(required)?, "insufficient memory for Qwen prefix state");
+        let states = (0..RECURRENT_LAYERS)
+            .map(|_| GdnState::alloc(self.rows, RECURRENT_LAYERS, &self.stream))
+            .collect::<Result<_>>()?;
+        Ok(Qwen38PrefixState(states))
+    }
+
+    pub(crate) fn save_prefix(&self, row: usize, prefix: &mut Qwen38PrefixState) -> Result<()> {
+        for (layer, snapshot) in self.layers.iter().filter_map(recurrent_state).zip(&mut prefix.0) {
+            snapshot.copy_slot_from(row, layer, row, &self.stream)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_prefix(&mut self, row: usize, prefix: &Qwen38PrefixState) -> Result<()> {
+        let states = self.layers.iter_mut().filter_map(|layer| match layer {
+            Layer::Recurrent(_, state) => Some(state),
+            Layer::Attention(..) => None,
+        });
+        for (layer, snapshot) in states.zip(&prefix.0) {
+            layer.copy_slot_from(row, snapshot, row, &self.stream)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_prompt_prefix(
+        &mut self,
+        src: usize,
+        dst: usize,
+        tokens: std::ops::Range<usize>,
+        saved: Option<&Qwen38PrefixState>,
+    ) -> Result<()> {
+        let stride = self.positions.div_ceil(PAGE_TOKENS);
+        ensure!(
+            src < self.rows && dst < self.rows && src != dst
+                && self.pages == self.rows * stride + 1
+                && tokens.start < tokens.end && tokens.end <= self.positions
+                && tokens.start.is_multiple_of(PAGE_TOKENS) && tokens.end.is_multiple_of(PAGE_TOKENS),
+            "invalid NVIDIA Qwen prefix copy"
+        );
+        let start = tokens.start / PAGE_TOKENS;
+        let end = tokens.end / PAGE_TOKENS;
+        let from = (src * stride + 1 + start)..(src * stride + 1 + end);
+        let into = dst * stride + 1 + start;
+        let mut snapshots = saved.map(|saved| saved.0.iter());
+        for layer in &mut self.layers {
+            match layer {
+                Layer::Attention(_, cache) => cache.copy_pages(from.clone(), into, &self.stream)?,
+                Layer::Recurrent(_, state) => {
+                    if let Some(snapshots) = &mut snapshots {
+                        let snapshot = snapshots.next().context("missing recurrent prefix snapshot")?;
+                        state.copy_slot_from(dst, snapshot, src, &self.stream)?;
+                    } else {
+                        state.copy_slot(src, dst, &self.stream)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Stream used for page table updates, inference, and logit reads.
     #[must_use]
     pub fn stream(&self) -> &Q35Stream {
@@ -359,3 +458,14 @@ impl Qwen38Decode {
         &self.logits
     }
 }
+
+fn recurrent_state(layer: &Layer) -> Option<&GdnState> {
+    match layer {
+        Layer::Recurrent(_, state) => Some(state),
+        Layer::Attention(..) => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "decode_prefix_test.rs"]
+mod prefix_tests;

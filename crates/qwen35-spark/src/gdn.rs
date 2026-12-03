@@ -57,7 +57,7 @@ unsafe extern "C" {
         rows: i32,
         stream: Qwen35Stream,
     ) -> i32;
-    fn qwen38_gdn_decode(
+    fn qwen38_gdn_decode_indexed(
         qkvz: *const u16,
         ba: *const u16,
         conv_weight: *const u16,
@@ -68,10 +68,55 @@ unsafe extern "C" {
         recurrent: *mut f32,
         convolved: *mut u16,
         output: *mut u16,
+        slots: *const i32,
         rows: i32,
         stream_state: bool,
         stream: Qwen35Stream,
     ) -> i32;
+}
+
+/// Maps packed decode rows to distinct recurrent slots in a fixed arena.
+#[derive(Debug)]
+pub struct GdnSlotMap {
+    indices: Q35Buf<i32>,
+    capacity: usize,
+}
+
+impl GdnSlotMap {
+    /// Upload the state slot for each packed row, in output order.
+    ///
+    /// # Errors
+    /// Returns an error for repeated or out-of-range slots or a failed upload.
+    pub fn upload(slots: &[usize], capacity: usize, stream: &Q35Stream) -> Result<Self> {
+        ensure!(
+            (1..=MAX_ROWS).contains(&capacity) && (1..=capacity).contains(&slots.len()),
+            "invalid Gated DeltaNet slot map capacity"
+        );
+        let mut seen = [false; MAX_ROWS];
+        let mut indices = [0; MAX_ROWS];
+        for (index, &slot) in slots.iter().enumerate() {
+            ensure!(slot < capacity && !seen[slot], "invalid or repeated GDN slot {slot}");
+            seen[slot] = true;
+            indices[index] = i32::try_from(slot)?;
+        }
+        let mut map = Self {
+            indices: Q35Buf::alloc(slots.len())?,
+            capacity,
+        };
+        map.indices.copy_from_host(&indices[..slots.len()], stream)?;
+        stream.sync()?;
+        Ok(map)
+    }
+
+    pub(crate) fn matches(&self, rows: usize, capacity: usize) -> bool {
+        self.indices.len() == rows && self.capacity == capacity
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GdnStep<'a> {
+    pub(crate) rows: usize,
+    pub(crate) slots: Option<&'a GdnSlotMap>,
 }
 
 pub(crate) struct GdnWeights<'a> {
@@ -153,6 +198,19 @@ impl GdnLayer {
         scratch: &mut GdnScratch,
         stream: &Q35Stream,
     ) -> Result<()> {
+        self.decode_step(qkvz, ba, GdnStep { rows, slots: None }, state, scratch, stream)
+    }
+
+    pub(crate) fn decode_step(
+        &self,
+        qkvz: &Q35Buf<u16>,
+        ba: &Q35Buf<u16>,
+        step: GdnStep<'_>,
+        state: &mut GdnState,
+        scratch: &mut GdnScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let GdnStep { rows, slots } = step;
         ensure!(
             rows > 0 && rows <= state.rows && rows <= scratch.rows,
             "Gated DeltaNet decode has {rows} rows with state capacity {} and scratch capacity {}",
@@ -163,10 +221,19 @@ impl GdnLayer {
             qkvz.len() >= rows * QKVZ_WIDTH && ba.len() >= rows * BA_WIDTH,
             "Gated DeltaNet input is too small for {rows} rows"
         );
-        // SAFETY: The state and scratch allocations hold one independent region per
-        // row. Inputs, weight buffers and destinations have the fixed GB10 layouts.
+        let indices = if let Some(slots) = slots {
+            ensure!(
+                slots.matches(rows, state.rows),
+                "Gated DeltaNet slot map does not match state and decode rows"
+            );
+            slots.indices.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        // SAFETY: State slots are unique and in range. Scratch and inputs span the
+        // packed rows. The optional map is immutable and covers every packed row.
         let code = unsafe {
-            qwen38_gdn_decode(
+            qwen38_gdn_decode_indexed(
                 qkvz.as_ptr(),
                 ba.as_ptr(),
                 self.conv.as_ptr(),
@@ -177,6 +244,7 @@ impl GdnLayer {
                 state.recurrent.as_mut_ptr(),
                 scratch.convolved.as_mut_ptr(),
                 scratch.output.as_mut_ptr(),
+                indices,
                 i32::try_from(rows)?,
                 state.stream_state,
                 stream.raw(),
@@ -386,6 +454,28 @@ impl GdnState {
             .zero_range(row * HISTORY_ELEMENTS, HISTORY_ELEMENTS, stream)?;
         self.recurrent
             .zero_range(row * STATE_ELEMENTS, STATE_ELEMENTS, stream)
+    }
+
+    pub(crate) fn copy_slot_from(
+        &mut self, dst: usize, src: &Self, from: usize, stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(dst < self.rows && from < src.rows, "invalid GDN snapshot rows");
+        self.history.copy_range_from_device(
+            dst * HISTORY_ELEMENTS, &src.history, from * HISTORY_ELEMENTS, HISTORY_ELEMENTS, stream,
+        )?;
+        self.recurrent.copy_range_from_device(
+            dst * STATE_ELEMENTS, &src.recurrent, from * STATE_ELEMENTS, STATE_ELEMENTS, stream,
+        )
+    }
+
+    pub(crate) fn copy_slot(&mut self, from: usize, dst: usize, stream: &Q35Stream) -> Result<()> {
+        ensure!(from < self.rows && dst < self.rows && from != dst, "invalid GDN slot copy");
+        self.history.copy_within_device(
+            from * HISTORY_ELEMENTS..(from + 1) * HISTORY_ELEMENTS, dst * HISTORY_ELEMENTS, stream,
+        )?;
+        self.recurrent.copy_within_device(
+            from * STATE_ELEMENTS..(from + 1) * STATE_ELEMENTS, dst * STATE_ELEMENTS, stream,
+        )
     }
 }
 

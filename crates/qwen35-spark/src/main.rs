@@ -13,7 +13,7 @@ use qwen35_spark::tokenizer::{
 };
 
 fn usage() -> &'static str {
-    "Usage:\n  qwen35-spark serve [--host 127.0.0.1] [--port 8002] [--max-slots 4]\n  qwen35-spark query [--max-tokens 256] [--temperature 0.0] [--enable-thinking true|false] [--effort low|medium|xhigh] <prompt>\n"
+    "Usage:\n  qwen35-spark serve [--nvfp4] [--host 127.0.0.1] [--port 8002] [--max-slots 4]\n  qwen35-spark query [--max-tokens 256] [--temperature 0.0] [--enable-thinking true|false] [--effort low|medium|xhigh] <prompt>\n"
 }
 
 fn parse_bool(val: &str) -> Result<bool> {
@@ -48,10 +48,12 @@ fn run_serve(args: &[String]) -> Result<()> {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8002;
     let mut max_slots: usize = 4;
+    let mut nvfp4 = false;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--nvfp4" => nvfp4 = true,
             "--host" => {
                 i += 1;
                 host.clone_from(args.get(i).context("--host requires a value")?);
@@ -75,6 +77,13 @@ fn run_serve(args: &[String]) -> Result<()> {
             other => bail!("unknown flag `{other}` for `serve`"),
         }
         i += 1;
+    }
+
+    if nvfp4 {
+        return qwen35_spark::nvfp4_server::run_server(
+            ServerConfig { host, port, model_id: qwen35_spark::nvfp4_server::MODEL_ID.to_string() },
+            max_slots,
+        );
     }
 
     let engine = Qwen35Engine::load(EngineConfig {

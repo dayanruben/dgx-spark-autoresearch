@@ -17,6 +17,8 @@ include the retained NVIDIA Sync NVFP4 deployment and a fresh same-checkpoint
 comparison between the native engine and llama.cpp.
 The [native NVFP4 projection results](results/latest.md#2026-12-02-nvidia-nvfp4-projection-cycle)
 compare the retained checkpoint's decode matrices with the pinned vLLM kernel.
+The [NVIDIA Qwen HTTP benchmarks](results/latest.md#2026-12-03-nvidia-qwen-http-serving)
+compare the native NVFP4 server and pinned vLLM on the same coding workload.
 
 Measured head-to-head on this NVIDIA DGX Spark GB10 (`Qwen3.8-3.6-27B-blend-Q5_K_M.gguf`,
 stored Q5_K/Q6_K/F32 weights, FP16 KV cache, `262,144` native context per slot)
@@ -159,6 +161,7 @@ and checkpoint metadata. Do not copy weights into the repository.
 
 | Provider / Model | Fixed symlink | Expected weights / contents |
 | --- | --- | --- |
+| NVIDIA Qwen3.8 27B NVFP4 (experimental) | `models/qwen38-nvfp4` | Indexed safetensors, model config, tokenizer, and chat template |
 | Qwen3.8-3.6-27B-blend (experimental) | `models/qwen38-blend` | `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` |
 | DeepSeek-V4.1-Flash-1017 | `models/deepseek-4.1-flash-1017` | 475.24 GiB checkpoint; exceeds GB10's 121.7 GiB unified memory (retained for schema/mock tests) |
 | LiquidAI/d1-3B | `models/d1-3b` | `32,768`-token decision sidecar checkpoint |
@@ -200,6 +203,14 @@ just build
 
 # In another terminal: explicitly use that endpoint.
 ./target/release/ds query --url http://127.0.0.1:8080 "Write a Rust ring buffer"
+```
+
+Serve NVIDIA's retained NVFP4 checkpoint from the repository root on an idle Spark.
+Each slot reserves the full 262,144-token text context.
+
+```bash
+cargo build --release -p qwen35-spark
+./target/release/qwen35-spark serve --nvfp4 --host 127.0.0.1 --port 8002 --max-slots 4
 ```
 
 For real inference on DGX Spark GB10 with `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf`:

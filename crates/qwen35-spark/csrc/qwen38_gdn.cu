@@ -34,16 +34,19 @@ __device__ __forceinline__ float sigmoid(float x) {
     return __fdividef(1.0f, 1.0f + __expf(-x));
 }
 
+template <bool Indexed>
 __global__ void convolve(
     const __nv_bfloat16* __restrict__ qkvz,
     const __nv_bfloat16* __restrict__ weights,
     __nv_bfloat16* __restrict__ histories,
-    __nv_bfloat16* __restrict__ convolved) {
+    __nv_bfloat16* __restrict__ convolved,
+    const int32_t* __restrict__ slots) {
     static_assert(ConvWidth % Threads == 0);
     const int row = blockIdx.y;
+    const int slot = Indexed ? slots[row] : row;
     const int channel = blockIdx.x * Threads + threadIdx.x;
     const auto* taps = weights + channel * (History + 1);
-    auto* history = histories + row * History * ConvWidth + channel;
+    auto* history = histories + slot * History * ConvWidth + channel;
     const auto x = qkvz[row * QkvzWidth + channel];
     const auto t0 = history[0];
     const auto t1 = history[ConvWidth];
@@ -60,7 +63,7 @@ __global__ void convolve(
     history[2 * ConvWidth] = x;
 }
 
-template <bool StreamState>
+template <bool StreamState, bool Indexed>
 __global__ void __launch_bounds__(Threads) recurrent_update(
     const __nv_bfloat16* __restrict__ convolved,
     const __nv_bfloat16* __restrict__ qkvz,
@@ -69,11 +72,13 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
     const __nv_bfloat16* __restrict__ dt_bias,
     const __nv_bfloat16* __restrict__ norm_weight,
     float* __restrict__ states,
-    __nv_bfloat16* __restrict__ output) {
+    __nv_bfloat16* __restrict__ output,
+    const int32_t* __restrict__ slots) {
     constexpr int WarpWidth = 32;
     constexpr int ValuesPerBlock = Threads / WarpWidth;
     constexpr int NormElements = HeadWidth / WarpWidth;
     const int row = blockIdx.y;
+    const int slot = Indexed ? slots[row] : row;
     const int head = blockIdx.x;
     const int key_head = head / (ValueHeads / KeyHeads);
     const int tid = threadIdx.x;
@@ -81,7 +86,7 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
     const auto* k = q + KeyWidth;
     const auto* v = convolved + row * ConvWidth + 2 * KeyWidth + head * HeadWidth;
     const auto* z = qkvz + row * QkvzWidth + ConvWidth + head * HeadWidth;
-    auto* state = states + (row * ValueHeads + head) * HeadWidth * HeadWidth;
+    auto* state = states + (slot * ValueHeads + head) * HeadWidth * HeadWidth;
     auto* result = output + row * ValueWidth + head * HeadWidth;
     __shared__ __align__(16) float q_unit[HeadWidth], k_unit[HeadWidth];
     __shared__ float y[HeadWidth];
@@ -378,24 +383,47 @@ extern "C" int qwen38_gdn_prefill_finish(
     return cudaGetLastError();
 }
 
+template <bool Indexed>
+static int launch_decode(
+    const __nv_bfloat16* qkvz, const __nv_bfloat16* ba, const __nv_bfloat16* conv_weights,
+    const float* a_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* norm_weight,
+    __nv_bfloat16* histories, float* states, __nv_bfloat16* convolved,
+    __nv_bfloat16* output, const int32_t* slots, int rows, bool stream_state, void* stream) {
+    if (rows < 1 || rows > MaxRows) return static_cast<int>(cudaErrorInvalidValue);
+    auto s = static_cast<cudaStream_t>(stream);
+    convolve<Indexed><<<dim3(ConvWidth / Threads, rows), Threads, 0, s>>>(
+        qkvz, conv_weights, histories, convolved, slots);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) return static_cast<int>(error);
+    const dim3 grid(ValueHeads, rows);
+    if (stream_state) {
+        recurrent_update<true, Indexed><<<grid, Threads, 0, s>>>(
+            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots);
+    } else {
+        recurrent_update<false, Indexed><<<grid, Threads, 0, s>>>(
+            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
 extern "C" int qwen38_gdn_decode(
     const __nv_bfloat16* qkvz, const __nv_bfloat16* ba, const __nv_bfloat16* conv_weights,
     const float* a_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* norm_weight,
     __nv_bfloat16* histories, float* states, __nv_bfloat16* convolved,
     __nv_bfloat16* output, int rows, bool stream_state, void* stream) {
-    if (rows < 1 || rows > MaxRows) return static_cast<int>(cudaErrorInvalidValue);
-    auto s = static_cast<cudaStream_t>(stream);
-    convolve<<<dim3(ConvWidth / Threads, rows), Threads, 0, s>>>(
-        qkvz, conv_weights, histories, convolved);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) return static_cast<int>(error);
-    const dim3 grid(ValueHeads, rows);
-    if (stream_state) {
-        recurrent_update<true><<<grid, Threads, 0, s>>>(
-            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output);
-    } else {
-        recurrent_update<false><<<grid, Threads, 0, s>>>(
-            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output);
+    return launch_decode<false>(qkvz, ba, conv_weights, a_log, dt_bias, norm_weight,
+        histories, states, convolved, output, nullptr, rows, stream_state, stream);
+}
+
+extern "C" int qwen38_gdn_decode_indexed(
+    const __nv_bfloat16* qkvz, const __nv_bfloat16* ba, const __nv_bfloat16* conv_weights,
+    const float* a_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* norm_weight,
+    __nv_bfloat16* histories, float* states, __nv_bfloat16* convolved,
+    __nv_bfloat16* output, const int32_t* slots, int rows, bool stream_state, void* stream) {
+    if (slots == nullptr) {
+        return qwen38_gdn_decode(qkvz, ba, conv_weights, a_log, dt_bias, norm_weight,
+            histories, states, convolved, output, rows, stream_state, stream);
     }
-    return static_cast<int>(cudaGetLastError());
+    return launch_decode<true>(qkvz, ba, conv_weights, a_log, dt_bias, norm_weight,
+        histories, states, convolved, output, slots, rows, stream_state, stream);
 }

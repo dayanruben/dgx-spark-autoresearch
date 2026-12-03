@@ -1,5 +1,78 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 NVIDIA Qwen HTTP serving
+
+The native server loads the retained NVIDIA NVFP4 checkpoint from
+`models/qwen38-nvfp4` at snapshot `dbb8f445b3145f8a4c18ddc769f032d57d32867c`.
+It serves text through `/v1/responses` and
+`/v1/chat/completions` using the snapshot tokenizer, the Qwen chat
+formatter, and the shared Responses SSE machine. Each of four slots
+reserves 262,144 text positions. Explicit output allowances beyond the
+remaining context are rejected. The configured context remains
+experimental under the repository's generative qualification floor.
+
+Packed CUDA graphs address each request's recurrent state separately
+from its row in the batch. The scheduler advances one prompt chunk
+between packed decode steps. Idle slots retain a completed chunk and its
+recurrent snapshot. A request can also copy whole KV pages and the
+recurrent state from a different slot when the completed prefix tokens
+match. The receiving slot owns the copies.
+
+The Spark ran both native variants with four slots and the fixed
+three-turn coding workload from `scripts/bench_qwen_match.py`. Turn one
+uses 9,122 prompt tokens. Each turn requests greedy generation with seed
+42 and up to 96 output tokens. The pinned NVIDIA Sync vLLM comparison
+uses the same target checkpoint, E4M3 KV, eight admitted sequences, and
+the eight-token DFlash2 draft described in the December 2 cycle below.
+All 15 request digests and prompt token counts matched the pinned run.
+Cold TTFT is the median time to the first SSE text or reasoning delta on
+turn one. Warm TTFT is the median across turns two and three. A vLLM SSE
+chunk can contain several draft tokens.
+
+| Deployment | Streams | End-to-end tok/s | Per-stream tok/s | Cold TTFT | Warm TTFT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native, private prefixes | 1 | 10.06 | 10.06 | 3.45 s | 0.44 s |
+| Native, shared prefixes | 1 | 10.11 | 10.11 | 3.39 s | 0.44 s |
+| NVIDIA Sync vLLM, DFlash2 | 1 | 14.30 | 14.30 | 6.78 s | 1.41 s |
+| Native, private prefixes | 4 | 23.22 | 5.80–5.93 | 13.50 s | 0.93 s |
+| Native, shared prefixes | 4 | 30.97 | 7.71–7.85 | 4.21 s | 0.92 s |
+| NVIDIA Sync vLLM, DFlash2 | 4 | 27.67 | 6.82–7.13 | 13.25 s | 1.51 s |
+
+Three of the four first-turn requests reused 8,192 tokens each.
+Four-stream throughput rose 33% over private native prefixes and 12%
+over the pinned vLLM run. The median first-turn SSE gap p95 was 91.5 ms
+for the optimized native four-stream run and 158.4 ms for vLLM.
+The repeated native trial reached 30.74 tok/s at four streams and
+10.11 tok/s at one stream. Four-stream cold TTFT was 4.20 s.
+Single-stream native throughput remains below the speculative baseline.
+
+The two native variants matched all three single-stream output digests
+and six of twelve four-stream digests. The shared native run emitted 868
+four-stream output tokens, compared with 877 for private prefixes and
+881 for vLLM. The pinned vLLM and native completion digests differed
+across the workload. A controlled test copied live and saved prefixes,
+then ran the same 65-token append and three teacher-forced decode steps.
+All 993,280 prompt logits and 2,234,880 packed decode logits matched
+at fixed batch shape. Changing the batch width from one to three changed
+the logits in the same test. Runtime output parity and full-context
+generation quality remain open.
+
+The smoke run returned `391` through streaming and non-streaming
+Responses, exercised a function call, and rejected an over-context
+request. The scheduler spec checked 3,023 states and caught the foreign
+prefix mutation. A Rust conformance trace covers actual slot transitions
+and prefix imports. The snapshot tokenizer matched the pinned
+Transformers chat IDs on six cases covering Unicode, tools, and coding
+history.
+
+See `results/autoresearch-qwen38-serving-20261203/` for raw timings,
+receipts, and the fixed-width parity report. The private-prefix and
+first shared-prefix benchmark receipts are `cycle-20261203-010647.json`
+and `cycle-20261203-011443.json`. The repeat is `cycle-20261203-012521.json`.
+Run the benchmark against
+`qwen35-spark serve --nvfp4` with `scripts/bench_qwen_match.py --model
+nvidia/Qwen3.8-27B-NVFP4` and a free loopback port.
+
 ## 2026-12-03 NVIDIA Qwen long-prefix rotary parity
 
 The first real coding-prompt trial with an 8,192-token prefix exposed a

@@ -17,7 +17,8 @@ use crate::{
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     fp8::Fp8Linear,
     gdn::{
-        BA_WIDTH, GdnLayer, GdnPrefillInput, GdnPrefillScratch, GdnScratch, GdnState, QKVZ_WIDTH,
+        BA_WIDTH, GdnLayer, GdnPrefillInput, GdnPrefillScratch, GdnScratch, GdnState, GdnStep,
+        QKVZ_WIDTH,
     },
     nvfp4::{Nvfp4Mlp, Nvfp4MlpScratch, Qwen38Checkpoint},
 };
@@ -424,6 +425,18 @@ impl GdnBlock {
         rows: usize,
         stream: &Q35Stream,
     ) -> Result<()> {
+        self.decode_step(activations, state, scratch, GdnStep { rows, slots: None }, stream)
+    }
+
+    pub(crate) fn decode_step(
+        &self,
+        activations: &mut DecodeActivations,
+        state: &mut GdnState,
+        scratch: &mut GdnBlockScratch,
+        step: GdnStep<'_>,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let rows = step.rows;
         ensure!(
             rows <= state.capacity(),
             "Gated DeltaNet block cannot advance {rows} decode rows"
@@ -431,10 +444,10 @@ impl GdnBlock {
         self.projections
             .prepare(activations, &mut scratch.input.projections, rows, stream)?;
         self.project_ba(&mut scratch.input, None, rows, stream)?;
-        self.recurrent.decode(
+        self.recurrent.decode_step(
             &scratch.input.projections.qkv,
             &scratch.input.ba,
-            rows,
+            step,
             state,
             &mut scratch.gdn,
             stream,
