@@ -3,10 +3,9 @@
 use std::ops::Range;
 
 use crate::{
-    QWEN38_VERIFICATION_ROWS,
+    QWEN38_MAX_SLOTS, QWEN38_VERIFICATION_ROWS,
     attention::{PAGE_TOKENS, VerificationLayout},
     dflash2::DFlash2Features,
-    engine::MAX_DECODE_BATCH,
     gdn::{GdnCommitPath, GdnVerification},
 };
 use anyhow::{Context, Result, ensure};
@@ -154,7 +153,7 @@ impl Qwen38Decode {
         Ok(Qwen38VerificationScratch {
             tokens: Q35Buf::alloc(capacity)?,
             lengths: Q35Buf::alloc(capacity)?,
-            ancestors: Q35Buf::alloc(MAX_DECODE_BATCH)?,
+            ancestors: Q35Buf::alloc(QWEN38_MAX_SLOTS)?,
             shadow: Q35Buf::alloc(self.rows * self.positions.div_ceil(PAGE_TOKENS))?,
             activations: DecodeActivations::alloc(capacity, stream)?,
             recurrent: GdnBlockScratch::alloc_verification(capacity)?,
@@ -368,7 +367,7 @@ impl Qwen38Decode {
                 && spans.len() == accepted.len()
                 && shared.len() >= accepted.len()
         );
-        let mut paths = [GdnCommitPath::default(); MAX_DECODE_BATCH];
+        let mut paths = [GdnCommitPath::default(); QWEN38_MAX_SLOTS];
         let mut active = 0;
         for (index, (span, &count)) in spans.iter().zip(accepted).enumerate() {
             if count == 0 {

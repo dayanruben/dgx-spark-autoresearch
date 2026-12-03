@@ -13,7 +13,7 @@ use qwen35_spark::tokenizer::{
 };
 
 fn usage() -> &'static str {
-    "Usage:\n  qwen35-spark serve [--nvfp4 [--dflash2]] [--host 127.0.0.1] [--port 8002] [--max-slots 4]\n  qwen35-spark query [--max-tokens 256] [--temperature 0.0] [--enable-thinking true|false] [--effort low|medium|xhigh] <prompt>\n"
+    "Usage:\n  qwen35-spark serve [--nvfp4 [--dflash2]] [--host 127.0.0.1] [--port 8002] [--max-slots N]\n    Slots default to 6 with DFlash2 and 4 otherwise.\n  qwen35-spark query [--max-tokens 256] [--temperature 0.0] [--enable-thinking true|false] [--effort low|medium|xhigh] <prompt>\n"
 }
 
 fn parse_bool(val: &str) -> Result<bool> {
@@ -47,7 +47,7 @@ fn main() -> Result<()> {
 fn run_serve(args: &[String]) -> Result<()> {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8002;
-    let mut max_slots: usize = 4;
+    let mut max_slots = None;
     let mut nvfp4 = false;
     let mut dflash2 = false;
 
@@ -70,17 +70,23 @@ fn run_serve(args: &[String]) -> Result<()> {
             }
             "--max-slots" => {
                 i += 1;
-                max_slots = args
-                    .get(i)
-                    .context("--max-slots requires a value")?
-                    .parse::<usize>()
-                    .context("invalid --max-slots")?;
+                max_slots = Some(
+                    args.get(i)
+                        .context("--max-slots requires a value")?
+                        .parse::<usize>()
+                        .context("invalid --max-slots")?,
+                );
             }
             other => bail!("unknown flag `{other}` for `serve`"),
         }
         i += 1;
     }
 
+    let max_slots = max_slots.unwrap_or(if dflash2 {
+        qwen35_spark::nvfp4_server::DEFAULT_DFLASH2_SLOTS
+    } else {
+        qwen35_spark::engine::MAX_DECODE_BATCH
+    });
     if nvfp4 {
         let run = if dflash2 {
             qwen35_spark::nvfp4_server::run_server_with_dflash2

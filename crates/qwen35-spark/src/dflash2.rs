@@ -15,7 +15,8 @@ use crate::{
     block::{BlasHandle, DecodeActivations, PREFILL_BLAS_WORKSPACE},
     cuda::{Q35Buf, Q35Event, Q35Stream, check_cuda, ffi::Qwen35Stream},
     decode::Qwen38Decode,
-    engine::{MAX_DECODE_BATCH, RUNTIME_HEADROOM_BYTES, SCRATCH_BUDGET_BYTES},
+    QWEN38_MAX_SLOTS,
+    engine::{RUNTIME_HEADROOM_BYTES, SCRATCH_BUDGET_BYTES},
     nvfp4::Nvfp4DecodeScratch,
 };
 
@@ -350,6 +351,8 @@ struct ContextLane {
     blas: Blas,
 }
 
+const CONTEXT_BATCH_REQUESTS: usize = 4;
+
 #[derive(Debug)]
 struct ContextBatch {
     ready: Q35Event,
@@ -361,7 +364,7 @@ impl ContextBatch {
         if requests == 1 || !BlasHandle::supports_validated_reductions() {
             return Ok(None);
         }
-        let extras = requests - 1;
+        let extras = requests.min(CONTEXT_BATCH_REQUESTS) - 1;
         if require_memory(extras * PREFILL_BLAS_WORKSPACE).is_err() {
             return Ok(None);
         }
@@ -809,7 +812,7 @@ impl DFlash2Draft {
         requests: usize,
     ) -> Result<Self> {
         ensure!(
-            (1..=RING).contains(&context_rows) && (1..=MAX_DECODE_BATCH).contains(&requests),
+            (1..=RING).contains(&context_rows) && (1..=QWEN38_MAX_SLOTS).contains(&requests),
             "invalid DFlash2 context batch capacity"
         );
         let dir = ds_config::require_qwen38_dflash2()?;
@@ -837,7 +840,7 @@ impl DFlash2Draft {
             .collect();
         let mut buffers = Buffers::alloc(requests)?;
         buffers.query_ids.copy_from_host(
-            &[MASK; QUERIES * MAX_DECODE_BATCH][..requests * QUERIES],
+            &[MASK; QUERIES * QWEN38_MAX_SLOTS][..requests * QUERIES],
             stream,
         )?;
         let result = Self {
@@ -955,12 +958,18 @@ impl DFlash2Draft {
         contexts: &mut [DFlash2Context],
         features: &Q35Buf<u16>,
         updates: &[DFlash2ContextUpdate],
-        stream: &Q35Stream,
+        target: &Qwen38Decode,
     ) -> Result<()> {
-        let batch = self.context_batch.as_mut().context("DFlash2 context batching is disabled")?;
+        let group_size = self
+            .context_batch
+            .as_ref()
+            .context("DFlash2 context batching is disabled")?
+            .lanes
+            .len()
+            + 1;
         let rows = updates.iter().map(|update| update.rows).sum::<usize>();
         ensure!(
-            (2..=batch.lanes.len() + 1).contains(&updates.len())
+            (2..=contexts.len().min(QWEN38_MAX_SLOTS)).contains(&updates.len())
                 && rows <= self.context_rows
                 && rows <= features.len() / TARGET_FEATURE_WIDTH,
             "invalid packed DFlash2 context geometry"
@@ -968,7 +977,7 @@ impl DFlash2Draft {
         let mut used_slots = 0_u16;
         for update in updates {
             ensure!(
-                update.slot < contexts.len().min(MAX_DECODE_BATCH)
+                update.slot < contexts.len().min(QWEN38_MAX_SLOTS)
                     && used_slots & (1 << update.slot) == 0
                     && (2..=QUERIES).contains(&update.rows)
                     && (1..=update.rows).contains(&update.accepted)
@@ -979,6 +988,37 @@ impl DFlash2Draft {
             used_slots |= 1 << update.slot;
         }
 
+        let stream = target.stream();
+        let mut input_row = 0;
+        for group in updates.chunks(group_size) {
+            let rows = group.iter().map(|update| update.rows).sum::<usize>();
+            if let [update] = group {
+                self.append_context_rows(
+                    &mut contexts[update.slot],
+                    target,
+                    update.position,
+                    features,
+                    input_row..input_row + rows,
+                    update.accepted,
+                )?;
+            } else {
+                self.append_context_group(contexts, features, group, input_row, rows, stream)?;
+            }
+            input_row += rows;
+        }
+        Ok(())
+    }
+
+    fn append_context_group(
+        &mut self,
+        contexts: &mut [DFlash2Context],
+        features: &Q35Buf<u16>,
+        updates: &[DFlash2ContextUpdate],
+        input_row: usize,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let batch = self.context_batch.as_mut().context("DFlash2 context batching is disabled")?;
         // Keep each context-in GEMM's row count and workspace while the CUDA
         // streams run the independent projections concurrently.
         batch.ready.record(stream)?;
@@ -989,7 +1029,7 @@ impl DFlash2Draft {
             self.context_in.run_rows_into(
                 &mut lane.blas,
                 features,
-                offset..offset + update.rows,
+                input_row + offset..input_row + offset + update.rows,
                 &mut self.context_hidden,
                 offset,
                 &lane.stream,
@@ -1000,7 +1040,7 @@ impl DFlash2Draft {
         self.context_in.run_rows(
             &mut self.blas,
             features,
-            0..first,
+            input_row..input_row + first,
             &mut self.context_hidden,
             stream,
         )?;

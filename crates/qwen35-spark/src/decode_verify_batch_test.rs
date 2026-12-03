@@ -6,10 +6,10 @@ use serde_json::Value;
 use super::*;
 use crate::dflash2::DRAFT_TOKENS;
 
-const SLOTS: usize = 4;
+const SLOTS: usize = crate::QWEN38_MAX_SLOTS;
 const WIDTH: usize = DRAFT_TOKENS + 1;
-const TAILS: [usize; SLOTS] = [13, 5, 15, 9];
-const COMMITS: [usize; SLOTS] = [0, 1, 6, WIDTH];
+const TAILS: [usize; SLOTS] = [13, 5, 15, 9, 31, 56];
+const COMMITS: [usize; SLOTS] = [0, 1, 6, WIDTH, WIDTH, 5];
 
 fn capture(
     model: &mut Qwen38Decode,
@@ -153,9 +153,9 @@ fn check_commit(
         )?);
         model.restore_prefix(slot, saved)?;
     }
-    let rejected = model
-        .verify_suffixes(chunks, scratch, tokens)?
-        .commit(&[1, 1, 1, WIDTH + 1]);
+    let mut invalid = [1; SLOTS];
+    invalid[SLOTS - 1] = WIDTH + 1;
+    let rejected = model.verify_suffixes(chunks, scratch, tokens)?.commit(&invalid);
     ensure!(rejected.is_err(), "invalid packed acceptance was committed");
     model
         .verify_suffixes(chunks, scratch, tokens)?
@@ -261,12 +261,12 @@ fn stage_fork_inputs(
 #[test]
 #[ignore = "requires the idle fixed GB10 and the long QWEN38_FULL_PREFILL_REFERENCE_DIR"]
 fn shared_forks_match_independent_causal_verification() -> Result<()> {
-    const SLOTS_IN_REQUEST_ORDER: [usize; SLOTS] = [2, 0, 3, 1];
-    const SHARED: [usize; SLOTS] = [2, 4, 1, 6];
+    const SLOTS_IN_REQUEST_ORDER: [usize; SLOTS] = [2, 0, 5, 3, 1, 4];
+    const SHARED: [usize; SLOTS] = [2, 4, 1, 6, 2, 5];
     const FORK: usize = 2;
     const PRIMARY: usize = WIDTH - FORK;
-    const COMMITTED_ANCESTORS: [usize; SLOTS] = [SHARED[0], 0, SHARED[2], 0];
-    const RETAINED: [usize; SLOTS] = [SHARED[0] + 2, 0, SHARED[2] + 1, PRIMARY];
+    const COMMITTED_ANCESTORS: [usize; SLOTS] = [SHARED[0], 0, SHARED[2], 0, SHARED[4], 0];
+    const RETAINED: [usize; SLOTS] = [SHARED[0] + 2, 0, SHARED[2] + 1, PRIMARY, SHARED[4] + 1, 1];
     let reference = load_reference()?;
     let case = reference
         .cases

@@ -9,7 +9,7 @@ use std::{
 use serde::Deserialize;
 
 use super::*;
-use crate::cuda::Q35Graph;
+use crate::{cuda::Q35Graph, engine::MAX_DECODE_BATCH};
 
 #[derive(Deserialize)]
 struct Reference {
@@ -405,15 +405,27 @@ fn packed_context_commit_matches_independent_rings() -> Result<()> {
         DFlash2ContextUpdate { slot: 0, position: RING + 17, rows: 2, accepted: 2 },
         DFlash2ContextUpdate { slot: 2, position: RING - 1, rows: 8, accepted: 4 },
         DFlash2ContextUpdate { slot: 1, position: 302, rows: 5, accepted: 1 },
+        DFlash2ContextUpdate { slot: 4, position: RING * 2 - 2, rows: 3, accepted: 3 },
+        DFlash2ContextUpdate { slot: 5, position: RING + 81, rows: 9, accepted: 7 },
     ];
     let rows = updates.iter().map(|update| update.rows).sum::<usize>();
     let target = Qwen38Decode::load(1, 2, 16)?;
-    let stream = target.stream();
     let mut draft = DFlash2Draft::load_with_requests(&target, rows, updates.len())?;
     ensure!(draft.can_batch_contexts(), "pinned DFlash2 context batch is unavailable");
+    check_context_commit(&target, &mut draft, &updates[..5])?;
+    check_context_commit(&target, &mut draft, &updates)
+}
+
+fn check_context_commit(
+    target: &Qwen38Decode,
+    draft: &mut DFlash2Draft,
+    updates: &[DFlash2ContextUpdate],
+) -> Result<()> {
+    let stream = target.stream();
+    let rows = updates.iter().map(|update| update.rows).sum::<usize>();
     let mut independent = (0..updates.len()).map(|_| draft.context()).collect::<Result<Vec<_>>>()?;
     let mut packed = (0..updates.len()).map(|_| draft.context()).collect::<Result<Vec<_>>>()?;
-    for update in &updates {
+    for update in updates {
         for contexts in [&mut independent, &mut packed] {
             let context = &mut contexts[update.slot];
             context.reset(update.position)?;
@@ -432,10 +444,10 @@ fn packed_context_commit_matches_independent_rings() -> Result<()> {
     let mut features = Q35Buf::alloc(host.len())?;
     features.copy_from_host(&host, stream)?;
     let mut row = 0;
-    for update in &updates {
+    for update in updates {
         draft.append_context_rows(
             &mut independent[update.slot],
-            &target,
+            target,
             update.position,
             &features,
             row..row + update.rows,
@@ -443,7 +455,7 @@ fn packed_context_commit_matches_independent_rings() -> Result<()> {
         )?;
         row += update.rows;
     }
-    draft.append_context_batch(&mut packed, &features, &updates, stream)?;
+    draft.append_context_batch(&mut packed, &features, updates, target)?;
     let mut expected = vec![0; RING * 2 * KV_WIDTH];
     let mut actual = vec![0; expected.len()];
     let mut compared = 0;

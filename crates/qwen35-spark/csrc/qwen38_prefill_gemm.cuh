@@ -6,7 +6,7 @@
 
 namespace qwen38_prefill {
 
-constexpr int VERIFICATION_ROWS = 36;
+constexpr int VERIFICATION_ROWS = 54;
 
 // This bounds a workspace chunk. A request can contain multiple chunks.
 constexpr int MAX_ROWS = 2048;

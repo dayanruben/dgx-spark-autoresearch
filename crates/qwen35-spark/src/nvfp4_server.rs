@@ -10,7 +10,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use ds_config::qwen35::{CONTEXT_LENGTH, VOCAB_SIZE};
 
-use crate::QWEN38_PREFILL_CHUNK_ROWS;
+use crate::{QWEN38_MAX_SLOTS, QWEN38_PREFILL_CHUNK_ROWS};
 use crate::attention::{
     AttentionBatch, AttentionChunk, AttentionRow, PAGE_TOKENS, same_prefill_partition,
 };
@@ -21,7 +21,7 @@ use crate::decode::{
 };
 use crate::dflash2::DRAFT_TOKENS;
 use crate::engine::{
-    EngineEvent, EngineMetrics, FinishReason, MAX_DECODE_BATCH, RequestTimings, SamplingParams,
+    EngineEvent, EngineMetrics, FinishReason, RequestTimings, SamplingParams,
     build_top_kp_from_topk, sample_from_dist,
 };
 use crate::gdn::{GdnSlotMap, PREFILL_TILE_ROWS};
@@ -30,6 +30,8 @@ use crate::tokenizer::Qwen35Tokenizer;
 
 /// Advertised ID for the fixed NVIDIA checkpoint.
 pub const MODEL_ID: &str = "nvidia/Qwen3.8-27B-NVFP4";
+/// Full-context slots used by the `DFlash2` CLI when no count is specified.
+pub const DEFAULT_DFLASH2_SLOTS: usize = QWEN38_MAX_SLOTS;
 const CHUNK: usize = QWEN38_PREFILL_CHUNK_ROWS;
 // Keep the packed projection path and the 32-thread RMS reduction of a full tile.
 const MIN_CHECKPOINT_SUFFIX: usize = 17;
@@ -93,9 +95,13 @@ struct Handle {
 
 impl Handle {
     fn load(max_slots: usize, mode: DecodeMode) -> Result<Self> {
+        let limit = match mode {
+            DecodeMode::Packed => crate::engine::MAX_DECODE_BATCH,
+            DecodeMode::Speculative => QWEN38_MAX_SLOTS,
+        };
         ensure!(
-            (1..=MAX_DECODE_BATCH).contains(&max_slots),
-            "NVIDIA Qwen needs 1..={MAX_DECODE_BATCH} request slots"
+            (1..=limit).contains(&max_slots),
+            "NVIDIA Qwen needs 1..={limit} request slots"
         );
         let started = Instant::now();
         let model = ds_config::require_qwen38_nvfp4()?;
@@ -587,7 +593,7 @@ impl Worker {
                     Ok(Command::Shutdown) | Err(_) => return Ok(()),
                 }
             }
-            for command in rx.try_iter().take(MAX_DECODE_BATCH) {
+            for command in rx.try_iter().take(self.slots.len()) {
                 match command {
                     Command::Submit(request) => self.queue.push_back(request),
                     Command::Shutdown => return Ok(()),
@@ -850,9 +856,9 @@ impl Worker {
     }
 
     fn advance_decode(&mut self, metrics: &EngineMetrics) -> Result<()> {
-        let mut indices = [0; MAX_DECODE_BATCH];
-        let mut tokens = [0; MAX_DECODE_BATCH];
-        let mut lengths = [0; MAX_DECODE_BATCH];
+        let mut indices = [0; QWEN38_MAX_SLOTS];
+        let mut tokens = [0; QWEN38_MAX_SLOTS];
+        let mut lengths = [0; QWEN38_MAX_SLOTS];
         let mut count = 0;
         let mut mask = 0_u16;
         for (slot, state) in self.slots.iter().enumerate() {
@@ -942,7 +948,7 @@ impl Worker {
             .context("missing speculative workspace")?;
         let chunks = verification_chunks(&self.prefill, indices, lengths, VERIFICATION_WIDTH)?;
         let scores = draft.score(&mut self.model, &chunks, anchors)?;
-        let mut committed = [0; MAX_DECODE_BATCH];
+        let mut committed = [0; QWEN38_MAX_SLOTS];
         let mut produced = 0;
         for ((&index, score), count) in indices.iter().zip(&scores).zip(&mut committed) {
             let slot = &mut self.slots[index];
@@ -1076,8 +1082,8 @@ impl Sampler {
         logits: &Q35Buf<u16>,
         requests: impl IntoIterator<Item = (&'a SamplingParams, u64)>,
         stream: &Q35Stream,
-    ) -> Result<[u32; MAX_DECODE_BATCH]> {
-        let mut fallback = [None; MAX_DECODE_BATCH];
+    ) -> Result<[u32; QWEN38_MAX_SLOTS]> {
+        let mut fallback = [None; QWEN38_MAX_SLOTS];
         let mut count = 0;
         let mut full_read = false;
         for (row, (params, seed)) in requests.into_iter().enumerate() {
@@ -1107,14 +1113,14 @@ impl Sampler {
             };
             check_cuda(rc, "sample NVIDIA Qwen BF16 logits")?;
         }
-        let mut sampled = [0_i32; MAX_DECODE_BATCH];
+        let mut sampled = [0_i32; QWEN38_MAX_SLOTS];
         self.tokens.copy_to_host(&mut sampled[..count], stream)?;
         if full_read {
             self.host_logits.resize(count * VOCAB_SIZE, 0);
             logits.copy_to_host(&mut self.host_logits, stream)?;
         }
         stream.sync()?;
-        let mut result = [0; MAX_DECODE_BATCH];
+        let mut result = [0; QWEN38_MAX_SLOTS];
         for row in 0..count {
             result[row] = if let Some((params, seed)) = fallback[row] {
                 sample_full(

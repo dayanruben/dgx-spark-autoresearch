@@ -15,9 +15,8 @@ use ds_config::{
 };
 
 use crate::{
-    QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
+    QWEN38_MAX_SLOTS, QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
-    engine::MAX_DECODE_BATCH,
     nvfp4::Qwen38Checkpoint,
 };
 
@@ -25,7 +24,7 @@ use crate::{
 pub const PAGE_TOKENS: usize = 16;
 /// E4M3 bytes per page and layer, storing K and V together for each head and token.
 pub const PAGE_BYTES: usize = 2 * NUM_KEY_VALUE_HEADS * PAGE_TOKENS * HEAD_DIM;
-pub(crate) const VERIFICATION_SHADOW_PAGES: usize = 2 * MAX_DECODE_BATCH;
+pub(crate) const VERIFICATION_SHADOW_PAGES: usize = 2 * QWEN38_MAX_SLOTS;
 /// BF16 width of the attention result.
 pub const ATTENTION_WIDTH: usize = NUM_ATTENTION_HEADS * HEAD_DIM;
 /// BF16 width of the merged query, output gate, key, and value projection.
@@ -212,7 +211,7 @@ impl AttentionCache {
             batch.arena_pages == self.pages
                 && (1..=span.rows).contains(&shared)
                 && (1..=layout.fork_rows).contains(&count)
-                && index < MAX_DECODE_BATCH,
+                && index < QWEN38_MAX_SLOTS,
             "invalid forked attention commit"
         );
         // SAFETY: The checked arena slot owns the destination. The two extra
@@ -529,7 +528,7 @@ pub(crate) struct VerificationSpan {
 #[derive(Debug)]
 pub(crate) struct VerificationLayout<'a> {
     batch: &'a AttentionBatch,
-    spans: [VerificationSpan; MAX_DECODE_BATCH],
+    spans: [VerificationSpan; QWEN38_MAX_SLOTS],
     count: usize,
     pub(crate) rows: usize,
     pub(crate) fork_rows: usize,
@@ -538,8 +537,8 @@ pub(crate) struct VerificationLayout<'a> {
 impl<'a> VerificationLayout<'a> {
     pub(crate) fn new(chunks: &[AttentionChunk<'a>]) -> Result<Self> {
         let first = chunks.first().context("missing verification suffix")?;
-        ensure!(chunks.len() <= MAX_DECODE_BATCH, "too many verification suffixes");
-        let mut spans = [VerificationSpan::default(); MAX_DECODE_BATCH];
+        ensure!(chunks.len() <= QWEN38_MAX_SLOTS, "too many verification suffixes");
+        let mut spans = [VerificationSpan::default(); QWEN38_MAX_SLOTS];
         let mut slots = [false; MAX_ROWS];
         let mut rows = 0;
         for (span, chunk) in spans.iter_mut().zip(chunks) {

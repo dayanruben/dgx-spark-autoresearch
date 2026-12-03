@@ -9,17 +9,16 @@ use super::{
     Qwen38VerificationScratch, Result, VOCAB_SIZE, VerificationLayout, ensure,
 };
 use crate::{
-    QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
+    QWEN38_MAX_SLOTS, QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     cuda::{Q35Graph, check_cuda, ffi},
     decode::{PrefillCheckpoint, PromptOutput, Qwen38PromptScratch},
     dflash2::{DFlash2Context, DFlash2ContextUpdate, DFlash2Draft, DFlashForkOutput, DRAFT_TOKENS},
-    engine::MAX_DECODE_BATCH,
 };
 
 const WIDTH: usize = DRAFT_TOKENS + 1;
 const FORK_ROWS: usize = 2;
 const PRIMARY_ROWS: usize = WIDTH - FORK_ROWS;
-const SPECULATIVE_GRAPH: u16 = 1 << MAX_DECODE_BATCH;
+const SPECULATIVE_GRAPH: u16 = 1 << QWEN38_MAX_SLOTS;
 const OVERLAP_GRAPH: u16 = SPECULATIVE_GRAPH << 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,13 +67,13 @@ pub(crate) struct Qwen38Speculation {
     sample_stripe_values: Q35Buf<f32>,
     sample_stripe_ids: Q35Buf<i32>,
     committed_features: DFlash2Features,
-    selected_ancestors: [usize; MAX_DECODE_BATCH],
+    selected_ancestors: [usize; QWEN38_MAX_SLOTS],
 }
 
 impl Qwen38Speculation {
     pub(crate) fn load(model: &Qwen38Decode, slots: usize) -> Result<Self> {
         ensure!(
-            (1..=MAX_DECODE_BATCH).contains(&slots),
+            (1..=QWEN38_MAX_SLOTS).contains(&slots),
             "invalid draft slot count"
         );
         let draft = DFlash2Draft::load_with_requests(model, QWEN38_PREFILL_CHUNK_ROWS, slots)?;
@@ -97,7 +96,7 @@ impl Qwen38Speculation {
             sample_stripe_values: Q35Buf::alloc(WIDTH * slots * SM_COUNT)?,
             sample_stripe_ids: Q35Buf::alloc(WIDTH * slots * SM_COUNT)?,
             committed_features: DFlash2Features::alloc(WIDTH * slots)?,
-            selected_ancestors: [0; MAX_DECODE_BATCH],
+            selected_ancestors: [0; QWEN38_MAX_SLOTS],
         })
     }
 
@@ -287,7 +286,7 @@ impl Qwen38Speculation {
         self.launch(model, &layout, Replay::TargetStep)?;
         model.commit_verifications(
             &layout,
-            &[1; MAX_DECODE_BATCH][..chunks.len()],
+            &[1; QWEN38_MAX_SLOTS][..chunks.len()],
             &self.scratch.updates,
         )?;
         Ok(&self.scratch.logits)
@@ -345,7 +344,7 @@ impl Qwen38Speculation {
         model: &mut Qwen38Decode,
         chunks: &[AttentionChunk<'_>],
         anchors: &[u32],
-    ) -> Result<[ScoredSuffix; MAX_DECODE_BATCH]> {
+    ) -> Result<[ScoredSuffix; QWEN38_MAX_SLOTS]> {
         let layout = VerificationLayout::new(chunks)?.with_forks(PRIMARY_ROWS, FORK_ROWS)?;
         ensure!(
             chunks.len() == anchors.len() && layout.rows <= self.scratch.tokens.len(),
@@ -353,7 +352,7 @@ impl Qwen38Speculation {
         );
         layout.validate_arena(model.rows, model.pages, model.positions)?;
         let vocab = u32::try_from(VOCAB_SIZE)?;
-        let mut positions = [0; MAX_DECODE_BATCH];
+        let mut positions = [0; QWEN38_MAX_SLOTS];
         for ((word, chunk), &anchor) in positions.iter_mut().zip(chunks).zip(anchors) {
             ensure!(
                 chunk.rows() == WIDTH && self.ready(chunk.slot(), chunk.prefix()) && anchor < vocab,
@@ -374,10 +373,10 @@ impl Qwen38Speculation {
         &mut self,
         layout: &VerificationLayout<'_>,
         stream: &Q35Stream,
-    ) -> Result<[ScoredSuffix; MAX_DECODE_BATCH]> {
+    ) -> Result<[ScoredSuffix; QWEN38_MAX_SLOTS]> {
         let mut samples = [0_i32; QWEN38_VERIFICATION_ROWS];
         let mut drafted = [0_u32; QWEN38_VERIFICATION_ROWS];
-        let mut ancestors = [0_i32; MAX_DECODE_BATCH];
+        let mut ancestors = [0_i32; QWEN38_MAX_SLOTS];
         let rows = layout.rows;
         self.scratch
             .ancestors
@@ -391,7 +390,7 @@ impl Qwen38Speculation {
             samples[..rows].iter().all(|&id| id >= 0),
             "negative verified sample ID"
         );
-        let mut result = [ScoredSuffix::default(); MAX_DECODE_BATCH];
+        let mut result = [ScoredSuffix::default(); QWEN38_MAX_SLOTS];
         self.selected_ancestors.fill(0);
         for (index, ((result, sample), proposals)) in result
             .iter_mut()
@@ -438,7 +437,7 @@ impl Qwen38Speculation {
         )?;
         let batch = self.draft.can_batch_contexts()
             && counts.iter().filter(|&&count| count != 0).count() > 1;
-        let mut updates = [DFlash2ContextUpdate::default(); MAX_DECODE_BATCH];
+        let mut updates = [DFlash2ContextUpdate::default(); QWEN38_MAX_SLOTS];
         let mut pending = 0;
         let mut offset = 0;
         let stream = model.stream();
@@ -497,7 +496,7 @@ impl Qwen38Speculation {
                 &mut self.live,
                 self.committed_features.data(),
                 &updates[..pending],
-                stream,
+                model,
             )?;
         }
         Ok(())
