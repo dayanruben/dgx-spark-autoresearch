@@ -1,5 +1,116 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Wider verification with the packed weight layout
+
+The replay used the weight layout from signed `eb50d5e`, six
+262,144-position slots, NVIDIA Qwen `dbb8f445`, DFlash2
+`50307d4c`, and E4M3 target KV. The tree runs selected a wider
+verifier while a single request occupied the worker. The
+short replay used 21 nodes with the smaller NVFP4 row tile.
+The long replay used 13 nodes. The native control used the
+nine-row fork. Each client ran three turns at temperature zero
+with seed 42 and a 96-token cap. All 84 native request and
+completion checks, including the alternate-width one-client
+runs, matched the control. Pinned vLLM received the same
+requests and returned different greedy completions.
+
+| Initial tokens | Clients | Native fork / tree aggregate tok/s | Native fork / tree / vLLM cold decode tok/s per stream | Native fork / tree cold SSE-gap p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 21.99 / 23.92 | 40.73 / 45.53 / 44.20 | 106.22 / 111.16 ms |
+| 9,122 | 4 | 68.17 / 66.85 | 30.38 / 30.81 / 34.88 | 135.14 / 135.55 ms |
+| 9,122 | 8 | 91.51 / 93.85 | 23.63 / 24.23 / 14.78 | 198.92 / 156.91 ms |
+| 18,207 | 1 | 15.79 / 16.64 | 39.19 / 42.50 / 43.05 | 110.25 / 112.11 ms |
+| 18,207 | 4 | 47.91 / 48.34 | 26.62 / 26.97 / 24.65 | 150.78 / 150.90 ms |
+| 18,207 | 8 | 66.81 / 67.98 | 22.45 / 22.34 / 14.40 | 177.80 / 177.96 ms |
+
+The 21-node verifier cut short single-client rounds from 57
+to 47 and reached 33.37 warm decode tok/s. At 18,207 input
+tokens it reached 45.45 warm decode tok/s and 16.96 aggregate
+tok/s, with lower cold decode than the 13-node run. The
+long eight-client tree replay used seven tree rounds out of
+84 and warm SSE-gap p95 rose from 177.73 to 328.46 ms.
+The tree policies stay experimental. SSE events can contain
+multiple output tokens.
+
+The real-weight parity test compared every tree node's logits
+and every accepted-path continuation against independent paths.
+At 9,122 and 18,207 cached tokens, the 13-node target graph took
+87.23 and 90.61 ms. The 21-node target graph took 90.31 and
+94.74 ms. The control graphs took 84.95–85.15 and 88.70–88.85 ms.
+
+The tree's common prefix uses paired KV loads. The kernel trial
+compared pipelined and immediate loads with either 256 or 512
+threads per Gated DeltaNet recurrence block. All four variants'
+BF16 logits matched. Each timed graph used the same target
+checkpoint, causal paths, and split reduction order.
+
+| Cached tokens | Pipelined, 256 threads | Immediate, 256 threads | Pipelined, 512 threads | Immediate, 512 threads |
+| ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 87.65 ms | 88.20 ms | 87.64 ms | 88.25 ms |
+| 18,207 | 91.10 ms | 92.29 ms | 91.13 ms | 92.31 ms |
+
+On the long HTTP replay, the two immediate-load variants took
+46 rounds and reached 41.90 and 41.87 cold decode tok/s. Paired
+overlap at 256 threads took the same 46 rounds and reached
+42.45 tok/s. All nine candidate completion records matched the
+native fork. The original pipeline and 256-thread recurrence
+remain the faster tree configuration on this workload. The
+recurrence used 223 registers per thread at 256 threads and
+120 at 512, with zero spills. Both paired attention kernels
+used 80 registers per thread and zero spills. Hardware warp,
+stall, and bandwidth counters were outside the measurement.
+
+A planner screen captured 597 exact next-token positions from
+three long single-client requests and all four short cold
+requests in the concurrent replay. The captured prompt digests
+match the HTTP requests. The serial target trajectory and the
+original 16 candidates and transition scores matched at each
+position. The screen compared 143 fixed width and temperature
+settings. On the long cold turn, 16 nodes at temperature
+1.625 saved one round and 21 nodes at 2.25 saved two, relative
+to the 13-node control's 20 rounds. The long three-turn totals
+were 45, 43, and 46 rounds. The four short concurrent prompts
+were replayed as independent trajectories. Their simulated
+total was 87 rounds with the signed fork, 84 for the best
+nine-row alternative, and 75 with a 17-node tree at temperature
+1.5. Those counts exclude interleaving and target compute time.
+
+### Live replay of the selected planners
+
+Each selected long-prompt policy ran twice, in reverse order
+around a 13-node control. The 16-node target graph took
+92.00 ms at 18,207 cached tokens. The recalibrated 21-node
+graph took 94.81 ms. The test matched all 3,973,120 and
+5,214,720 BF16 logit words at each prefix and again after
+commit. All 15 streamed request and completion checks matched
+the signed native fork.
+
+| Long single-client policy | Cold decode tok/s | Three-turn aggregate tok/s | Cold SSE-gap p95 | Verified rounds |
+| --- | ---: | ---: | ---: | ---: |
+| 13 nodes at 1.5 | 42.42 | 16.65 | 112.28 ms | 46 |
+| 16 nodes at 1.625 | 44.18–44.21 | 16.72 mean | 113.34 ms mean | 45 |
+| 21 nodes at 2.25 | 45.56–45.60 | 16.75 mean | 116.01 ms mean | 43 |
+| Pinned vLLM | 43.05 | 10.81 | 117.64 ms | — |
+
+Both selected policies led pinned vLLM on cold decode in
+both repeats. The 21-node run averaged 45.58 tok/s cold and
+38.57 tok/s warm. The 16-node run had the shorter event gaps.
+The short-prompt 21-node result used temperature 1.25.
+The screened settings still require concurrent measurement
+and full-window quality validation before integration.
+
+The stack, parity, and runtime receipts are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/`.
+The two tree parity receipts are `cycle-20261203-161407.json`
+and `cycle-20261203-161546.json`. The four-variant parity
+receipt is `cycle-20261203-162229.json`. The capture receipts
+are `cycle-20261203-162640.json` and `cycle-20261203-162802.json`.
+The selected planner parity receipts are
+`cycle-20261203-163129.json` and `cycle-20261203-163244.json`.
+Their serving receipts run from `cycle-20261203-163334.json`
+through `cycle-20261203-163524.json`. All 28 bounded cycles
+completed within their 300-second deadlines.
+
 ## 2026-12-03 Grouped FP8 and NVFP4 weight layout
 
 The native packer places the existing 128-input groups for eight
