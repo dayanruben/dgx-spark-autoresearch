@@ -4,6 +4,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include "qwen38_prefill_gemm.cuh"
+
 namespace {
 
 constexpr int K_TILE = 64;
@@ -194,6 +196,117 @@ project_nvfp4_decode(
     }
 }
 
+constexpr int SCALE_K = 128;
+constexpr int K_STEPS = SCALE_K / K_TILE;
+
+template<int Columns, int Rows, int WarpColumns>
+__global__ __launch_bounds__(32 * (Columns / WarpColumns) * (Rows / 32))
+void project_nvfp4_prefill(
+    const WeightTile* __restrict__ weight,
+    const uint8_t* __restrict__ activation,
+    const uint32_t* __restrict__ scales,
+    __nv_bfloat16* __restrict__ output, int m, int n, int k, float alpha) {
+    using namespace qwen38_prefill;
+    constexpr int NFragments = WarpColumns / WEIGHT_ROWS;
+    constexpr int MFragments = 32 / TOKEN_ROWS;
+    constexpr int RowWarps = Rows / 32;
+    constexpr int Threads = 32 * (Columns / WarpColumns) * RowWarps;
+    struct alignas(16) Tile {
+        WeightTile weight[Columns / WEIGHT_ROWS][K_STEPS];
+        uint8_t activation[K_STEPS][Rows * ROW_BYTES];
+        uint32_t scales[K_STEPS][Rows];
+    };
+    __shared__ Tile tiles[2];
+    static_assert(sizeof(tiles) <= 48 * 1024);
+    static_assert(Rows * (Columns + 8) * sizeof(__nv_bfloat16) <= sizeof(tiles));
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int row_base = blockIdx.x * Rows;
+    const int col_base = blockIdx.y * Columns;
+    const int weight_fragment = ((tid / 32) / RowWarps) * NFragments;
+    const int token_fragment = ((tid / 32) % RowWarps) * MFragments;
+    const int k_tiles = k / K_TILE;
+    const auto stage = [&](int kb, Tile& tile) {
+        constexpr int CopiesPerWeightTile = sizeof(WeightTile) / COPY_BYTES;
+        constexpr int ValueCopies = WEIGHT_ROWS * ROW_BYTES / COPY_BYTES;
+#pragma unroll
+        for (int i = tid; i < Columns / WEIGHT_ROWS * K_STEPS * CopiesPerWeightTile; i += Threads) {
+            const int fragment = i / (K_STEPS * CopiesPerWeightTile);
+            const int step = (i / CopiesPerWeightTile) % K_STEPS;
+            const int copy = i % CopiesPerWeightTile;
+            const auto* source = weight + static_cast<size_t>(col_base / WEIGHT_ROWS + fragment)
+                                          * k_tiles + kb * K_STEPS + step;
+            auto* dest = reinterpret_cast<uint8_t*>(&tile.weight[fragment][step]);
+            auto* address = copy < ValueCopies ? fragment_address(dest, copy / 2, copy & 1)
+                                               : dest + copy * COPY_BYTES;
+            stage_16(address, reinterpret_cast<const uint8_t*>(source) + copy * COPY_BYTES, COPY_BYTES);
+        }
+        constexpr int CopiesPerRow = (SCALE_K / 2) / COPY_BYTES;
+#pragma unroll
+        for (int i = tid; i < Rows * CopiesPerRow; i += Threads) {
+            const int row = i / CopiesPerRow;
+            const int copy = i % CopiesPerRow;
+            const int token = row_base + row;
+            const bool valid = token < m;
+            const auto* source = valid ? activation + static_cast<size_t>(token) * (k / 2)
+                                         + kb * (SCALE_K / 2) + copy * COPY_BYTES : activation;
+            stage_16(fragment_address(tile.activation[copy / 2], row, copy & 1),
+                     source, valid ? COPY_BYTES : 0);
+            if ((copy & 1) == 0) {
+                const auto* scale = valid ? scales + static_cast<size_t>(token) * k_tiles
+                                            + kb * K_STEPS + copy / 2 : scales;
+                stage_4(&tile.scales[copy / 2][row], scale, valid ? 4 : 0);
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    float accum[NFragments][MFragments][4]{};
+    stage(0, tiles[0]);
+    const int k_blocks = k / SCALE_K;
+    for (int kb = 0; kb < k_blocks; ++kb) {
+        if (kb + 1 < k_blocks) {
+            stage(kb + 1, tiles[(kb + 1) & 1]);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+        auto& tile = tiles[kb & 1];
+        const int scale_weight_row = lane / 4 + (lane & 1) * 8;
+        const int scale_token_row = lane / 4;
+#pragma unroll
+        for (int step = 0; step < K_STEPS; ++step) {
+            uint4 a[NFragments];
+            uint2 b[MFragments];
+            uint32_t sa[NFragments], sb[MFragments];
+#pragma unroll
+            for (int i = 0; i < NFragments; ++i) {
+                auto& fragment = tile.weight[weight_fragment + i][step];
+                a[i] = load_weight(reinterpret_cast<uint8_t*>(fragment.values), lane);
+                sa[i] = fragment.scales[scale_weight_row];
+            }
+#pragma unroll
+            for (int j = 0; j < MFragments; ++j) {
+                const int row = (token_fragment + j) * TOKEN_ROWS;
+                b[j] = load_activation(tile.activation[step] + row * ROW_BYTES, lane);
+                sb[j] = tile.scales[step][row + scale_token_row];
+            }
+#pragma unroll
+            for (int i = 0; i < NFragments; ++i) {
+#pragma unroll
+                for (int j = 0; j < MFragments; ++j) {
+                    nvfp4_mma(accum[i][j], a[i].x, a[i].y, a[i].z, a[i].w, b[j].x, b[j].y, sa[i], sb[j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    store<Columns, Rows, Threads, true>(
+        accum, output, tiles, m, n, row_base, col_base, weight_fragment, token_fragment, alpha);
+}
+
 }  // namespace
 
 extern "C" int qwen38_nvfp4_pack(
@@ -224,7 +337,7 @@ extern "C" int qwen38_nvfp4_quantize(
 extern "C" int qwen38_nvfp4_swiglu_quant(
     const uint16_t* gate_up, uint8_t* activation, uint8_t* scales,
     int m, int k, float input_scale_inverse, void* stream) {
-    if (m <= 0 || m > 16 || k <= 0 || k % K_TILE != 0) return -3;
+    if (m <= 0 || m > qwen38_prefill::MAX_ROWS || k <= 0 || k % K_TILE != 0) return -3;
     constexpr int threads = 128;
     const dim3 grid((k / 8 + threads - 1) / threads, m);
     quantize_nvfp4_swiglu<<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
@@ -236,17 +349,36 @@ extern "C" int qwen38_nvfp4_swiglu_quant(
 extern "C" int qwen38_nvfp4_gemm(
     const uint8_t* weight, const uint8_t* activation, const uint8_t* scales,
     uint16_t* output, int m, int n, int k, float alpha, void* stream) {
-    if (m <= 0 || m > 16 || n <= 0 || n % OUTPUT_TILE != 0 || k <= 0 || k % K_TILE != 0) return -3;
+    if (m <= 0 || m > qwen38_prefill::MAX_ROWS || n <= 0 || n % OUTPUT_TILE != 0
+        || k <= 0 || k % K_TILE != 0) return -3;
     const int blocks = (n / OUTPUT_TILE + WARPS - 1) / WARPS;
     const auto* w = reinterpret_cast<const WeightTile*>(weight);
     const auto* a = reinterpret_cast<const uint32_t*>(activation);
     const auto* s = reinterpret_cast<const uint32_t*>(scales);
     auto* out = reinterpret_cast<__nv_bfloat16*>(output);
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
+    if (m > 16 && k % SCALE_K == 0 && n % 64 == 0) {
+        // The wider column tile helps down projections and short chunks.
+        if (n % 128 == 0 && m > 128 && (k <= n || m <= 512)) {
+            const dim3 grid((m + 127) / 128, n / 128);
+            project_nvfp4_prefill<128, 128, 64><<<grid, 256, 0, cuda_stream>>>(
+                w, activation, s, out, m, n, k, alpha);
+        } else if (n % 128 == 0 && (m <= 64 || k > n)) {
+            const dim3 grid((m + 63) / 64, n / 128);
+            project_nvfp4_prefill<128, 64, 32><<<grid, 256, 0, cuda_stream>>>(
+                w, activation, s, out, m, n, k, alpha);
+        } else {
+            const dim3 grid((m + 63) / 64, n / 64);
+            project_nvfp4_prefill<64, 64, 32><<<grid, 128, 0, cuda_stream>>>(
+                w, activation, s, out, m, n, k, alpha);
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
     if (m <= TOKEN_TILE) {
         project_nvfp4_decode<1><<<blocks, WARPS * 32, 0, cuda_stream>>>(w, a, s, out, m, n, k / K_TILE, alpha);
     } else {
-        project_nvfp4_decode<2><<<blocks, WARPS * 32, 0, cuda_stream>>>(w, a, s, out, m, n, k / K_TILE, alpha);
+        const dim3 grid(blocks, (m + 2 * TOKEN_TILE - 1) / (2 * TOKEN_TILE));
+        project_nvfp4_decode<2><<<grid, WARPS * 32, 0, cuda_stream>>>(w, a, s, out, m, n, k / K_TILE, alpha);
     }
     return static_cast<int>(cudaGetLastError());
 }

@@ -1,5 +1,66 @@
 # DGX Spark validation and comparison
 
+## 2026-12-02 NVIDIA Qwen native prefill projection cycle
+
+The FP8 attention and NVFP4 feed-forward paths reuse the decoder's packed
+weights and activation formats. Both paths stage two K tiles in shared
+memory while warps run SM121 tensor-core instructions. FP8 scales each
+128-product partial before updating the FP32 sum. NVFP4 supplies the stored
+UE4M3 scales to MMA and applies the global scale before the BF16 output
+conversion. The Rust APIs accept chunks of up to 2,048 rows in reusable
+scratch. A longer prompt can use successive chunks.
+
+The fixed GB10 ran CUDA 13.0.88 and checkpoint `dbb8f445` with no other
+GPU compute active before either cycle. The pinned NVIDIA Sync image ran
+vLLM `0.30.1rc1.dev565+g8e58ac22a.d20261002` with FlashInfer. Each
+median below uses six interleaved CUDA event samples of warm five-operation
+graphs. Each operation starts with BF16 activations and includes their
+quantization. The MLP operation includes both projections and SwiGLU. The
+vLLM MLP applies SwiGLU in BF16 before quantization, as the deployed
+configuration had `fuse_act_quant=False`. The standalone fused vLLM
+operator was also timed and returned different BF16 outputs.
+
+| Prompt rows | Layer 0 FP8 input, native / vLLM (µs) | Layer 0 MLP, native / vLLM (µs) | Layer 3 MLP, native / vLLM (µs) |
+| ---: | ---: | ---: | ---: |
+| 17 | 368.46 / 390.58 | 674.59 / 694.67 | 666.38 / 698.96 |
+| 32 | 370.84 / 399.58 | 688.71 / 715.55 | 674.33 / 734.03 |
+| 33 | 368.43 / 393.27 | 675.98 / 718.04 | 675.60 / 719.14 |
+| 128 | 392.09 / 422.23 | 770.01 / 827.19 | 750.53 / 819.26 |
+| 512 | 624.50 / 579.72 | 1,302.38 / 1,494.31 | 1,337.48 / 1,489.84 |
+| 2,048 | 2,406.81 / 2,064.58 | 5,252.30 / 5,899.42 | 5,444.82 / 5,711.64 |
+
+Across the input and output FP8 projections from layers 0 and 3, native
+latency was 5.7–12.7% lower through 128 rows and 5.4–26.2% higher at
+512 and 2,048 rows. The two MLPs cut latency 2.9–12.8% across the six
+sizes. All 226,918,400 FP8 projection outputs and 56,729,600 MLP outputs
+matched the respective BF16 references bit for bit across deterministic and
+wide-range inputs. The measured CPU workload was one graph at a time.
+These operator cycles leave multi-request prefill, TTFT, and serving
+throughput unmeasured.
+
+Strict Clippy, 21 library tests, and all six real-weight integration
+executables passed. The prefill tests cover eager execution and graph replay,
+including ragged rows. The static audit compiled 279 SM121a kernels across
+13 translation units. The five added kernels used 80–128 registers per
+thread, zero spills and 18–48 KiB of shared memory per block. Nsight Compute
+connected to the profiler process and reported `ERR_NVGPUCTRPERM`, so
+active warps, stall reasons, and measured DRAM bandwidth remain unavailable.
+
+The wider packed and row-major TMA variants left the long FP8 gap open.
+The wider NVFP4 K tile did not improve both MLP projections at large sizes.
+The persistent Gated DeltaNet trial took 3,055.37 µs at 2,048 rows versus
+360.78 µs for FlashInfer and changed BF16 outputs. That trial stays outside
+the runtime. The prefill decoder still needs a chunk-parallel recurrent
+update, causal paged attention, and a validated handoff into decode.
+
+Reproduce the operator cycles with `scripts/bench_qwen_fp8.py --prefill`
+and `scripts/bench_qwen_nvfp4_mlp.py --prefill`. The raw samples, trial
+code, and receipts are under
+`results/autoresearch-qwen38-prefill-20261202/`. The paired measurements
+are `cycle-20261202-220716.json` and `cycle-20261202-220730.json`. Rust
+validation and the static audit are `cycle-20261202-220917.json` and
+`cycle-20261202-221117.json`.
+
 ## 2026-12-02 NVIDIA Qwen native token-to-logit decode cycle
 
 The Rust decoder loads the retained NVIDIA checkpoint, gathers BF16

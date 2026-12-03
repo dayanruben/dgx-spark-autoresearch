@@ -21,11 +21,17 @@ fn activation_bits(i: usize) -> u16 {
     u16::try_from(value.to_bits() >> 16).expect("upper half of FP32 fits u16")
 }
 
-fn check_projection(weights: &Fp8Projection<'_>, fixture: &Path, stream: &Q35Stream) -> Result<()> {
+fn check_projection(
+    weights: &Fp8Projection<'_>,
+    fixture: &Path,
+    row_counts: &[usize],
+    stream: &Q35Stream,
+) -> Result<()> {
     let (n, k) = weights.shape();
     let linear = Fp8Linear::upload(weights, stream)?;
-    let mut activations = Q35Buf::alloc(16 * k)?;
-    for rows in [1, 16] {
+    let capacity = row_counts.iter().copied().max().context("no FP8 cases")?;
+    let mut activations = Q35Buf::alloc(capacity * k)?;
+    for &rows in row_counts {
         let path = fixture.with_extension(format!("m{rows}.bf16"));
         let reference = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         ensure!(
@@ -39,7 +45,14 @@ fn check_projection(weights: &Fp8Projection<'_>, fixture: &Path, stream: &Q35Str
         let mut eager = vec![0_u16; rows * n];
 
         input.copy_from_host(&host_input, stream)?;
-        linear.decode(&input, &mut output, rows, &mut activations, stream)?;
+        let mut project = |out: &mut Q35Buf<u16>| {
+            if rows <= 16 {
+                linear.decode(&input, out, rows, &mut activations, stream)
+            } else {
+                linear.prefill(&input, out, rows, &mut activations, stream)
+            }
+        };
+        project(&mut output)?;
         output.copy_to_host(&mut eager, stream)?;
         stream.sync()?;
         for (i, (&actual, expected)) in eager.iter().zip(reference.as_chunks::<2>().0).enumerate() {
@@ -54,7 +67,7 @@ fn check_projection(weights: &Fp8Projection<'_>, fixture: &Path, stream: &Q35Str
         output.zero(stream)?;
         stream.sync()?;
         Q35Graph::begin_capture(stream)?;
-        linear.decode(&input, &mut output, rows, &mut activations, stream)?;
+        project(&mut output)?;
         let graph = Q35Graph::end_capture(stream)?;
         graph.launch(stream)?;
         let mut replay = vec![0_u16; rows * n];
@@ -77,6 +90,9 @@ fn pinned_fp8_attention_projections_match_vllm() -> Result<()> {
             .context("set QWEN38_FP8_REFERENCE_DIR to the fixtures from bench_qwen_fp8.py")?,
     );
     let dir = dir.canonicalize()?;
+    let prefill_dir = std::env::var_os("QWEN38_FP8_PREFILL_REFERENCE_DIR")
+        .map(|path| PathBuf::from(path).canonicalize())
+        .transpose()?;
     // Cargo runs this single-test executable from the crate directory.
     std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
     let checkpoint = Qwen38Checkpoint::open()?;
@@ -85,7 +101,16 @@ fn pinned_fp8_attention_projections_match_vllm() -> Result<()> {
     for layer in [0, 3] {
         let projections = checkpoint.attention_projections(layer)?;
         for (side, weights) in [("input", projections.input), ("output", projections.output)] {
-            check_projection(&weights, &dir.join(format!("layer{layer}-{side}")), &stream)?;
+            let name = format!("layer{layer}-{side}");
+            check_projection(&weights, &dir.join(&name), &[1, 16], &stream)?;
+            if let Some(prefill_dir) = &prefill_dir {
+                check_projection(
+                    &weights,
+                    &prefill_dir.join(&name),
+                    &[17, 32, 33, 128, 512, 2048],
+                    &stream,
+                )?;
+            }
         }
     }
     Ok(())

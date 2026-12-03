@@ -55,6 +55,7 @@ const COMMON_HEADERS = [
   "crates/ds-cuda/csrc/ds_kernels.h",
   "crates/ds-cuda/csrc/ds_common.cuh",
   "crates/qwen35-spark/csrc/qwen35_kernels.h",
+  "crates/qwen35-spark/csrc/qwen38_prefill_gemm.cuh",
 ] as const;
 
 const BUILD_RS_NVCC_FLAGS = [

@@ -7,7 +7,10 @@ use ds_config::qwen35;
 use ds_weights::{DType, SafetensorsStore, TensorMeta};
 use serde::Deserialize;
 
-use crate::cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream};
+use crate::{
+    QWEN38_PREFILL_CHUNK_ROWS,
+    cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
+};
 
 const K_TILE: usize = 64;
 const OUTPUT_TILE: usize = 16;
@@ -408,7 +411,26 @@ impl Nvfp4Linear {
         scratch: &mut Nvfp4DecodeScratch,
         stream: &Q35Stream,
     ) -> Result<()> {
-        self.check_decode(input.len(), output.len(), rows, scratch)?;
+        ensure!(
+            (1..=MAX_DECODE_ROWS).contains(&rows),
+            "NVFP4 decode requires 1..={MAX_DECODE_ROWS} rows"
+        );
+        self.prefill(input, output, rows, scratch, stream)
+    }
+
+    /// Project a chunk of BF16 prompt rows using reusable packed activation scratch.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid chunk size, undersized buffers, or a CUDA launch failure.
+    pub fn prefill(
+        &self,
+        input: &Q35Buf<u16>,
+        output: &mut Q35Buf<u16>,
+        rows: usize,
+        scratch: &mut Nvfp4DecodeScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        self.check_buffers(input.len(), output.len(), rows, scratch)?;
         let m = i32::try_from(rows)?;
         let k = i32::try_from(self.k)?;
         // SAFETY: All checked buffers belong to the initialized device; the
@@ -428,7 +450,7 @@ impl Nvfp4Linear {
         self.project(output, m, k, scratch, stream)
     }
 
-    fn check_decode(
+    fn check_buffers(
         &self,
         input_len: usize,
         output_len: usize,
@@ -436,15 +458,15 @@ impl Nvfp4Linear {
         scratch: &Nvfp4DecodeScratch,
     ) -> Result<()> {
         ensure!(
-            (1..=MAX_DECODE_ROWS).contains(&rows),
-            "NVFP4 decode requires 1..={MAX_DECODE_ROWS} rows"
+            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows),
+            "NVFP4 projection requires 1..={QWEN38_PREFILL_CHUNK_ROWS} rows"
         );
         ensure!(
             input_len >= rows * self.k
                 && output_len >= rows * self.n
                 && scratch.activation.len() >= rows * self.k / 2
                 && scratch.scales.len() >= rows * self.k / SCALE_GROUP,
-            "NVFP4 decode buffer too small for {rows} rows of {} by {}",
+            "NVFP4 buffer too small for {rows} rows of {} by {}",
             self.n,
             self.k
         );
@@ -492,10 +514,10 @@ impl Nvfp4DecodeScratch {
     /// Returns an error for unsupported geometry or GPU allocation failure.
     pub fn alloc(rows: usize, input_width: usize) -> Result<Self> {
         ensure!(
-            (1..=MAX_DECODE_ROWS).contains(&rows)
+            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows)
                 && input_width > 0
                 && input_width.is_multiple_of(K_TILE),
-            "invalid NVFP4 decode scratch geometry [{rows}, {input_width}]"
+            "invalid NVFP4 scratch geometry [{rows}, {input_width}]"
         );
         let elements = rows
             .checked_mul(input_width)
@@ -546,13 +568,32 @@ impl Nvfp4Mlp {
         scratch: &mut Nvfp4MlpScratch,
         stream: &Q35Stream,
     ) -> Result<()> {
-        self.down.check_decode(
+        ensure!(
+            (1..=MAX_DECODE_ROWS).contains(&rows),
+            "NVFP4 feed-forward decode requires 1..={MAX_DECODE_ROWS} rows"
+        );
+        self.prefill(input, output, rows, scratch, stream)
+    }
+
+    /// Apply the full feed-forward block to a chunk of BF16 prompt rows.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid chunk size, undersized scratch, or a CUDA launch failure.
+    pub fn prefill(
+        &self,
+        input: &Q35Buf<u16>,
+        output: &mut Q35Buf<u16>,
+        rows: usize,
+        scratch: &mut Nvfp4MlpScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        self.down.check_buffers(
             scratch.gate_up.len() / 2,
             output.len(),
             rows,
             &scratch.projection,
         )?;
-        self.gate_up.decode(
+        self.gate_up.prefill(
             input,
             &mut scratch.gate_up,
             rows,
@@ -590,7 +631,7 @@ pub struct Nvfp4MlpScratch {
 }
 
 impl Nvfp4MlpScratch {
-    /// Allocate scratch for up to the specified number of decode rows.
+    /// Allocate scratch for up to the specified number of prompt or decode rows.
     ///
     /// # Errors
     /// Returns an error for an invalid row count or a device allocation failure.

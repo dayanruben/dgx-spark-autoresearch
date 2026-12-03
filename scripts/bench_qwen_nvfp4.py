@@ -21,6 +21,7 @@ PROJECTIONS = (
     "lm_head",
 )
 ROWS = (1, 4, 9, 16)
+PREFILL_ROWS = (17, 32, 33, 128, 512, 2048)
 
 
 def load_projection(weight_map, name):

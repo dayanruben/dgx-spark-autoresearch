@@ -12,3 +12,8 @@ pub mod gguf;
 pub mod nvfp4;
 pub mod server;
 pub mod tokenizer;
+
+/// Maximum rows in one NVIDIA Qwen prefill projection workspace.
+///
+/// The caller can reuse the workspace for successive chunks of a longer prompt.
+pub const QWEN38_PREFILL_CHUNK_ROWS: usize = 2048;

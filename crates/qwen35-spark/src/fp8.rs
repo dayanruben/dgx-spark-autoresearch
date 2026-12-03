@@ -5,6 +5,7 @@ use ds_config::qwen35;
 use ds_weights::DType;
 
 use crate::{
+    QWEN38_PREFILL_CHUNK_ROWS,
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     nvfp4::Qwen38Checkpoint,
 };
@@ -268,11 +269,30 @@ impl Fp8Linear {
             (1..=MAX_DECODE_ROWS).contains(&rows),
             "FP8 decode requires 1..={MAX_DECODE_ROWS} rows"
         );
+        self.prefill(input, output, rows, activation, stream)
+    }
+
+    /// Project a chunk of BF16 prompt rows using the same E4M3 activation scratch.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid chunk size, undersized buffers, or a CUDA launch failure.
+    pub fn prefill(
+        &self,
+        input: &Q35Buf<u16>,
+        output: &mut Q35Buf<u16>,
+        rows: usize,
+        activation: &mut Q35Buf<u8>,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(
+            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows),
+            "FP8 projection requires 1..={QWEN38_PREFILL_CHUNK_ROWS} rows"
+        );
         ensure!(
             input.len() >= rows * self.k
                 && output.len() >= rows * self.n
                 && activation.len() >= rows * self.k,
-            "FP8 decode buffer too small for {rows} rows of {} by {}",
+            "FP8 buffer too small for {rows} rows of {} by {}",
             self.n,
             self.k
         );

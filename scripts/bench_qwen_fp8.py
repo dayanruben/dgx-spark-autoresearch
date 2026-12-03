@@ -11,7 +11,9 @@ from pathlib import Path
 from statistics import median
 import subprocess
 
-from bench_qwen_nvfp4 import MODEL, ROWS, UUID, bf16_fixture, graph, sample, wide_range_fixture
+from bench_qwen_nvfp4 import (
+    MODEL, PREFILL_ROWS, ROWS, UUID, bf16_fixture, graph, sample, wide_range_fixture,
+)
 
 
 LAYERS = {
@@ -46,7 +48,7 @@ def load_projection(weight_map, prefix, names):
     return parts, weight_scales, reference, input_scale, weight_scale, normalize
 
 
-def measure(weight_map, layer, side, lib, repeats, reference_dir):
+def measure(weight_map, layer, side, lib, repeats, reference_dir, prefill):
     import torch
     from vllm import _custom_ops as ops
     from vllm.utils.flashinfer import flashinfer_scaled_fp8_mm
@@ -86,7 +88,7 @@ def measure(weight_map, layer, side, lib, repeats, reference_dir):
 
     inverse = c.c_float(input_scale.reciprocal().item())
     alpha = c.c_float((input_scale * weight_scale).item())
-    for rows in ROWS:
+    for rows in PREFILL_ROWS if prefill else ROWS:
         activations = torch.empty((rows, k), dtype=torch.uint8, device="cuda")
         y = torch.empty((rows, n), dtype=torch.bfloat16, device="cuda")
 
@@ -113,9 +115,10 @@ def measure(weight_map, layer, side, lib, repeats, reference_dir):
             yield dict(
                 case, category="parity", rows=rows, fixture=fixture.__name__,
                 different_activation_bytes=0, different_bf16_words=bits_differ,
+                output_words=reference.numel(),
                 max_abs_error=error.max().item(),
             )
-            if reference_dir is not None and fixture is bf16_fixture and rows in (1, 16):
+            if reference_dir is not None and fixture is bf16_fixture and (prefill or rows in (1, 16)):
                 path = reference_dir / f"layer{layer}-{side}.m{rows}.bf16"
                 path.write_bytes(reference.contiguous().view(torch.uint8).cpu().numpy().tobytes())
 
@@ -139,6 +142,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reference-dir", type=Path)
     parser.add_argument("--repeats", type=int, default=24)
+    parser.add_argument("--prefill", action="store_true", help="measure prefill-sized chunks")
     opts = parser.parse_args()
     if opts.repeats <= 0:
         parser.error("--repeats must be positive")
@@ -163,11 +167,13 @@ def main():
     report = dict(
         vllm=vllm.__version__, checkpoint_snapshot=MODEL.resolve().name, gpu=selected,
         library_sha256=hashlib.sha256(opts.library.read_bytes()).hexdigest(),
-        repeats=opts.repeats, cases=[],
+        repeats=opts.repeats, prefill=opts.prefill, cases=[],
     )
     for layer in LAYERS:
         for side in ("input", "output"):
-            for item in measure(weight_map, layer, side, lib, opts.repeats, opts.reference_dir):
+            for item in measure(
+                weight_map, layer, side, lib, opts.repeats, opts.reference_dir, opts.prefill,
+            ):
                 report["cases"].append(item)
                 opts.output.write_text(json.dumps(report, indent=2) + "\n")
                 if item["category"] == "timing":

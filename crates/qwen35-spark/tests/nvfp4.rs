@@ -25,21 +25,52 @@ fn word_digest(words: &[u16]) -> u64 {
 }
 
 fn check_feed_forward(checkpoint: &Qwen38Checkpoint, stream: &Q35Stream) -> Result<()> {
-    let mut scratch = Nvfp4MlpScratch::alloc(16)?;
-    // Pinned vLLM digests from scripts/bench_qwen_nvfp4_mlp.py at dbb8f445.
+    let row_counts = [1, 16, 17, 33, 128, 512, 2048];
+    let mut scratch = Nvfp4MlpScratch::alloc(2048)?;
+    // Pinned vLLM digests from scripts/bench_qwen_nvfp4_mlp.py at dbb8f445,
+    // using the default decode benchmark and --prefill for the larger cases.
     for (layer, expected) in [
-        (0, [0xf62c_0675_628b_d625, 0xfc4c_a7f9_401c_07a4]),
-        (3, [0xbba7_b224_adb0_f1fe, 0x7dbb_a83b_8232_e95a]),
+        (
+            0,
+            [
+                0xf62c_0675_628b_d625,
+                0xfc4c_a7f9_401c_07a4,
+                0xe8ae_d580_4c78_24ed,
+                0xf128_3770_ea9e_78d3,
+                0x4595_a7e8_7edc_bd55,
+                0x7cbd_3b90_c3da_7e25,
+                0x6ac5_cae5_62f3_5c86,
+            ],
+        ),
+        (
+            3,
+            [
+                0xbba7_b224_adb0_f1fe,
+                0x7dbb_a83b_8232_e95a,
+                0xfa6d_a933_e45e_1066,
+                0xea82_e176_bd94_e75f,
+                0x0a6c_f4d2_ff67_2a42,
+                0xb814_4452_2818_b25a,
+                0xc268_542d_70a0_bd72,
+            ],
+        ),
     ] {
         let mlp = Nvfp4Mlp::upload(checkpoint, layer, stream)?;
-        for (rows, expected) in [1, 16].into_iter().zip(expected) {
+        for (rows, expected) in row_counts.into_iter().zip(expected) {
             let elements = rows * HIDDEN_SIZE;
             let host_input: Vec<_> = (0..elements).map(activation_bits).collect();
             let mut input = Q35Buf::alloc(elements)?;
             let mut output = Q35Buf::alloc(elements)?;
             let mut host_output = vec![0; elements];
             input.copy_from_host(&host_input, stream)?;
-            mlp.decode(&input, &mut output, rows, &mut scratch, stream)?;
+            let mut project = |out: &mut Q35Buf<u16>| {
+                if rows <= 16 {
+                    mlp.decode(&input, out, rows, &mut scratch, stream)
+                } else {
+                    mlp.prefill(&input, out, rows, &mut scratch, stream)
+                }
+            };
+            project(&mut output)?;
             output.copy_to_host(&mut host_output, stream)?;
             stream.sync()?;
             ensure!(
@@ -50,7 +81,7 @@ fn check_feed_forward(checkpoint: &Qwen38Checkpoint, stream: &Q35Stream) -> Resu
             output.zero(stream)?;
             stream.sync()?;
             Q35Graph::begin_capture(stream)?;
-            mlp.decode(&input, &mut output, rows, &mut scratch, stream)?;
+            project(&mut output)?;
             let graph = Q35Graph::end_capture(stream)?;
             graph.launch(stream)?;
             output.copy_to_host(&mut host_output, stream)?;

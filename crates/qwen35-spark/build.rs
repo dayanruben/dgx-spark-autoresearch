@@ -12,6 +12,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
 
     println!("cargo:rerun-if-changed=csrc/qwen35_kernels.h");
+    println!("cargo:rerun-if-changed=csrc/qwen38_prefill_gemm.cuh");
     let kernels = compile(&nvcc, &cuda_inc, &out_dir, "qwen35_kernels");
     let nvfp4 = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_nvfp4");
     let fp8 = compile(&nvcc, &cuda_inc, &out_dir, "qwen38_fp8");

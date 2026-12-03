@@ -12,12 +12,12 @@ from statistics import median
 import subprocess
 
 from bench_qwen_nvfp4 import (
-    MODEL, ROWS, UUID, bf16_fixture, bf16_word_digest, graph, load_projection,
+    MODEL, PREFILL_ROWS, ROWS, UUID, bf16_fixture, bf16_word_digest, graph, load_projection,
     sample, wide_range_fixture,
 )
 
 
-def measure(lib, weight_map, layer, repeats, stress):
+def measure(lib, weight_map, layer, repeats, rows_to_test, stress):
     import torch
     from torch.nn.functional import silu
     from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
@@ -57,7 +57,7 @@ def measure(lib, weight_map, layer, repeats, stress):
     igf, idf = c.c_float(ig.item()), c.c_float(idown.item())
     agf, adf = c.c_float(ag.item()), c.c_float(ad.item())
 
-    for rows in ((1, 16) if stress else ROWS):
+    for rows in rows_to_test:
         gu = torch.empty((rows, width * 2), device="cuda", dtype=torch.bfloat16)
         y = torch.empty((rows, hidden), device="cuda", dtype=torch.bfloat16)
         scratch = torch.empty((rows * width // 2,), device="cuda", dtype=torch.uint8)
@@ -141,7 +141,9 @@ def main():
     p.add_argument("--library", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--repeats", type=int, default=24)
-    p.add_argument("--stress-all-layers", action="store_true")
+    workload = p.add_mutually_exclusive_group()
+    workload.add_argument("--stress-all-layers", action="store_true")
+    workload.add_argument("--prefill", action="store_true", help="measure prefill-sized chunks")
     args = p.parse_args()
     if args.repeats <= 0:
         p.error("--repeats must be positive")
@@ -163,10 +165,11 @@ def main():
     report = dict(
         vllm=vllm.__version__, snapshot=MODEL.resolve().name, gpu=selected,
         library_sha256=hashlib.sha256(args.library.read_bytes()).hexdigest(),
-        stress=args.stress_all_layers, repeats=args.repeats, cases=[],
+        stress=args.stress_all_layers, prefill=args.prefill, repeats=args.repeats, cases=[],
     )
+    rows = (1, 16) if args.stress_all_layers else (PREFILL_ROWS if args.prefill else ROWS)
     for layer in (range(64) if args.stress_all_layers else (0, 3)):
-        for item in measure(lib, index, layer, args.repeats, args.stress_all_layers):
+        for item in measure(lib, index, layer, args.repeats, rows, args.stress_all_layers):
             report["cases"].append(item)
             args.output.write_text(json.dumps(report, indent=2) + "\n")
             if item["category"] == "timing":
