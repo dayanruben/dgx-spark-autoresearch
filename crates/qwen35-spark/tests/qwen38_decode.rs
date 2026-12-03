@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use ds_config::qwen35::{NUM_TRUNK_LAYERS, VOCAB_SIZE};
 use qwen35_spark::{
-    attention::{AttentionBatch, AttentionRow},
+    attention::{AttentionBatch, AttentionChunk, AttentionRow},
     cuda::Q35Graph,
     decode::Qwen38Decode,
 };
@@ -76,6 +76,43 @@ fn replay(
     Ok(())
 }
 
+fn verify_reference_suffixes(
+    decoder: &mut Qwen38Decode,
+    batch: &AttentionBatch,
+    steps: &[ReferenceStep],
+    expected: &[Vec<u16>],
+) -> Result<()> {
+    let width = 9;
+    let mut scratch = decoder.verification_scratch(width)?;
+    decoder.reset_row(0)?;
+    let mut start = 0;
+    while start < steps.len() {
+        let rows = width.min(steps.len() - start);
+        let ids: Vec<_> = steps[start..start + rows]
+            .iter()
+            .map(|step| step.token)
+            .collect();
+        let chunk = AttentionChunk::new(batch, 0, start, rows)?;
+        let branch = decoder.verify_suffix(&chunk, &mut scratch, &ids)?;
+        let mut logits = vec![0; rows * VOCAB_SIZE];
+        branch.logits().copy_to_host(&mut logits, branch.stream())?;
+        branch.stream().sync()?;
+        for (i, got) in logits.as_chunks::<VOCAB_SIZE>().0.iter().enumerate() {
+            let reference = &expected[start + i];
+            let count = got.iter().zip(reference).filter(|(a, b)| a != b).count();
+            ensure!(
+                count == 0,
+                "verified position {} differs in {count} reference logits",
+                start + i
+            );
+        }
+        let accepted = if start == 0 { rows.div_ceil(2) } else { rows };
+        branch.commit(accepted)?;
+        start += accepted;
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires idle fixed GB10 and fixtures from capture_qwen38_layer3.py --layers 64"]
 fn pinned_checkpoint_logits_match_in_eager_and_graph_decode() -> Result<()> {
@@ -131,5 +168,6 @@ fn pinned_checkpoint_logits_match_in_eager_and_graph_decode() -> Result<()> {
         &fixtures.prefixes,
         &expected,
         Some(&graph),
-    )
+    )?;
+    verify_reference_suffixes(&mut decoder, &batch, &fixtures.prefixes, &expected)
 }

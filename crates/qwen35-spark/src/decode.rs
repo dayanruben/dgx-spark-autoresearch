@@ -23,6 +23,10 @@ use crate::{
     nvfp4::{Nvfp4DecodeScratch, Nvfp4Linear, Qwen38Checkpoint},
 };
 
+#[path = "decode_verify.rs"]
+mod verification;
+pub use verification::{Qwen38VerificationScratch, Qwen38VerifiedSuffix};
+
 const ATTENTION_LAYERS: usize = NUM_TRUNK_LAYERS / FULL_ATTENTION_INTERVAL;
 const RECURRENT_LAYERS: usize = NUM_TRUNK_LAYERS - ATTENTION_LAYERS;
 

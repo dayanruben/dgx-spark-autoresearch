@@ -127,11 +127,11 @@ extern "C" int qwen38_embed(const void* table, const uint32_t* tokens, void* out
 
 static int launch_gemma_norm(
     const __nv_bfloat16* input, __nv_bfloat16* residual, const __nv_bfloat16* weights,
-    __nv_bfloat16* output, int rows, bool last_only, void* stream) {
+    __nv_bfloat16* output, int rows, int reduction_rows, bool last_only, void* stream) {
     if (rows < 1 || rows > qwen38_prefill::MAX_ROWS) return static_cast<int>(cudaErrorInvalidValue);
     auto s = static_cast<cudaStream_t>(stream);
     // The reference gives each row at least one warp as the batch grows.
-    const int threads_per_row = MeanThreads >> (31 - __builtin_clz(static_cast<unsigned>(rows)));
+    const int threads_per_row = MeanThreads >> (31 - __builtin_clz(static_cast<unsigned>(reduction_rows)));
     const int width = threads_per_row > Warp ? threads_per_row : Warp;
     const int threads = width > MinBlockThreads ? width : MinBlockThreads;
     const int grid = last_only ? 1 : rows;
@@ -149,13 +149,20 @@ static int launch_gemma_norm(
 extern "C" int qwen38_gemma_norm(
     const __nv_bfloat16* input, __nv_bfloat16* residual, const __nv_bfloat16* weights,
     __nv_bfloat16* output, int rows, void* stream) {
-    return launch_gemma_norm(input, residual, weights, output, rows, false, stream);
+    return launch_gemma_norm(input, residual, weights, output, rows, rows, false, stream);
 }
 
 extern "C" int qwen38_gemma_norm_last(
     const __nv_bfloat16* input, __nv_bfloat16* residual, const __nv_bfloat16* weights,
     __nv_bfloat16* output, int rows, void* stream) {
-    return launch_gemma_norm(input, residual, weights, output, rows, true, stream);
+    return launch_gemma_norm(input, residual, weights, output, rows, rows, true, stream);
+}
+
+extern "C" int qwen38_gemma_norm_verify(
+    const __nv_bfloat16* input, __nv_bfloat16* residual, const __nv_bfloat16* weights,
+    __nv_bfloat16* output, int rows, void* stream) {
+    if (rows < 1 || rows > MaxRows) return cudaErrorInvalidValue;
+    return launch_gemma_norm(input, residual, weights, output, rows, 1, false, stream);
 }
 
 extern "C" int qwen38_blas_create(void** out) {
@@ -194,6 +201,18 @@ extern "C" int qwen38_gdn_ba(
     void* handle, const void* weight, const void* input, void* output, int rows, void* stream) {
     if (rows < 1 || rows > MaxRows) return CUBLAS_STATUS_INVALID_VALUE;
     return project_gdn_ba(handle, weight, input, output, rows, nullptr, 0, stream);
+}
+
+extern "C" int qwen38_gdn_ba_verify(
+    void* handle, const void* weight, const __nv_bfloat16* input, __nv_bfloat16* output,
+    int rows, void* stream) {
+    if (rows < 1 || rows > MaxRows) return CUBLAS_STATUS_INVALID_VALUE;
+    for (int row = 0; row < rows; ++row) {
+        const int status = project_gdn_ba(handle, weight, input + row * Hidden,
+            output + row * BaWidth, 1, nullptr, 0, stream);
+        if (status != CUBLAS_STATUS_SUCCESS) return status;
+    }
+    return CUBLAS_STATUS_SUCCESS;
 }
 
 extern "C" int qwen38_gdn_ba_prefill(

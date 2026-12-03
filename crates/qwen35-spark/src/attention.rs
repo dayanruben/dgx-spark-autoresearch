@@ -425,6 +425,45 @@ impl<'batch> AttentionChunk<'batch> {
         );
         Ok(())
     }
+
+    pub(crate) fn stage_verification(
+        &self,
+        lengths: &mut Q35Buf<i32>,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(self.rows <= MAX_ROWS, "verification exceeds the Qwen decode row limit");
+        let mut host = [0; MAX_ROWS];
+        for (i, length) in host[..self.rows].iter_mut().enumerate() {
+            *length = i32::try_from(self.prefix + i + 1)?;
+        }
+        lengths.copy_from_host(&host[..self.rows], stream)
+    }
+
+    pub(crate) fn verification<'a>(&'a self, lengths: &'a Q35Buf<i32>) -> VerificationAttention<'a> {
+        VerificationAttention {
+            batch: self.batch,
+            lengths,
+            slot: self.slot,
+            rows: self.rows,
+        }
+    }
+}
+
+/// A block of causal queries whose writable positions belong to one request.
+pub(crate) struct VerificationAttention<'a> {
+    batch: &'a AttentionBatch,
+    lengths: &'a Q35Buf<i32>,
+    slot: usize,
+    pub(crate) rows: usize,
+}
+
+struct AttentionQuery<'a> {
+    table: *const i32,
+    lengths: &'a Q35Buf<i32>,
+    stride: usize,
+    rows: usize,
+    sequences: usize,
+    context: usize,
 }
 
 fn prefill_partition(rows: usize, end: usize) -> (usize, usize) {
@@ -498,6 +537,14 @@ impl AttentionScratch {
     /// # Errors
     /// Returns an error for an invalid row count or failed device allocation.
     pub fn alloc(rows: usize) -> Result<Self> {
+        Self::alloc_with_partials(rows, rows.max(MAX_SPLITS))
+    }
+
+    pub(crate) fn alloc_verification(rows: usize) -> Result<Self> {
+        Self::alloc_with_partials(rows, rows.saturating_mul(MAX_SPLITS))
+    }
+
+    fn alloc_with_partials(rows: usize, partial_rows: usize) -> Result<Self> {
         ensure!(
             (1..=MAX_ROWS).contains(&rows),
             "invalid attention scratch row count {rows}"
@@ -506,7 +553,7 @@ impl AttentionScratch {
             q: Q35Buf::alloc(rows * ATTENTION_WIDTH)?,
             gate: Q35Buf::alloc(rows * ATTENTION_WIDTH)?,
             output: Q35Buf::alloc(rows * ATTENTION_WIDTH)?,
-            partials: Q35Buf::alloc(rows.max(MAX_SPLITS) * NUM_ATTENTION_HEADS * (HEAD_DIM + 2))?,
+            partials: Q35Buf::alloc(partial_rows * NUM_ATTENTION_HEADS * (HEAD_DIM + 2))?,
             rows,
         })
     }
@@ -555,14 +602,61 @@ impl PagedAttention {
     ) -> Result<()> {
         let rows = batch.rows();
         batch.validate_buffers(qkv, rope, cache, scratch)?;
-        let m = i32::try_from(rows)?;
-        let stride = i32::try_from(batch.stride)?;
+        let query = AttentionQuery {
+            table: batch.table.as_ptr(),
+            lengths: &batch.lengths,
+            stride: batch.stride,
+            rows,
+            sequences: rows,
+            context: batch.context,
+        };
+        self.decode_queries(qkv, &query, rope, cache, scratch, stream)
+    }
+
+    pub(crate) fn verify(
+        &self,
+        qkv: &Q35Buf<u16>,
+        plan: &VerificationAttention<'_>,
+        rope: &AttentionRope,
+        cache: &mut AttentionCache,
+        scratch: &mut AttentionScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let batch = plan.batch;
+        let rows = plan.rows;
+        ensure!(
+            rows <= scratch.rows && plan.lengths.len() >= rows && qkv.len() >= rows * QKV_WIDTH
+                && cache.pages == batch.arena_pages && rope.positions >= batch.context,
+            "incompatible Qwen verification attention buffers"
+        );
+        let query = AttentionQuery {
+            table: batch.table.as_ptr().wrapping_add(plan.slot * batch.stride),
+            lengths: plan.lengths,
+            // All queries share this table. Each length selects a distinct writable KV position.
+            stride: 0,
+            rows,
+            sequences: 1,
+            context: batch.context,
+        };
+        self.decode_queries(qkv, &query, rope, cache, scratch, stream)
+    }
+
+    fn decode_queries(
+        &self,
+        qkv: &Q35Buf<u16>,
+        query: &AttentionQuery<'_>,
+        rope: &AttentionRope,
+        cache: &mut AttentionCache,
+        scratch: &mut AttentionScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let m = i32::try_from(query.rows)?;
+        let stride = i32::try_from(query.stride)?;
         // Keep the same split and tile ordering as the pinned XQA reference.
-        let splits = i32::try_from(
-            (MAX_SPLITS / rows)
-                .max(1)
-                .min(batch.context.div_ceil(SPLIT_TILE)),
-        )?;
+        let splits = (MAX_SPLITS / query.sequences).max(1).min(query.context.div_ceil(SPLIT_TILE));
+        ensure!(scratch.partials.len() >= query.rows * splits * NUM_ATTENTION_HEADS * (HEAD_DIM + 2),
+            "insufficient Qwen decode attention reduction scratch");
+        let splits = i32::try_from(splits)?;
         // SAFETY: Active rows, context and all reachable pages were checked above
         // and before the table and lengths were uploaded. Outputs are distinct.
         let code = unsafe {
@@ -571,9 +665,9 @@ impl PagedAttention {
                 self.q_weight.as_ptr(),
                 self.k_weight.as_ptr(),
                 rope.table.as_ptr(),
-                batch.table.as_ptr(),
+                query.table,
                 stride,
-                batch.lengths.as_ptr(),
+                query.lengths.as_ptr(),
                 scratch.q.as_mut_ptr(),
                 scratch.gate.as_mut_ptr(),
                 cache.data.as_mut_ptr(),
@@ -590,15 +684,15 @@ impl PagedAttention {
                 scratch.q.as_ptr(),
                 scratch.gate.as_ptr(),
                 cache.data.as_ptr(),
-                batch.table.as_ptr(),
+                query.table,
                 stride,
-                batch.lengths.as_ptr(),
+                query.lengths.as_ptr(),
                 scratch.output.as_mut_ptr(),
                 null_mut(),
                 scratch.partials.as_mut_ptr(),
                 m,
                 splits,
-                i32::try_from(batch.context)?,
+                i32::try_from(query.context)?,
                 stream.raw(),
             )
         };

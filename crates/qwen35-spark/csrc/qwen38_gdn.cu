@@ -34,6 +34,17 @@ __device__ __forceinline__ float sigmoid(float x) {
     return __fdividef(1.0f, 1.0f + __expf(-x));
 }
 
+__device__ __forceinline__ __nv_bfloat16 convolve_channel(
+    const __nv_bfloat16* taps, __nv_bfloat16 t0, __nv_bfloat16 t1,
+    __nv_bfloat16 t2, __nv_bfloat16 x) {
+    // Convolution rounds each product to BF16 before the FP32 sum.
+    float value = __bfloat162float(__hmul(taps[0], t0));
+    value += __bfloat162float(__hmul(taps[1], t1));
+    value += __bfloat162float(__hmul(taps[2], t2));
+    value += __bfloat162float(__hmul(taps[3], x));
+    return __float2bfloat16_rn(__fdividef(value, 1.0f + __expf(-value)));
+}
+
 template <bool Indexed>
 __global__ void convolve(
     const __nv_bfloat16* __restrict__ qkvz,
@@ -51,19 +62,74 @@ __global__ void convolve(
     const auto t0 = history[0];
     const auto t1 = history[ConvWidth];
     const auto t2 = history[2 * ConvWidth];
-    // Convolution rounds the individual products to BF16 before the FP32 sum.
-    float value = __bfloat162float(__hmul(taps[0], t0));
-    value += __bfloat162float(__hmul(taps[1], t1));
-    value += __bfloat162float(__hmul(taps[2], t2));
-    value += __bfloat162float(__hmul(taps[3], x));
-    convolved[row * ConvWidth + channel] =
-        __float2bfloat16_rn(__fdividef(value, 1.0f + __expf(-value)));
+    convolved[row * ConvWidth + channel] = convolve_channel(taps, t0, t1, t2, x);
     history[0] = t1;
     history[ConvWidth] = t2;
     history[2 * ConvWidth] = x;
 }
 
-template <bool StreamState, bool Indexed>
+__global__ void convolve_verification(
+    const __nv_bfloat16* __restrict__ qkvz, const __nv_bfloat16* __restrict__ weights,
+    const __nv_bfloat16* __restrict__ initial, __nv_bfloat16* __restrict__ snapshots,
+    __nv_bfloat16* __restrict__ convolved) {
+    const int row = blockIdx.y;
+    const int channel = blockIdx.x * Threads + threadIdx.x;
+    __nv_bfloat16 history[History + 1];
+#pragma unroll
+    for (int tap = 0; tap <= History; ++tap) {
+        const int token = row + tap - History;
+        history[tap] = token < 0 ? initial[(token + History) * ConvWidth + channel]
+                                 : qkvz[token * QkvzWidth + channel];
+    }
+    convolved[row * ConvWidth + channel] = convolve_channel(
+        weights + channel * (History + 1), history[0], history[1], history[2], history[3]);
+#pragma unroll
+    for (int tap = 0; tap < History; ++tap) {
+        snapshots[(row * History + tap) * ConvWidth + channel] = history[tap + 1];
+    }
+}
+
+__device__ __forceinline__ float4 load_state(const float4* ptr) {
+    float4 h;
+    asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(h.x), "=f"(h.y), "=f"(h.z), "=f"(h.w)
+                 : "l"(ptr) : "memory");
+    return h;
+}
+
+template <bool StreamState>
+__device__ __forceinline__ void store_state(float4* ptr, float4 h) {
+    if constexpr (StreamState) {
+        asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(ptr), "f"(h.x), "f"(h.y), "f"(h.z), "f"(h.w) : "memory");
+    } else {
+        *ptr = h;
+    }
+}
+
+__device__ __forceinline__ void advance_state(
+    float4& h, float4 k, float4 q, float value, float decay, float beta, float& y) {
+    h.x *= decay;
+    h.y *= decay;
+    h.z *= decay;
+    h.w *= decay;
+    float dot = h.x * k.x;
+    dot = fmaf(h.y, k.y, dot);
+    dot = fmaf(h.z, k.z, dot);
+    dot = fmaf(h.w, k.w, dot);
+    const float delta = (value - reduce_sum<32>(dot)) * beta;
+    h.x = fmaf(k.x, delta, h.x);
+    h.y = fmaf(k.y, delta, h.y);
+    h.z = fmaf(k.z, delta, h.z);
+    h.w = fmaf(k.w, delta, h.w);
+    float acc = h.x * q.x;
+    acc = fmaf(h.y, q.y, acc);
+    acc = fmaf(h.z, q.z, acc);
+    acc = fmaf(h.w, q.w, acc);
+    y = reduce_sum<32>(acc);
+}
+
+template <bool StreamState, bool Indexed, bool Chronological = false>
 __global__ void __launch_bounds__(Threads) recurrent_update(
     const __nv_bfloat16* __restrict__ convolved,
     const __nv_bfloat16* __restrict__ qkvz,
@@ -73,118 +139,126 @@ __global__ void __launch_bounds__(Threads) recurrent_update(
     const __nv_bfloat16* __restrict__ norm_weight,
     float* __restrict__ states,
     __nv_bfloat16* __restrict__ output,
-    const int32_t* __restrict__ slots) {
+    const int32_t* __restrict__ slots,
+    const float* __restrict__ previous,
+    int rows) {
     constexpr int WarpWidth = 32;
     constexpr int ValuesPerBlock = Threads / WarpWidth;
     constexpr int NormElements = HeadWidth / WarpWidth;
-    const int row = blockIdx.y;
-    const int slot = Indexed ? slots[row] : row;
+    constexpr int Tiles = HeadWidth / ValuesPerBlock;
+    const int batch_row = blockIdx.y;
+    const int slot = Indexed ? slots[batch_row] : batch_row;
     const int head = blockIdx.x;
     const int key_head = head / (ValueHeads / KeyHeads);
     const int tid = threadIdx.x;
-    const auto* q = convolved + row * ConvWidth + key_head * HeadWidth;
-    const auto* k = q + KeyWidth;
-    const auto* v = convolved + row * ConvWidth + 2 * KeyWidth + head * HeadWidth;
-    const auto* z = qkvz + row * QkvzWidth + ConvWidth + head * HeadWidth;
-    auto* state = states + (slot * ValueHeads + head) * HeadWidth * HeadWidth;
-    auto* result = output + row * ValueWidth + head * HeadWidth;
+    const int lane = tid % WarpWidth;
     __shared__ __align__(16) float q_unit[HeadWidth], k_unit[HeadWidth];
     __shared__ float y[HeadWidth];
     __shared__ float decay, beta;
 
-    if (tid < WarpWidth) {
-        float q_values[NormElements];
-        float k_values[NormElements];
-        float q_square = 0.0f;
-        float k_square = 0.0f;
+    float4 rolling[Chronological ? Tiles : 1];
+    if constexpr (Chronological) {
+        // One CTA keeps this head's FP32 recurrence across the suffix. Each
+        // prefix still writes a snapshot so acceptance can select any step.
+        const auto* initial = previous + head * HeadWidth * HeadWidth;
 #pragma unroll
-        for (int i = 0; i < NormElements; ++i) {
-            const int j = tid + i * WarpWidth;
-            q_values[i] = __bfloat162float(q[j]);
-            k_values[i] = __bfloat162float(k[j]);
-            q_square += q_values[i] * q_values[i];
-            k_square += k_values[i] * k_values[i];
-        }
-        const float q_scale = rsqrtf(reduce_sum<WarpWidth>(q_square) + Epsilon) * QueryScale;
-        const float k_scale = rsqrtf(reduce_sum<WarpWidth>(k_square) + Epsilon);
-#pragma unroll
-        for (int i = 0; i < NormElements; ++i) {
-            const int j = tid + i * WarpWidth;
-            q_unit[j] = q_values[i] * q_scale;
-            k_unit[j] = k_values[i] * k_scale;
-        }
-        if (tid == 0) {
-            const float b = __bfloat162float(ba[row * 2 * ValueHeads + head]);
-            const float a = __bfloat162float(ba[row * 2 * ValueHeads + ValueHeads + head]);
-            const float step = a + __bfloat162float(dt_bias[head]);
-            const float softplus = step > 20.0f ? step : log1pf(__expf(step));
-            decay = __expf(-__expf(a_log[head]) * softplus);
-            beta = sigmoid(b);
+        for (int tile = 0; tile < Tiles; ++tile) {
+            const int col = tid / WarpWidth + tile * ValuesPerBlock;
+            rolling[tile] = load_state(reinterpret_cast<const float4*>(initial + col * HeadWidth) + lane);
         }
     }
-    __syncthreads();
 
-    // One warp updates a full value row in the reference reduction order.
-    // Aligned 16-byte transactions keep the FP32 state contiguous across lanes.
-    const int lane = tid % WarpWidth;
-    const auto* qv = reinterpret_cast<const float4*>(q_unit);
-    const auto* kv = reinterpret_cast<const float4*>(k_unit);
-    const float4 q_values = qv[lane];
-    const float4 k_values = kv[lane];
-    const float d = decay;
-    const float b = beta;
-#pragma unroll 4
-    for (int tile = 0; tile < HeadWidth / ValuesPerBlock; ++tile) {
-        const int col = tid / WarpWidth + tile * ValuesPerBlock;
-        auto* ptr = reinterpret_cast<float4*>(state + col * HeadWidth) + lane;
-        float4 h;
-        asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
-                     : "=f"(h.x), "=f"(h.y), "=f"(h.z), "=f"(h.w)
-                     : "l"(ptr) : "memory");
-        h.x *= d;
-        h.y *= d;
-        h.z *= d;
-        h.w *= d;
-        float dot = h.x * k_values.x;
-        dot = fmaf(h.y, k_values.y, dot);
-        dot = fmaf(h.z, k_values.z, dot);
-        dot = fmaf(h.w, k_values.w, dot);
-        const float delta = (__bfloat162float(v[col]) - reduce_sum<WarpWidth>(dot)) * b;
-        h.x = fmaf(k_values.x, delta, h.x);
-        h.y = fmaf(k_values.y, delta, h.y);
-        h.z = fmaf(k_values.z, delta, h.z);
-        h.w = fmaf(k_values.w, delta, h.w);
-        if constexpr (StreamState) {
-            asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(ptr), "f"(h.x), "f"(h.y), "f"(h.z), "f"(h.w) : "memory");
+    for (int step = 0; step < (Chronological ? rows : 1); ++step) {
+        const int row = Chronological ? step : batch_row;
+        const int state_row = Chronological ? step : slot;
+        const auto* q = convolved + row * ConvWidth + key_head * HeadWidth;
+        const auto* k = q + KeyWidth;
+        const auto* v = convolved + row * ConvWidth + 2 * KeyWidth + head * HeadWidth;
+        const auto* z = qkvz + row * QkvzWidth + ConvWidth + head * HeadWidth;
+        auto* state = states + (state_row * ValueHeads + head) * HeadWidth * HeadWidth;
+        auto* result = output + row * ValueWidth + head * HeadWidth;
+
+        if (tid < WarpWidth) {
+            float q_values[NormElements];
+            float k_values[NormElements];
+            float q_square = 0.0f;
+            float k_square = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NormElements; ++i) {
+                const int j = tid + i * WarpWidth;
+                q_values[i] = __bfloat162float(q[j]);
+                k_values[i] = __bfloat162float(k[j]);
+                q_square += q_values[i] * q_values[i];
+                k_square += k_values[i] * k_values[i];
+            }
+            const float q_scale = rsqrtf(reduce_sum<WarpWidth>(q_square) + Epsilon) * QueryScale;
+            const float k_scale = rsqrtf(reduce_sum<WarpWidth>(k_square) + Epsilon);
+#pragma unroll
+            for (int i = 0; i < NormElements; ++i) {
+                const int j = tid + i * WarpWidth;
+                q_unit[j] = q_values[i] * q_scale;
+                k_unit[j] = k_values[i] * k_scale;
+            }
+            if (tid == 0) {
+                const float b = __bfloat162float(ba[row * 2 * ValueHeads + head]);
+                const float a = __bfloat162float(ba[row * 2 * ValueHeads + ValueHeads + head]);
+                const float step_input = a + __bfloat162float(dt_bias[head]);
+                const float softplus = step_input > 20.0f ? step_input : log1pf(__expf(step_input));
+                decay = __expf(-__expf(a_log[head]) * softplus);
+                beta = sigmoid(b);
+            }
+        }
+        __syncthreads();
+
+        // One warp updates a full value row in the reference reduction order.
+        // Aligned 16-byte transactions keep the FP32 state contiguous across lanes.
+        const auto* qv = reinterpret_cast<const float4*>(q_unit);
+        const auto* kv = reinterpret_cast<const float4*>(k_unit);
+        const float4 q_values = qv[lane];
+        const float4 k_values = kv[lane];
+        const float d = decay;
+        const float b = beta;
+        if constexpr (Chronological) {
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile) {
+                const int col = tid / WarpWidth + tile * ValuesPerBlock;
+                float sum;
+                advance_state(rolling[tile], k_values, q_values, __bfloat162float(v[col]), d, b, sum);
+                auto* ptr = reinterpret_cast<float4*>(state + col * HeadWidth) + lane;
+                store_state<StreamState>(ptr, rolling[tile]);
+                if (lane == 0) y[col] = __bfloat162float(__float2bfloat16_rn(sum));
+            }
         } else {
-            *ptr = h;
+#pragma unroll 4
+            for (int tile = 0; tile < Tiles; ++tile) {
+                const int col = tid / WarpWidth + tile * ValuesPerBlock;
+                auto* ptr = reinterpret_cast<float4*>(state + col * HeadWidth) + lane;
+                auto h = load_state(ptr);
+                float sum;
+                advance_state(h, k_values, q_values, __bfloat162float(v[col]), d, b, sum);
+                store_state<StreamState>(ptr, h);
+                if (lane == 0) y[col] = __bfloat162float(__float2bfloat16_rn(sum));
+            }
         }
-        float acc = h.x * q_values.x;
-        acc = fmaf(h.y, q_values.y, acc);
-        acc = fmaf(h.z, q_values.z, acc);
-        acc = fmaf(h.w, q_values.w, acc);
-        acc = reduce_sum<WarpWidth>(acc);
-        if (lane == 0) y[col] = __bfloat162float(__float2bfloat16_rn(acc));
-    }
-    __syncthreads();
+        __syncthreads();
 
-    // The recurrent result is rounded to BF16 before gated RMS normalization.
-    if (tid < WarpWidth) {
-        float square = 0.0f;
+        // The recurrent result is rounded to BF16 before gated RMS normalization.
+        if (tid < WarpWidth) {
+            float square = 0.0f;
 #pragma unroll
-        for (int i = 0; i < NormElements; ++i) {
-            const float value = y[tid + i * WarpWidth];
-            square += value * value;
-        }
-        const float inv_rms = rsqrtf(reduce_sum<WarpWidth>(square) / HeadWidth + Epsilon);
+            for (int i = 0; i < NormElements; ++i) {
+                const float value = y[tid + i * WarpWidth];
+                square += value * value;
+            }
+            const float inv_rms = rsqrtf(reduce_sum<WarpWidth>(square) / HeadWidth + Epsilon);
 #pragma unroll
-        for (int i = 0; i < NormElements; ++i) {
-            const int j = tid + i * WarpWidth;
-            const float gate_input = __bfloat162float(z[j]);
-            const float gate = gate_input * sigmoid(gate_input);
-            result[j] = __float2bfloat16_rn(
-                y[j] * inv_rms * __bfloat162float(norm_weight[j]) * gate);
+            for (int i = 0; i < NormElements; ++i) {
+                const int j = tid + i * WarpWidth;
+                const float gate_input = __bfloat162float(z[j]);
+                const float gate = gate_input * sigmoid(gate_input);
+                result[j] = __float2bfloat16_rn(
+                    y[j] * inv_rms * __bfloat162float(norm_weight[j]) * gate);
+            }
         }
     }
 }
@@ -398,10 +472,10 @@ static int launch_decode(
     const dim3 grid(ValueHeads, rows);
     if (stream_state) {
         recurrent_update<true, Indexed><<<grid, Threads, 0, s>>>(
-            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots);
+            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, 1);
     } else {
         recurrent_update<false, Indexed><<<grid, Threads, 0, s>>>(
-            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots);
+            convolved, qkvz, ba, a_log, dt_bias, norm_weight, states, output, slots, nullptr, 1);
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -426,4 +500,22 @@ extern "C" int qwen38_gdn_decode_indexed(
     }
     return launch_decode<true>(qkvz, ba, conv_weights, a_log, dt_bias, norm_weight,
         histories, states, convolved, output, slots, rows, stream_state, stream);
+}
+
+extern "C" int qwen38_gdn_verify(
+    const __nv_bfloat16* qkvz, const __nv_bfloat16* ba, const __nv_bfloat16* conv_weights,
+    const float* a_log, const __nv_bfloat16* dt_bias, const __nv_bfloat16* norm_weight,
+    const __nv_bfloat16* initial_history, const float* initial_state,
+    __nv_bfloat16* history_snapshots, float* state_snapshots,
+    __nv_bfloat16* convolved, __nv_bfloat16* output, int rows, void* stream) {
+    if (rows < 1 || rows > MaxRows) return cudaErrorInvalidValue;
+    auto s = static_cast<cudaStream_t>(stream);
+    convolve_verification<<<dim3(ConvWidth / Threads, rows), Threads, 0, s>>>(
+        qkvz, conv_weights, initial_history, history_snapshots, convolved);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    recurrent_update<true, false, true><<<ValueHeads, Threads, 0, s>>>(
+        convolved, qkvz, ba, a_log, dt_bias, norm_weight, state_snapshots, output,
+        nullptr, initial_state, rows);
+    return cudaGetLastError();
 }

@@ -73,6 +73,22 @@ unsafe extern "C" {
         stream_state: bool,
         stream: Qwen35Stream,
     ) -> i32;
+    fn qwen38_gdn_verify(
+        qkvz: *const u16,
+        ba: *const u16,
+        conv_weight: *const u16,
+        a_log: *const f32,
+        dt_bias: *const u16,
+        norm_weight: *const u16,
+        initial_history: *const u16,
+        initial_state: *const f32,
+        histories: *mut u16,
+        states: *mut f32,
+        convolved: *mut u16,
+        output: *mut u16,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
 }
 
 /// Maps packed decode rows to distinct recurrent slots in a fixed arena.
@@ -251,6 +267,43 @@ impl GdnLayer {
             )
         };
         check_cuda(code, "advance NVIDIA Qwen Gated DeltaNet state")
+    }
+
+    pub(crate) fn verify(
+        &self,
+        input: &GdnPrefillInput<'_>,
+        state: &GdnState,
+        snapshots: &mut GdnState,
+        scratch: &mut GdnScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let GdnPrefillInput { qkvz, ba, rows, slot } = *input;
+        ensure!(
+            rows > 0 && rows <= scratch.rows && rows <= snapshots.rows && slot < state.rows
+                && qkvz.len() >= rows * QKVZ_WIDTH && ba.len() >= rows * BA_WIDTH,
+            "incompatible Gated DeltaNet verification inputs"
+        );
+        // SAFETY: The source slot and chronological snapshot rows fit separate
+        // allocations. Projection and scratch buffers cover the entire suffix.
+        let code = unsafe {
+            qwen38_gdn_verify(
+                qkvz.as_ptr(),
+                ba.as_ptr(),
+                self.conv.as_ptr(),
+                self.a_log.as_ptr(),
+                self.dt_bias.as_ptr(),
+                self.norm.as_ptr(),
+                state.history.as_ptr().wrapping_add(slot * HISTORY_ELEMENTS),
+                state.recurrent.as_ptr().wrapping_add(slot * STATE_ELEMENTS),
+                snapshots.history.as_mut_ptr(),
+                snapshots.recurrent.as_mut_ptr(),
+                scratch.convolved.as_mut_ptr(),
+                scratch.output.as_mut_ptr(),
+                i32::try_from(rows)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "verify chronological NVIDIA Qwen Gated DeltaNet state")
     }
 
     /// Process prompt rows in time order and update the selected request state.

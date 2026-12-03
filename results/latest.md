@@ -1,5 +1,56 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 NVIDIA Qwen speculative target verification
+
+`Qwen38Decode::verify_suffix` scores a chronological suffix and reuses FP8 and
+NVFP4 weight tiles across its rows. It retains the single-stream
+RMS, BA projection, attention key normalization, and KV split order. Each
+candidate writes K and V only at its own position. The recurrent kernel keeps
+each head's FP32 state in registers across the suffix and saves one snapshot
+per possible accepted prefix. Committing selects the snapshot and lets the
+caller advance its visible KV length by the same number of tokens.
+
+The checkpoint was `dbb8f445b3145f8a4c18ddc769f032d57d32867c` on the fixed
+SM121a Spark. The test primed an 8,205-token prefix in an 8,707-position arena.
+It compared the eager and captured verification logits, then compared all rows
+against serial single-stream CUDA graph decode. Two subsequent serial steps per
+trial tested state continuity after accepting none, part, or all of the suffix.
+All 18,375,680 BF16 comparisons matched. The nine-row recurrent snapshots
+reserve 1.29 GiB in addition to the existing model and KV allocations. A
+second test matched the 24-token vLLM operator fixture with a 32-position
+arena, including rescoring a partly accepted suffix.
+
+| Tokens scored | Serial graph total (ms) | Verification before fusion (ms) | Fused verification (ms) | Commit (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 83.08 | 81.45 | 81.27 | 0.00 |
+| 2 | 164.00 | 83.05 | 82.76 | 1.86 |
+| 4 | 327.34 | 86.68 | 85.23 | 1.84 |
+| 7 | 569.62 | 92.65 | 89.58 | 1.86 |
+| 8 | 651.34 | 94.67 | 90.95 | 1.85 |
+| 9 | 731.37 | 97.63 | 93.36 | 1.87 |
+
+Verification times are medians of five warm replays including ID and length
+upload and stream synchronization. The serial totals sum individual graph
+steps on the same tokens. The fused recurrent kernel used 125 registers per
+thread and had zero compiler spills. Hardware stall, achieved-bandwidth, and
+active-warp counters were unavailable to the benchmark user. The block scores
+supplied proposals. DFlash2 draft
+generation and HTTP serving integration remain open. A trial with a single
+packed BA GEMM changed 243,401 logits at width two and was discarded.
+
+A separate one-stream control ran the pinned NVIDIA image with the same
+checkpoint, FP8 KV, and output cap in eager text-only mode with speculation
+disabled. It measured 6.10 tok/s end-to-end and 14.55 s cold TTFT. The three
+request hashes and input counts matched the native and pinned DFlash2 runs.
+All three completion hashes differed between each pair of deployments. This
+control leaves the cross-provider runtime parity question open. The pinned
+DFlash2 deployment remains the faster single-stream serving baseline at
+14.30 tok/s end-to-end.
+
+Raw timings and cycle receipts are in `results/autoresearch-qwen38-verifier-20261203/`.
+The recurrent trial is `cycle-20261203-015231.json`. The eager vLLM control is
+`cycle-20261203-014326.json`.
+
 ## 2026-12-03 NVIDIA Qwen HTTP serving
 
 The native server loads the retained NVIDIA NVFP4 checkpoint from

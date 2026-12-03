@@ -78,7 +78,8 @@ __global__ void prepare_kernel(const BF* __restrict__ qkv,
     __shared__ BF rotary[64];
     // The reference FP32 mean uses four adjacent values per lane.
     // It uses 64 lanes only for the key reduction with fewer than 16 heads.
-    const bool wide = !is_query && gridDim.y * KVH < 16;
+    // A zero decode stride means chronological queries for one request.
+    const bool wide = !is_query && (gridDim.y * KVH < 16 || (!Prompt && stride == 0));
     float sum = 0.0f;
     if (wide) {
         if (d < 64) scales[d] = head_square<64>(values, d);
@@ -583,7 +584,7 @@ extern "C" int qwen38_prepare_attention(const void* qkv, const void* q_weight, c
                                  const void* cos_sin, const int32_t* pages, int page_stride,
                                  const int32_t* lengths, void* q, void* gate, void* kv,
                                  void* debug_k, int rows, void* stream) {
-    if (rows <= 0 || rows > MAX_ROWS || page_stride <= 0 || page_stride > MAX_CONTEXT / PAGE) {
+    if (rows <= 0 || rows > MAX_ROWS || page_stride < 0 || page_stride > MAX_CONTEXT / PAGE) {
         return cudaErrorInvalidValue;
     }
     prepare_kernel<false><<<dim3(QH + KVH, rows), 128, 0, static_cast<cudaStream_t>(stream)>>>(
@@ -624,7 +625,7 @@ extern "C" int qwen38_paged_attention(const void* q, const void* gate, const voi
                                     int splits, int context, void* stream) {
     if (rows <= 0 || rows > MAX_ROWS || splits <= 0 || splits > MAX_SPLITS ||
         context <= 0 || context > MAX_CONTEXT ||
-        page_stride <= 0 || page_stride > MAX_CONTEXT / PAGE) {
+        page_stride < 0 || page_stride > MAX_CONTEXT / PAGE) {
         return cudaErrorInvalidValue;
     }
     const auto st = static_cast<cudaStream_t>(stream);
@@ -633,7 +634,8 @@ extern "C" int qwen38_paged_attention(const void* q, const void* gate, const voi
     const auto* cc = static_cast<const uint8_t*>(kv);
     auto* oo = static_cast<BF*>(output);
     auto* dbg = static_cast<BF*>(debug_out);
-    const bool overlap = rows * context <= L2_BYTES / (KVH * 2 * D);
+    const int sequences = page_stride == 0 ? 1 : rows;
+    const bool overlap = sequences * context <= L2_BYTES / (KVH * 2 * D);
     if (splits > 1) {
         const dim3 grid(KVH, rows, splits);
         if (overlap) {
@@ -646,7 +648,7 @@ extern "C" int qwen38_paged_attention(const void* q, const void* gate, const voi
         const int err = cudaGetLastError();
         if (err != cudaSuccess) return err;
         join_splits<<<rows * QH, D, 0, st>>>(partials, splits, gg, oo, dbg);
-    } else if (rows == 1 && context <= 128) {
+    } else if (sequences == 1 && context <= 128) {
         attention_tile_kernel<1, false, true><<<dim3(QH, rows), THREADS, 0, st>>>(
             qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials);
     } else if (overlap) {

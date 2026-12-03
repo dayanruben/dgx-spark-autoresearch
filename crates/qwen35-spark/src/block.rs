@@ -12,7 +12,7 @@ use crate::{
     QWEN38_PREFILL_CHUNK_ROWS,
     attention::{
         AttentionBatch, AttentionCache, AttentionChunk, AttentionPrefillScratch, AttentionRope,
-        AttentionScratch, PagedAttention, QKV_WIDTH,
+        AttentionScratch, PagedAttention, QKV_WIDTH, VerificationAttention,
     },
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     fp8::Fp8Linear,
@@ -44,6 +44,14 @@ unsafe extern "C" {
         rows: i32,
         stream: Qwen35Stream,
     ) -> i32;
+    fn qwen38_gemma_norm_verify(
+        input: *const u16,
+        residual: *mut u16,
+        weights: *const u16,
+        output: *mut u16,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
     fn qwen38_gemma_norm_last(
         input: *const u16,
         residual: *mut u16,
@@ -62,6 +70,14 @@ unsafe extern "C" {
         rows: i32,
         stream: Qwen35Stream,
     ) -> i32;
+    fn qwen38_gdn_ba_verify(
+        handle: *mut c_void,
+        weights: *const u16,
+        input: *const u16,
+        output: *mut u16,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
     fn qwen38_gdn_ba_prefill(
         handle: *mut c_void,
         weights: *const u16,
@@ -72,6 +88,31 @@ unsafe extern "C" {
         workspace_bytes: usize,
         stream: Qwen35Stream,
     ) -> i32;
+}
+
+type NormKernel = unsafe extern "C" fn(
+    *const u16, *mut u16, *const u16, *mut u16, i32, Qwen35Stream,
+) -> i32;
+
+#[derive(Clone, Copy)]
+enum BlockRows {
+    Standard(usize),
+    Verification(usize),
+}
+
+impl BlockRows {
+    const fn rows(self) -> usize {
+        match self {
+            Self::Standard(rows) | Self::Verification(rows) => rows,
+        }
+    }
+
+    const fn norm(self) -> NormKernel {
+        match self {
+            Self::Standard(_) => qwen38_gemma_norm,
+            Self::Verification(_) => qwen38_gemma_norm_verify,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -175,6 +216,27 @@ impl DecodeActivations {
         rows: usize,
         stream: &Q35Stream,
     ) -> Result<()> {
+        self.normalize(weights, output, BlockRows::Standard(rows), stream)
+    }
+
+    pub(crate) fn normalize_verification(
+        &mut self,
+        weights: &Q35Buf<u16>,
+        output: &mut Q35Buf<u16>,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        self.normalize(weights, output, BlockRows::Verification(rows), stream)
+    }
+
+    fn normalize(
+        &mut self,
+        weights: &Q35Buf<u16>,
+        output: &mut Q35Buf<u16>,
+        shape: BlockRows,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let rows = shape.rows();
         ensure!(
             (1..=MAX_ROWS).contains(&rows)
                 && self.hidden.len() >= rows * HIDDEN_SIZE
@@ -184,7 +246,7 @@ impl DecodeActivations {
         );
         // SAFETY: The activation, weights and normalized output all fit these rows.
         let code = unsafe {
-            qwen38_gemma_norm(
+            (shape.norm())(
                 self.hidden.as_ptr(),
                 self.residual.as_mut_ptr(),
                 weights.as_ptr(),
@@ -279,9 +341,10 @@ impl DecoderProjections {
         &self,
         activations: &mut DecodeActivations,
         scratch: &mut ProjectionScratch,
-        rows: usize,
+        shape: BlockRows,
         stream: &Q35Stream,
     ) -> Result<()> {
+        let rows = shape.rows();
         ensure!(
             rows > 0 && rows <= scratch.rows && rows <= activations.residual.len() / HIDDEN_SIZE,
             "Qwen decoder block cannot advance {rows} rows"
@@ -297,7 +360,7 @@ impl DecoderProjections {
         // SAFETY: All rows fit the activation and scratch buffers. Layer zero
         // reads the embeddings and leaves the initial residual intact.
         let code = unsafe {
-            qwen38_gemma_norm(
+            (shape.norm())(
                 input,
                 residual,
                 self.pre_norm.as_ptr(),
@@ -321,9 +384,10 @@ impl DecoderProjections {
         attention: &Q35Buf<u16>,
         activations: &mut DecodeActivations,
         scratch: &mut ProjectionScratch,
-        rows: usize,
+        shape: BlockRows,
         stream: &Q35Stream,
     ) -> Result<()> {
+        let rows = shape.rows();
         self.output.prefill(
             attention,
             &mut scratch.projected,
@@ -334,7 +398,7 @@ impl DecoderProjections {
         // SAFETY: Preparation checked the row bounds. The projection, residual,
         // and normalized feed-forward input are distinct allocations.
         let code = unsafe {
-            qwen38_gemma_norm(
+            (shape.norm())(
                 scratch.projected.as_ptr(),
                 activations.residual.as_mut_ptr(),
                 self.post_norm.as_ptr(),
@@ -441,9 +505,10 @@ impl GdnBlock {
             rows <= state.capacity(),
             "Gated DeltaNet block cannot advance {rows} decode rows"
         );
+        let shape = BlockRows::Standard(rows);
         self.projections
-            .prepare(activations, &mut scratch.input.projections, rows, stream)?;
-        self.project_ba(&mut scratch.input, None, rows, stream)?;
+            .prepare(activations, &mut scratch.input.projections, shape, stream)?;
+        self.project_ba(&mut scratch.input, None, shape, stream)?;
         self.recurrent.decode_step(
             &scratch.input.projections.qkv,
             &scratch.input.ba,
@@ -456,7 +521,37 @@ impl GdnBlock {
             scratch.gdn.output(),
             activations,
             &mut scratch.input.projections,
+            shape,
+            stream,
+        )
+    }
+
+    pub(crate) fn verify(
+        &self,
+        activations: &mut DecodeActivations,
+        state: &GdnState,
+        snapshots: &mut GdnState,
+        scratch: &mut GdnBlockScratch,
+        chunk: PrefillChunk,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let PrefillChunk { rows, slot } = chunk;
+        let shape = BlockRows::Verification(rows);
+        self.projections
+            .prepare(activations, &mut scratch.input.projections, shape, stream)?;
+        self.project_ba(&mut scratch.input, None, shape, stream)?;
+        let input = GdnPrefillInput {
+            qkvz: &scratch.input.projections.qkv,
+            ba: &scratch.input.ba,
             rows,
+            slot,
+        };
+        self.recurrent.verify(&input, state, snapshots, &mut scratch.gdn, stream)?;
+        self.projections.finish(
+            scratch.gdn.output(),
+            activations,
+            &mut scratch.input.projections,
+            shape,
             stream,
         )
     }
@@ -480,12 +575,13 @@ impl GdnBlock {
             slot < state.capacity(),
             "invalid recurrent prompt state slot {slot}"
         );
+        let shape = BlockRows::Standard(rows);
         self.projections
-            .prepare(activations, &mut scratch.input.projections, rows, stream)?;
+            .prepare(activations, &mut scratch.input.projections, shape, stream)?;
         self.project_ba(
             &mut scratch.input,
             Some(&mut scratch.blas_workspace),
-            rows,
+            shape,
             stream,
         )?;
         let input = GdnPrefillInput {
@@ -500,7 +596,7 @@ impl GdnBlock {
             scratch.gdn.output(),
             activations,
             &mut scratch.input.projections,
-            rows,
+            shape,
             stream,
         )
     }
@@ -509,14 +605,14 @@ impl GdnBlock {
         &self,
         scratch: &mut GdnInputScratch,
         workspace: Option<&mut Q35Buf<u8>>,
-        rows: usize,
+        shape: BlockRows,
         stream: &Q35Stream,
     ) -> Result<()> {
         let handle = scratch.blas.0.as_ptr();
         let weights = self.ba.as_ptr();
         let input = scratch.projections.normed.as_ptr();
         let output = scratch.ba.as_mut_ptr();
-        let rows = i32::try_from(rows)?;
+        let rows = i32::try_from(shape.rows())?;
         let stream = stream.raw();
         let status = if let Some(workspace) = workspace {
             // SAFETY: Preparation validated the matrix geometry. The device
@@ -534,9 +630,13 @@ impl GdnBlock {
                 )
             }
         } else {
-            // SAFETY: Preparation validated the decode matrix geometry and
-            // the handle and buffers belong to this stream's scratch.
-            unsafe { qwen38_gdn_ba(handle, weights, input, output, rows, stream) }
+            let kernel = match shape {
+                BlockRows::Standard(_) => qwen38_gdn_ba,
+                BlockRows::Verification(_) => qwen38_gdn_ba_verify,
+            };
+            // SAFETY: Preparation validated the geometry. The handle and buffers
+            // belong to this stream's decode or verification scratch.
+            unsafe { kernel(handle, weights, input, output, rows, stream) }
         };
         ensure!(
             status == 0,
@@ -648,9 +748,10 @@ impl FullAttentionBlock {
         stream: &Q35Stream,
     ) -> Result<()> {
         let rows = batch.rows();
+        let shape = BlockRows::Standard(rows);
         batch.validate_buffers(&scratch.projections.qkv, rope, cache, &scratch.attention)?;
         self.projections
-            .prepare(activations, &mut scratch.projections, rows, stream)?;
+            .prepare(activations, &mut scratch.projections, shape, stream)?;
         self.attention.decode(
             &scratch.projections.qkv,
             batch,
@@ -663,7 +764,36 @@ impl FullAttentionBlock {
             scratch.attention.output(),
             activations,
             &mut scratch.projections,
-            rows,
+            shape,
+            stream,
+        )
+    }
+
+    pub(crate) fn verify(
+        &self,
+        activations: &mut DecodeActivations,
+        plan: &VerificationAttention<'_>,
+        rope: &AttentionRope,
+        cache: &mut AttentionCache,
+        scratch: &mut FullAttentionBlockScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let shape = BlockRows::Verification(plan.rows);
+        self.projections
+            .prepare(activations, &mut scratch.projections, shape, stream)?;
+        self.attention.verify(
+            &scratch.projections.qkv,
+            plan,
+            rope,
+            cache,
+            &mut scratch.attention,
+            stream,
+        )?;
+        self.projections.finish(
+            scratch.attention.output(),
+            activations,
+            &mut scratch.projections,
+            shape,
             stream,
         )
     }
@@ -681,9 +811,10 @@ impl FullAttentionBlock {
         scratch: &mut FullAttentionPrefillBlockScratch,
         stream: &Q35Stream,
     ) -> Result<()> {
+        let shape = BlockRows::Standard(chunk.rows());
         chunk.validate_buffers(&scratch.projections.qkv, rope, cache, &scratch.attention)?;
         self.projections
-            .prepare(activations, &mut scratch.projections, chunk.rows(), stream)?;
+            .prepare(activations, &mut scratch.projections, shape, stream)?;
         self.attention.prefill(
             &scratch.projections.qkv,
             chunk,
@@ -696,7 +827,7 @@ impl FullAttentionBlock {
             scratch.attention.output(),
             activations,
             &mut scratch.projections,
-            chunk.rows(),
+            shape,
             stream,
         )
     }
@@ -737,6 +868,13 @@ impl FullAttentionBlockScratch {
     pub fn alloc(rows: usize) -> Result<Self> {
         Ok(Self {
             attention: AttentionScratch::alloc(rows)?,
+            projections: ProjectionScratch::alloc(rows, QKV_WIDTH)?,
+        })
+    }
+
+    pub(crate) fn alloc_verification(rows: usize) -> Result<Self> {
+        Ok(Self {
+            attention: AttentionScratch::alloc_verification(rows)?,
             projections: ProjectionScratch::alloc(rows, QKV_WIDTH)?,
         })
     }
