@@ -12,6 +12,9 @@ model quality, or serving functionality.
 
 ## Measured performance on DGX Spark
 
+The [long-context verification results](results/latest.md#2026-12-03-paired-verification-for-long-qwen-contexts)
+measure shared KV reads across chronological Qwen3.8 verifier queries and
+compare the signed engine with pinned vLLM at one, four, and eight clients.
 The [shared prompt-checkpoint results](results/latest.md#2026-12-03-shared-prompt-checkpoints-across-qwen-slots)
 measure local and cross-slot cache reuse on the NVIDIA Sync Qwen3.8 27B NVFP4 checkpoint.
 The [concurrent DFlash2 results](results/latest.md#2026-12-03-concurrent-dflash2-on-the-spark)

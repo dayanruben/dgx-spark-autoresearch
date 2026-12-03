@@ -1,5 +1,129 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Paired verification for long Qwen contexts
+
+The signed `2beed97` control took 104.49 ms per speculative graph
+with one ready request and 126.51 ms with four. The corresponding
+draft phases took 18.39 and 20.88 ms. Attention in the target took
+2.51 and 10.40 ms. The fixed GB10 trace includes 74 one-request
+and 37 four-request graphs. It is preserved in
+`results/autoresearch-qwen38-cold-rounds-20261203/signed-profile/`
+with receipts `cycle-20261203-090158.json` and `cycle-20261203-090237.json`.
+
+The new attention path shares E4M3 KV reads between chronological
+queries with one page table at every context length. Each query keeps
+its causal mask, BF16 probability rounding and split-reduction order.
+At least seven verification rows also select the overlapped copies
+beyond the L2 footprint. Longer two-row branches use immediate copies.
+
+The isolated operator harness measured eight contexts from 9,122 to
+262,144 tokens with 1, 2, 3, 7 and 9 query rows. Each alternative
+matched 2,162,688 BF16 values from the original kernel, including
+both ungated and gated results. At seven rows, these are the warm CUDA
+graph medians in microseconds.
+
+| Context | Prior kernel | Paired with immediate copies | Paired with overlapped copies |
+| ---: | ---: | ---: | ---: |
+| 12,289 | 287.92 | 167.62 | 123.96 |
+| 18,207 | 419.24 | 242.80 | 214.53 |
+| 32,769 | 744.69 | 447.25 | 377.01 |
+| 65,537 | 1,491.26 | 825.23 | 727.78 |
+| 131,073 | 2,960.85 | 1,609.53 | 1,406.11 |
+| 262,144 | 5,945.14 | 3,209.84 | 2,893.03 |
+
+At 18,207 tokens the two-row operator took 187.06 µs with immediate
+copies and 192.53 µs with overlap. The four-query trial matched
+bit for bit and took 269.30 µs at seven rows, compared with 243.75
+µs for two-query immediate copies in that run. The two-query SM121a
+kernels used 80 and 90 registers per thread for immediate and
+overlapped copies. The four-query variants used 124 and 128.
+All variants had zero spills. GPU stall, achieved bandwidth and
+active-warp counters were outside the trace's coverage.
+The raw operator runs and compiler data are in
+`results/autoresearch-qwen38-cold-rounds-20261203/attention-micro/`.
+
+The matched HTTP trial used the NVIDIA Sync Qwen3.8 27B NVFP4 and BF16
+DFlash2 snapshots, E4M3 KV, four physical slots and 262,144 positions
+per slot. Each client ran three turns with an 18,207-token initial
+prompt, seed 42, temperature zero and a 96-token output cap. The
+prototype and signed revision `9622a20` each matched all 39 requests
+and completions from the prior signed control. Aggregate throughput
+covers all three turns. Cold decode and SSE event-gap p95 are medians
+over first turns.
+
+| Clients | Prior / trial / signed aggregate tok/s | Prior / signed cold decode tok/s per stream | Prior / signed cold SSE-gap p95 |
+| ---: | ---: | ---: | ---: |
+| 1 | 15.50 / 15.78 / 15.73 | 37.09 / 38.16 | 115.63 / 112.48 ms |
+| 4 | 45.38 / 46.96 / 46.91 | 23.98 / 24.80 | 169.26 / 156.92 ms |
+| 8 | 41.87 / 44.05 / 43.94 | 17.55 / 25.04 | 169.09 / 156.38 ms |
+
+The matched vLLM image was pinned to digest `d8686cc0da9d`. Its
+engine used the same target and draft snapshots, FP8 KV, eight
+DFlash2 proposals, a 262,144-token request limit and up to eight
+sequences. It reported a shared KV capacity of 1,380,464 tokens
+in the fresh run. The fresh run reached 10.19, 19.84 and 29.87
+aggregate tok/s at one, four and eight clients. Inference-time
+Triton compilation occurred during the one- and eight-client replays.
+The fresh receipts are `cycle-20261203-092216.json` and
+`cycle-20261203-092512.json` in
+`results/autoresearch-qwen38-cold-rounds-20261203/vllm-long/`.
+
+The repeated vLLM comparison primed all three request shapes and
+successfully reset the prefix cache before each measured replay.
+The timed service log recorded zero inference-time compilation warnings.
+vLLM reported a shared capacity of 1,374,280 tokens. Native retained
+four 262,144-position slots. All 39 requests matched, including their
+input token counts. The greedy completions differed. Native and vLLM
+emitted 219 / 217, 892 / 885 and 1,756 / 1,759 tokens across the
+one-, four- and eight-client runs.
+[vLLM serving documentation](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/)
+
+| Clients | Native / warmed vLLM aggregate tok/s | Native / warmed vLLM cold TTFT | Native / warmed vLLM warm TTFT | Native / warmed vLLM cold decode tok/s per stream |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 15.73 / 10.81 | 7.69 / 11.99 s | 0.146 / 1.026 s | 38.16 / 43.05 |
+| 4 | 46.91 / 19.92 | 8.25 / 26.43 s | 0.320 / 2.468 s | 24.80 / 24.65 |
+| 8 | 43.94 / 29.72 | 10.18 / 32.05 s | 6.336 / 1.439 s | 25.04 / 14.40 |
+
+At eight clients, first-turn median SSE event-gap p95 was 156.38 ms
+for native and 922.24 ms for vLLM. SSE events can carry multiple
+tokens. The warmed receipts are `cycle-20261203-093114.json`
+through `cycle-20261203-093805.json` in
+`results/autoresearch-qwen38-cold-rounds-20261203/vllm-long-warmed/`.
+
+The 9,122-token standard replay also matched all 39 native completions.
+Signed aggregate throughput was 21.68, 65.86 and 73.01 tok/s at one, four
+and eight clients. The existing pinned vLLM runs reached 14.30, 27.67 and
+29.78 tok/s. The existing pinned llama.cpp runs reached 12.98 and 22.22
+tok/s at one and four clients. Pinned vLLM still leads one- and four-client
+cold decode (44.20 vs 39.92 and 34.88 vs 28.75 tok/s per stream) and
+one-client warm decode (31.04 vs 27.73 tok/s). Pinned llama.cpp also leads
+one-client warm decode at 28.98 tok/s. The comparison checked request
+digests for both providers.
+
+The signed build passed strict Clippy, 26 Rust tests, 25 formal
+configurations and 31 mutation checks. It matched all 96 serial tokens
+on the 12,279-token fixture crossing the L2 threshold, exercising two
+captured graph variants. The HTTP smoke covered streaming and
+non-streaming Responses and function calls. The long operator sweep
+covered 262,144 positions. Full-context generation quality remains open.
+The signed binary digest, comparison and seven receipts
+(`cycle-20261203-091749.json` through `cycle-20261203-092039.json`) are
+in `results/autoresearch-qwen38-cold-rounds-20261203/verified-9622a20/`.
+The trial cutoff receipt is `cycle-20261203-091311.json`.
+The paired HTTP receipts are `cycle-20261203-091404.json` and
+`cycle-20261203-091529.json` in
+`results/autoresearch-qwen38-cold-rounds-20261203/native-http/`.
+
+Two offline replay experiments also evaluated the existing nine serial
+trajectories. Reusing a prior draft's unverified candidate scores saved
+13 draft passes in the best held-out configuration and added one
+verification round. The same configuration added two verification
+rounds on the tuning inputs. Prompt lookup with a six-token match
+saved two draft passes across the three tuning trajectories and one
+across the six held-out trajectories. The signed draft policy remains
+the control for live comparisons. The offline traces and estimates
+are in `results/autoresearch-qwen38-cold-rounds-20261203/`.
+
 ## 2026-12-03 Shared prompt checkpoints across Qwen slots
 
 Signed revision `2beed974dc75a3f6fd414ba6f1623d5baa5085b5`
