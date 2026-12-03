@@ -10,8 +10,11 @@ experiments. Optimize both **single-stream latency** for interactive work and
 **concurrent throughput** for coding agents—without sacrificing correctness,
 model quality, or serving functionality.
 
-## Measured Performance (`ds serve` vs `llama-server` MTP on GB10)
+## Measured performance on DGX Spark
 
+The [shared DFlash2 verification results](results/latest.md#2026-12-03-shared-prefix-dflash2-verification)
+compare one- and four-stream native inference with the pinned vLLM and
+llama.cpp baselines.
 The [December 2 Spark results](results/latest.md#2026-12-02-autoresearch-cycle)
 include the retained NVIDIA Sync NVFP4 deployment and a fresh same-checkpoint
 comparison between the native engine and llama.cpp.
@@ -19,6 +22,8 @@ The [native NVFP4 projection results](results/latest.md#2026-12-02-nvidia-nvfp4-
 compare the retained checkpoint's decode matrices with the pinned vLLM kernel.
 The [NVIDIA Qwen HTTP benchmarks](results/latest.md#2026-12-03-nvidia-qwen-http-serving)
 compare the native NVFP4 server and pinned vLLM on the same coding workload.
+
+### Historical blend comparison
 
 Measured head-to-head on this NVIDIA DGX Spark GB10 (`Qwen3.8-3.6-27B-blend-Q5_K_M.gguf`,
 stored Q5_K/Q6_K/F32 weights, FP16 KV cache, `262,144` native context per slot)
@@ -80,9 +85,10 @@ a measurable baseline, not just another supported model name.
 ## Current providers
 
 The primary native SM121 inference engine on DGX Spark GB10 is **`qwen35-spark`**
-(`crates/qwen35-spark`), serving `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` at full
-native `262,144` context per slot (experimental under the `500,000`-token
-generative-provider qualification floor in [AGENTS.md](AGENTS.md)).
+(`crates/qwen35-spark`). The retained NVIDIA Sync Qwen3.8 27B NVFP4
+checkpoint serves with an optional DFlash2 draft and `262,144` positions per
+slot. This remains experimental under the `500,000`-token generative-provider
+qualification floor in [AGENTS.md](AGENTS.md).
 
 The workspace also contains `d1-decision` (`LiquidAI/d1-3B`, `32,768`-token
 decision exception), `qwen3-embed` (`Qwen3-Embedding-8B`), and the upstream
@@ -163,7 +169,7 @@ and checkpoint metadata. Do not copy weights into the repository.
 | --- | --- | --- |
 | NVIDIA Qwen3.8 27B NVFP4 (experimental) | `models/qwen38-nvfp4` | Indexed safetensors, model config, tokenizer, and chat template |
 | NVIDIA Sync DFlash2 draft | `models/qwen38-dflash2` | `z-lab/Qwen3.8-27B-DFlash2` BF16 safetensors and config |
-| Qwen3.8-3.6-27B-blend (experimental) | `models/qwen38-blend` | `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` |
+| Qwen3.8-3.6-27B-blend (historical) | `models/qwen38-blend` | `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` |
 | DeepSeek-V4.1-Flash-1017 | `models/deepseek-4.1-flash-1017` | 475.24 GiB checkpoint; exceeds GB10's 121.7 GiB unified memory (retained for schema/mock tests) |
 | LiquidAI/d1-3B | `models/d1-3b` | `32,768`-token decision sidecar checkpoint |
 | Qwen3-Embedding-8B | `models/qwen3-embedding-8b` | Embedding checkpoint |
@@ -172,8 +178,8 @@ For a fresh checkout on Spark:
 
 ```bash
 mkdir -p models
-ln -sfn /path/to/qwen38-blend models/qwen38-blend
-# Or fetch manually via hf / uvx hf download before symlinking
+ln -sfn /path/to/nvidia-qwen38-nvfp4 models/qwen38-nvfp4
+ln -sfn /path/to/nvidia-sync-dflash2 models/qwen38-dflash2
 ```
 
 Providers must use their fixed `models/{name}` entry: **no model-path flags,
@@ -220,7 +226,7 @@ requests. Link the existing NVIDIA Sync draft snapshot at
 the same target arithmetic during speculative and one-token decoding.
 `/health` reports the selected mode.
 
-For real inference on DGX Spark GB10 with `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf`:
+For a checkout with the historical `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` checkpoint:
 
 ```bash
 ./target/release/ds serve --engine qwen35           # default port 8002 (-p to override)

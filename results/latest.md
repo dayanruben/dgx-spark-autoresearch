@@ -1,5 +1,103 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Shared-prefix DFlash2 verification
+
+Signed revision `5e1d90d59f9277074ad501de2d8665cbc9fd41d0` uses seven
+target rows for the primary path, including the anchor, and two rows for
+a second continuation. The draft selects the split from its
+predecessor-conditioned scores. The verifier reuses both projections and
+the causal prefix within the existing nine-row budget per request. Each
+fork gets two private E4M3 pages per attention layer. On acceptance, one
+Gated DeltaNet commit per layer applies the primary and fork updates in
+token order and retains the corresponding attention and draft state.
+
+The replay study evaluated the auxiliary MTP head stored in the NVIDIA
+checkpoint. It saved two of 65 simulated target rounds. The extra layer
+took 3.61 ms per warm single-row graph replay, or 6.74 ms including the vocabulary
+head. The shared DFlash2 continuation saved eight of 65 simulated rounds
+without that layer and reduced passes from 146 to 137 across six held-out
+coding traces. In the live 9,122-token coding fixture, the shared fork
+reduced verification rounds from 25 to 22 and produced all 96 serial
+greedy tokens.
+
+On the fixed GB10 with CUDA 13.0.88 and Rust 1.100.0, four simultaneous
+forks matched all 8,939,520 BF16 logits against their independent paths
+and all 993,280 continuation logits after committing one or two fork
+rows. The 12,279-token prompt crossed the attention pipeline cutoff and
+matched all 96 serial tokens. The existing packed-suffix rollback test,
+strict Clippy, 25 Rust unit tests, 25 formal specifications and 30 mutation
+checks passed.
+
+The HTTP comparison used the NVIDIA Sync Qwen3.8 27B NVFP4 checkpoint,
+its DFlash2 draft, and E4M3 target and draft KV. The native engine reserved
+262,144 positions for each of four slots. Each replay ran the three coding
+turns from `scripts/bench_qwen_match.py`, starting at 9,122 input tokens
+with temperature zero, seed 42 and a 96-token output cap. The two signed
+native revisions used distinct binaries and ran in opposite orders.
+Three of four first-turn native requests reused 8,192 tokens of the
+prompt. Both warm turns reused that prefix on every stream.
+
+| Deployment | Streams | End-to-end tok/s | Cold TTFT | Warm TTFT | Cold decode tok/s per stream | Cold SSE gap p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native linear verifier, paired mean | 1 | 18.98 | 3.50 s | 0.45 s | 35.18 | 109.0 ms |
+| Native shared fork, paired mean | 1 | 20.26 | 3.50 s | 0.45 s | 39.58 | 109.3 ms |
+| NVIDIA Sync vLLM DFlash2, pinned | 1 | 14.30 | 6.78 s | 1.41 s | 44.20 | 122.9 ms |
+| llama.cpp DFlash2 with BF16 draft KV, pinned | 1 | 12.98 | 8.87 s | 0.50 s | 31.24 | 133.6 ms |
+| Native linear verifier, paired mean | 4 | 49.96 | 4.33 s | 0.59 s | 21.07 | 148.7 ms |
+| Native shared fork, paired mean | 4 | 51.62 | 4.33 s | 0.60 s | 22.21 | 144.1 ms |
+| NVIDIA Sync vLLM DFlash2, pinned | 4 | 27.67 | 13.25 s | 1.51 s | 34.88 | 158.4 ms |
+| llama.cpp DFlash2 with BF16 draft KV, pinned | 4 | 22.22 | 24.37 s | 1.77 s | 19.31 | 179.6 ms |
+
+End-to-end throughput includes prefill and all three turns. TTFT, decode,
+and SSE gap use the per-replay medians over their corresponding turns
+and streams. An SSE event can carry several tokens. The native fork
+increased end-to-end throughput by 6.7% at one stream and 3.3% at four
+streams. Four-stream cold SSE gap p95 fell 3.1%, while four-stream warm
+TTFT rose 7.5 ms. Median warm decode at four streams rose from 14.92 to
+17.66 tok/s per stream, compared with 15.22 for vLLM and 16.74 for
+llama.cpp. The pinned providers used the same requests as native and
+produced different greedy completions. All 30 native request and
+completion records matched the signed control. The Responses smoke
+passed streaming, non-streaming, and function calls.
+
+vLLM still leads cold decode after the first token on one and four
+streams. Both pinned providers lead warm decode on one stream.
+Full-context generation quality is open. The 262,144-token allocation
+remains below the repository's qualification floor.
+
+Raw receipts and replay data are in
+`results/autoresearch-qwen38-mtp-20261203/verified-5e1d90d/`, including
+`paired-means.json` and `binary-digests.txt`. The fork parity receipt is
+`cycle-20261203-061310.json`, the cutoff receipt is
+`cycle-20261203-061406.json`, and the signed HTTP receipts are
+`cycle-20261203-061541.json`, `cycle-20261203-061622.json`,
+`cycle-20261203-061703.json`, and `cycle-20261203-061743.json`.
+
+### Grouping recurrent verification across requests
+
+The next trial grouped all active requests into one convolution launch
+and one recurrent launch for each branch of each layer. In seven
+four-stream CUDA graph replays, the median fell from 108.38 ms to
+105.46 ms. Convolution and recurrence each fell from 384 to 96 launches.
+The recurrence used 102 registers per thread, compared with 104 in the
+control, and both variants reported zero bytes of local memory.
+The four-slot reference and continuation logits matched bit for bit.
+Active-warp, stall, and achieved-bandwidth counters remain unmeasured.
+
+The paired HTTP trial matched all 30 native completions. Four-stream
+end-to-end throughput rose from 51.46 to 51.96 tok/s, and cold decode rose
+from 21.82 to 23.00 tok/s per stream. Warm decode fell from 17.60 to
+15.64 tok/s per stream. The grouped variant remains an experiment.
+Raw data, kernel traces and receipts are under `packed-gdn-trial/` in
+the same results directory.
+
+An offline search that allowed more than two continuations under the
+same nine-row budget reached 55 rounds on the tuning trajectories and
+130 on the held-out trajectories. The fixed fork used 57 and 137.
+The replay is in `frontier-policy-summary.json` with Spark receipt
+`frontier-replay-receipts/cycle-20261203-062521.json`. The larger tree
+awaits live GPU measurement.
+
 ## 2026-12-03 Overlapping verifier attention copies for active prefixes
 
 Signed revision `8b1c54138cce694750958418634b54c050776108` selects the
