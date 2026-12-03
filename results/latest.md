@@ -1,5 +1,44 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 NVIDIA Qwen long-prefix rotary parity
+
+The first real coding-prompt trial with an 8,192-token prefix exposed a
+rounding mismatch at position 3,269. One BF16 rotary coefficient changed
+43 query values, six key values, and one E4M3 cache byte at layer three.
+The native attention kernel matched FlashInfer when both consumed the
+same prepared inputs. The cache discrepancy propagated through later
+recurrent layers and changed the final logits.
+
+At initialization the native runner applies the 21 BF16 rounding
+adjustments measured against the pinned vLLM Torch CPU table for this
+checkpoint's fixed rotary geometry. All 16,777,216 words matched after
+the change, covering all 262,144 text positions. The correction runs
+before prefill or decode.
+
+Both workloads advance four 2,048-token chunks before scoring the
+append. The median of three warm CUDA graph replays covers the final
+chunk through vocabulary logits at concurrency one. Prefix preparation,
+serving, and tokenization run outside the timer. The reference uses the
+same pinned snapshot and vLLM operator graph as the short-prompt cycle.
+
+| Cached prefix tokens | Timed chunk tokens | Native (ms) | vLLM operators (ms) | Latency reduction |
+| ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 65 | 97.05 | 108.85 | 10.8% |
+| 8,192 | 512 | 207.71 | 267.82 | 22.4% |
+
+The 8,707-token arena passed all 3,973,120 BF16 logit comparisons,
+including three teacher-forced decode steps after each eager and
+captured prefill. Full-context whole-model validation and matched
+serving benchmarks remain open.
+
+Pass `--samples 3 --prefill 2048+2048+2048+2048+65
+2048+2048+2048+2048+512` to the fixture capture below. The long-prefix
+fixtures, raw samples, rotary comparisons, and diagnostic receipts are
+under `results/autoresearch-qwen38-model-prefill-20261203/trials/long-prefix/`.
+The vLLM capture, corrected rotary table, and corrected native long-prefix
+trial receipts are `cycle-20261203-002125.json`,
+`cycle-20261203-003804.json`, and `cycle-20261203-003817.json`.
+
 ## 2026-12-03 NVIDIA Qwen whole-model prompt execution
 
 The native Rust runner now sends each prompt chunk through all 48 Gated

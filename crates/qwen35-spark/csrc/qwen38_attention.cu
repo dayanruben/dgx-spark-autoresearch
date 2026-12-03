@@ -525,6 +525,39 @@ __constant__ uint32_t inv_freq_bits[32] = {
     0x36bcb0c1, 0x36640cc6, 0x3609cf4a, 0x35a68e4c, 0x35494c57, 0x34f3499d, 0x3493048e, 0x3431af44,
 };
 
+struct RopeRounding {
+    int position;
+    uint16_t lane;
+    uint16_t bits;
+};
+
+// The pinned Torch CPU trigonometric path crosses a BF16 rounding boundary
+// at these entries for the fixed 64-wide text table and theta of 10^7.
+constexpr int FIRST_ROPE_ROUNDING_POSITION = 3269;
+__constant__ RopeRounding reference_rope_rounding[] = {
+    {FIRST_ROPE_ROUNDING_POSITION, 47, 0x3f7d},
+    {35114, 42, 0x3f78},
+    {70308, 5, 0xbe17},
+    {74273, 47, 0x3f6c},
+    {100102, 24, 0x3f58},
+    {108237, 51, 0x3f75},
+    {138286, 15, 0xbf7e},
+    {152915, 40, 0xbf7b},
+    {161716, 1, 0xbeda},
+    {180182, 34, 0x3e92},
+    {181137, 1, 0x3ef8},
+    {183292, 9, 0xbf7e},
+    {185267, 7, 0xbea7},
+    {193259, 2, 0x3f67},
+    {195643, 12, 0x3f08},
+    {211556, 58, 0x3ed8},
+    {224219, 23, 0xbefd},
+    {228838, 16, 0xbf7e},
+    {238793, 35, 0xbf79},
+    {239002, 29, 0x3f7e},
+    {242314, 21, 0x3f7e},
+};
+
 __global__ void rope_kernel(BF* table, int positions) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= positions * 32) return;
@@ -534,6 +567,14 @@ __global__ void rope_kernel(BF* table, int positions) {
     sincos(static_cast<double>(angle), &sin_v, &cos_v);
     table[2 * i - j] = bf(__double2float_rn(cos_v));
     table[2 * i - j + 32] = bf(__double2float_rn(sin_v));
+}
+
+__global__ void match_reference_rope_rounding(BF* table, int positions) {
+    const auto adjustment = reference_rope_rounding[threadIdx.x];
+    if (adjustment.position < positions) {
+        table[adjustment.position * 64 + adjustment.lane] =
+            __ushort_as_bfloat16(adjustment.bits);
+    }
 }
 
 }  // namespace
@@ -620,8 +661,13 @@ extern "C" int qwen38_paged_attention(const void* q, const void* gate, const voi
 
 extern "C" int qwen38_attention_rope(void* out, int positions, void* stream) {
     if (positions <= 0 || positions > MAX_CONTEXT) return cudaErrorInvalidValue;
-    rope_kernel<<<(positions * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<BF*>(out), positions);
+    auto s = static_cast<cudaStream_t>(stream);
+    auto* table = static_cast<BF*>(out);
+    rope_kernel<<<(positions * 32 + 255) / 256, 256, 0, s>>>(table, positions);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess || positions <= FIRST_ROPE_ROUNDING_POSITION) return status;
+    constexpr auto count = sizeof(reference_rope_rounding) / sizeof(RopeRounding);
+    match_reference_rope_rounding<<<1, count, 0, s>>>(table, positions);
     return cudaGetLastError();
 }
 
