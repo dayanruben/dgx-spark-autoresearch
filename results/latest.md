@@ -1,5 +1,42 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Strided Gated DeltaNet projections
+
+Signed revision `79ca25ef38eb6ee98f7098249eaa8ebbeb1e0d39` batches the BA
+projections in target verification using one-row GEMMs with shared BF16
+weights and FP32 accumulation. The packed 36-row target replay took 131.51 ms,
+down from 140.34 ms. The 18-row replay fell from 109.40 to 104.76 ms. Across
+widths 1, 2, 4, 7, 8, and 9, the single-request verifier reproduced serial
+BF16 logits and rollback. The four-request verifier matched all 8,939,520
+logits from independently verified suffixes.
+
+The signed replay used the same NVIDIA Sync checkpoints and three-turn HTTP
+workload as the concurrency experiment. The service ran 48 four-request
+speculative batches. All 15 request digests, prompt counts, completion
+digests, finish reasons, and output lengths matched the previous signed
+native replay. Its four-stream completions also matched the serial control.
+
+| Deployment | Streams | End-to-end tok/s | Cold TTFT | Warm TTFT | Cold decode tok/s per stream | Cold SSE gap p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native DFlash2 with strided BA | 1 | 18.39 | 3.47 s | 0.45 s | 33.30 | 115.5 ms |
+| NVIDIA Sync vLLM DFlash2 | 1 | 14.30 | 6.78 s | 1.41 s | 44.20 | 122.9 ms |
+| llama.cpp DFlash2, BF16 draft KV | 1 | 12.98 | 8.87 s | 0.50 s | 31.24 | 133.6 ms |
+| Native DFlash2 with strided BA | 4 | 46.73 | 4.30 s | 0.83 s | 20.15 | 168.4 ms |
+| NVIDIA Sync vLLM DFlash2 | 4 | 27.67 | 13.25 s | 1.51 s | 34.88 | 158.4 ms |
+| llama.cpp DFlash2, BF16 draft KV | 4 | 22.22 | 24.37 s | 1.77 s | 19.31 | 179.6 ms |
+
+Four-stream end-to-end throughput reached 69% above vLLM and 2.10 times
+llama.cpp on this workload. vLLM leads post-first-token throughput and the
+four-stream first-turn SSE gap. The warm four-stream TTFT rose from 0.62 s
+to 0.83 s between the two signed native replays.
+
+Strict Clippy, 24 Rust unit tests, all 25 formal specifications and 30 expected
+mutations, four real-weight tests, and the HTTP smoke probe passed on the
+clean signed checkout. The raw data is in
+`results/autoresearch-qwen38-decode-20261203/verified-79ca25e/`. The serial
+parity receipt is `cycle-20261203-040835.json` and the HTTP receipt is
+`cycle-20261203-040908.json`.
+
 ## 2026-12-03 Concurrent DFlash2 decoding
 
 Signed revision `5bf036a177c264bc839a48137dfd5f73b56af7d1` shares the draft
