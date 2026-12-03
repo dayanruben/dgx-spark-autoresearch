@@ -1,5 +1,136 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Streaming loads for verifier projection weights
+
+In a prior four-request trace, FP8 and NVFP4 projections accounted
+for 79.22 ms of a 102.63 ms target phase. This trial gives streaming
+weight reads lower cache retention for narrow projections. It uses
+`.cs` on register loads and the L2 evict-first hint on asynchronous
+weight copies. Activation loads and all existing arithmetic are
+shared by both arms. The runtime selection uses FP8 up to 32 rows
+and NVFP4 up to 54 rows, and applies only to large weight tensors.
+[CUDA 13.0 PTX ISA](https://docs.nvidia.com/cuda/archive/13.0.0/parallel-thread-execution/index.html)
+
+The operator screen compared default, L2-only, streaming and
+read-only-cache weight loads and two loop-unroll variants on the
+fixed SM121a GPU. It matched 538,717,280 BF16 output words across
+66 shapes. Both narrow streaming kernels kept the control's
+register count. The tested 32-row FP8 and 64-row NVFP4 streaming
+kernels used 102 and 124 registers per thread, down from 104
+and 126. PTXAS reported zero spills for the tested projections.
+The screen build and GPU receipts are `cycle-20261203-204440.json`
+and `cycle-20261203-204443.json`.
+
+The first screen evicted L2 by modifying a 64 MiB buffer. The
+follow-up timed the same physical weight buffers after a dirty
+eviction, after a read-only eviction, and after an immediate
+replay. All 113,757,696 checked BF16 outputs matched across those
+cache states. Layer-weighted medians account for projection counts
+and exclude arithmetic between projections.
+
+| Cache state | Nine-row control / trial (ms) | 36-row control / trial (ms) |
+| --- | ---: | ---: |
+| Dirty eviction | 75.69 / 67.52 | 78.29 / 73.74 |
+| Read-only eviction | 65.79 / 65.87 | 68.51 / 68.29 |
+| Immediate replay | 64.71 / 63.04 | 68.35 / 66.78 |
+
+The large initial estimate depended on the dirty eviction workload.
+The follow-up receipts are `cycle-20261203-205007.json` and
+`cycle-20261203-205009.json`.
+
+Separate real-weight fixtures captured both variants against the
+same warmed model and alternated replay order over 16 pairs per
+shape. The two paths matched 24,583,680 verifier logits. They also
+matched 2,731,520 continuation logits after independent causal
+verification and commit. Medians below use CUDA events.
+
+| Requests / verifier rows | Control (ms) | Streaming (ms) | Streaming faster |
+| --- | ---: | ---: | ---: |
+| 1 / 9 | 84.08 | 83.44 | 13 of 16 |
+| 4 / 36 | 100.75 | 99.85 | 16 of 16 |
+| 6 / 54 | 112.80 | 111.61 | 15 of 16 |
+
+The fixtures use mixed primary and alternate paths, including
+zero accepted tokens in one slot of the multi-request fixtures.
+The parity receipts span `cycle-20261203-205059.json` through
+`cycle-20261203-205131.json`. The pinned 9,122-token coding
+fixture also matched all 96 serial and speculative greedy tokens
+with the streaming policy enabled. Its passing receipt is
+`cycle-20261203-205203.json`.
+
+Two opposite-order short Responses pairs used one binary based on
+`3687b44`. Both arms used NVIDIA Qwen `dbb8f445`, DFlash2
+`50307d4c`, E4M3 KV, and six 262,144-token slots. The replay used
+9,122 initial tokens, three turns, a 96-token output cap, temperature
+zero and seed 42. All 30 native completions matched.
+
+| Clients | Aggregate tok/s, control / trial | Cold decode tok/s per stream, control / trial / vLLM | Warm decode tok/s per stream, control / trial |
+| ---: | ---: | ---: | ---: |
+| 1 | 22.07 / 22.21 | 40.96 / 41.21 / 44.20 | 28.41 / 28.59 |
+| 4 | 68.31 / 69.34 | 31.40 / 31.31 / 34.88 | 22.08 / 21.42 |
+
+Single-client median cold time to first token fell from 3,485 to
+3,461 ms. Four-client warm median first-token latency was 246 ms
+in both arms after rounding. The pinned vLLM runs match the native
+requests and emit different continuations. The build receipt is
+`cycle-20261203-204627.json`. The serving receipts span
+`cycle-20261203-204702.json` through `cycle-20261203-204855.json`.
+
+The eight-client short replay matched all 24 completions.
+Aggregate throughput fell from 97.43 to 94.05 tok/s and cold
+decode fell from 25.27 to 23.97 tok/s per stream. Warm median
+first-token latency rose from 852 to 1,091 ms. The pinned vLLM
+replay achieved 29.78 aggregate tok/s and 14.78 cold decode
+tok/s per stream. The native receipts are
+`cycle-20261203-205229.json` and `cycle-20261203-205302.json`.
+
+The 18,207-token replay matched another 39 completions at one,
+four and eight clients.
+
+| Clients | Aggregate tok/s, control / trial | Cold decode tok/s per stream, control / trial / vLLM | Warm decode tok/s per stream, control / trial |
+| ---: | ---: | ---: | ---: |
+| 1 | 15.90 / 15.94 | 39.32 / 39.65 / 43.05 | 32.89 / 33.19 |
+| 4 | 48.99 / 49.11 | 27.33 / 27.51 / 24.65 | 24.35 / 24.52 |
+| 8 | 67.29 / 68.45 | 22.96 / 21.76 / 14.40 | 18.02 / 16.23 |
+
+At eight clients, warm p95 event gaps rose from 175.48 to
+302.86 ms. The receipts are `cycle-20261203-205335.json` and
+`cycle-20261203-205447.json`.
+
+The Nsight Systems pair matched another 15 native completions.
+The 74 nine-row graphs in each arm had median GPU times of
+102.79 and 102.01 ms. Their target FP8 medians were 32.52 and
+32.07 ms, and NVFP4 medians were 45.63 and 45.19 ms. The trial
+used streaming weights in 128 FP8 and 129 NVFP4 target projection
+launches per nine-row graph. At 36 rows the policy selected the
+129 NVFP4 projections. Median complete graph time changed from
+122.87 ms in 17 control graphs to 122.03 ms in 16 trials.
+Hardware active-warp, bandwidth and stall counters were outside
+the profile's coverage. Profile and export receipts span
+`cycle-20261203-205600.json` through `cycle-20261203-205723.json`.
+
+A separate operator screen staged two or four weight tiles in
+registers before consuming them in the original arithmetic
+order. Both variants matched the control, with 75,838,464 BF16
+comparisons across all load-ahead and streaming cases. At nine
+rows after read-only eviction, the layer-weighted baseline
+was 66.10 ms and the two- and four-tile variants took 79.82 and
+80.12 ms. Immediate replay reduced those times to 62.19 and
+62.38 ms against 65.52 ms for the baseline. PTXAS reported no
+spills. The clean-eviction regression disqualified both
+load-ahead variants. The receipts are
+`cycle-20261203-205725.json` and `cycle-20261203-205728.json`.
+
+Keep streaming projection loads experimental. All 108 native
+Responses completions matched. The policy sped the verifier
+graphs, while the broad eight-client serving replays regressed
+in decode or tail latency. The patches, probes, profile and
+receipts are under
+`shortlist-study/packed-verifier-stack/weight-load-policy/`
+in the resident-admission results directory. The final hardware
+check found no compute processes and 122,737,736 KiB of available
+unified memory.
+
 ## 2026-12-03 One-round recurrent writeback for a single client
 
 The trial applied the existing chronological recurrent verifier
