@@ -11,6 +11,8 @@ namespace {
 constexpr int K_TILE = 64;
 constexpr int OUTPUT_TILE = 16;
 constexpr int TOKEN_TILE = 8;
+constexpr int SCALE_K = 128;
+constexpr int K_STEPS = SCALE_K / K_TILE;
 constexpr int SCALE_GROUP = 16;
 constexpr int WARPS = 1;
 
@@ -31,13 +33,17 @@ __global__ void pack_nvfp4_decode_weights(
     const uint4* __restrict__ weight,
     const uint32_t* __restrict__ scales,
     WeightTile* __restrict__ packed,
-    int k_tiles) {
+    int k_tiles,
+    int output_tiles,
+    int first_tile) {
     const int output_tile = blockIdx.x;
     const int k_tile = blockIdx.y;
     const int lane = threadIdx.x;
     const int row = output_tile * OUTPUT_TILE + lane / 2;
     const size_t offset = static_cast<size_t>(row) * k_tiles + k_tile;
-    WeightTile& tile = packed[static_cast<size_t>(output_tile) * k_tiles + k_tile];
+    const size_t index = qwen38_prefill::packed_weight_index<K_STEPS>(
+        first_tile + output_tile, k_tile, output_tiles, k_tiles);
+    WeightTile& tile = packed[index];
     reinterpret_cast<uint4*>(tile.values)[lane] = weight[offset * 2 + (lane & 1)];
     if ((lane & 1) == 0) tile.scales[lane / 2] = scales[offset];
 }
@@ -149,7 +155,7 @@ project_nvfp4_decode(
     const int quad_lane = threadIdx.x & 3;
     const int first_token = blockIdx.y * TOKEN_TILES * TOKEN_TILE;
     const int scale_row = group + (quad_lane & 1) * 8;
-    const WeightTile* row_tiles = weight + static_cast<size_t>(output_tile) * k_tiles;
+    const int output_tiles = n / OUTPUT_TILE;
     float accum[TOKEN_TILES][4] = {};
 
     // Weights occupy A, so one warp reuses each packed weight load for all
@@ -157,7 +163,9 @@ project_nvfp4_decode(
     // walk through a separately swizzled scale matrix at decode time.
 #pragma unroll 4
     for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
-        const WeightTile& tile = row_tiles[k_tile];
+        const size_t index = qwen38_prefill::packed_weight_index<K_STEPS>(
+            output_tile, k_tile, output_tiles, k_tiles);
+        const WeightTile& tile = weight[index];
         const uint32_t a0 = tile.values[group][quad_lane];
         const uint32_t a1 = tile.values[group + 8][quad_lane];
         const uint32_t a2 = tile.values[group][quad_lane + 4];
@@ -196,9 +204,6 @@ project_nvfp4_decode(
     }
 }
 
-constexpr int SCALE_K = 128;
-constexpr int K_STEPS = SCALE_K / K_TILE;
-
 template<int Columns, int Rows, int WarpColumns>
 __global__ __launch_bounds__(32 * (Columns / WarpColumns) * (Rows / 32))
 void project_nvfp4_prefill(
@@ -235,8 +240,8 @@ void project_nvfp4_prefill(
             const int fragment = i / (K_STEPS * CopiesPerWeightTile);
             const int step = (i / CopiesPerWeightTile) % K_STEPS;
             const int copy = i % CopiesPerWeightTile;
-            const auto* source = weight + static_cast<size_t>(col_base / WEIGHT_ROWS + fragment)
-                                          * k_tiles + kb * K_STEPS + step;
+            const auto* source = weight + qwen38_prefill::packed_weight_index<K_STEPS>(
+                col_base / WEIGHT_ROWS + fragment, kb * K_STEPS + step, n / WEIGHT_ROWS, k_tiles);
             auto* dest = reinterpret_cast<uint8_t*>(&tile.weight[fragment][step]);
             auto* address = copy < ValueCopies ? fragment_address(dest, copy / 2, copy & 1)
                                                : dest + copy * COPY_BYTES;
@@ -309,16 +314,23 @@ void project_nvfp4_prefill(
 
 }  // namespace
 
-extern "C" int qwen38_nvfp4_pack(
-    const uint8_t* weight, const uint8_t* scales, uint8_t* packed,
-    int n, int k, void* stream) {
-    if (n <= 0 || n % OUTPUT_TILE != 0 || k <= 0 || k % K_TILE != 0) return -3;
+extern "C" int qwen38_nvfp4_pack_part(
+    const uint8_t* weight, const uint8_t* scales, uint8_t* packed, int n, int k,
+    int output_rows, int first_row, void* stream) {
+    if (!qwen38_prefill::valid_weight_partition(n, output_rows, first_row)
+        || k <= 0 || k % K_TILE != 0) return -3;
     const int k_tiles = k / K_TILE;
     const dim3 grid(n / OUTPUT_TILE, k_tiles);
     pack_nvfp4_decode_weights<<<grid, 32, 0, static_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const uint4*>(weight), reinterpret_cast<const uint32_t*>(scales),
-        reinterpret_cast<WeightTile*>(packed), k_tiles);
+        reinterpret_cast<WeightTile*>(packed), k_tiles, output_rows / OUTPUT_TILE,
+        first_row / OUTPUT_TILE);
     return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int qwen38_nvfp4_pack(
+    const uint8_t* weight, const uint8_t* scales, uint8_t* packed, int n, int k, void* stream) {
+    return qwen38_nvfp4_pack_part(weight, scales, packed, n, k, n, 0, stream);
 }
 
 extern "C" int qwen38_nvfp4_quantize(

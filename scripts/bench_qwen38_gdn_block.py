@@ -9,6 +9,7 @@ from statistics import median
 from bench_qwen38_gdn import require_spark
 from bench_qwen38_gdn_prefill import PROMPT, load_prompt_embeddings, prefill_metadata, reference_prefill
 from bench_qwen_fp8 import load_projection as fp8
+from bench_qwen_fp8 import pack_native_fp8
 from bench_qwen_nvfp4 import MODEL, ROWS, graph, load_projection as fp4, sample
 
 
@@ -90,17 +91,7 @@ def main():
 
     def pack_fp8(parts):
         w_parts, scales, w, ins, ws, normalize = fp8(index, attn, parts)
-        n, k = w.shape
-        native = torch.empty((n, k), dtype=u8, device=device)
-        offset = 0
-        for sub, sc in zip(w_parts, scales, strict=True):
-            dest = c.c_void_p(native.data_ptr() + offset)
-            if normalize:
-                launch(lib.qwen38_fp8_pack_normalized, ptr(sub), dest, sub.shape[0], k,
-                       c.c_float(sc.item()), c.c_float(ws.reciprocal().item()))
-            else:
-                launch(lib.qwen38_fp8_pack, ptr(sub), dest, sub.shape[0], k)
-            offset += sub.numel()
+        native = pack_native_fp8(lib, w_parts, scales, w, ws, normalize)
         return native, w, ins, ws, c.c_float(ins.reciprocal().item()), c.c_float((ins * ws).item())
 
     def pack_fp4(w, scales, ins, ws):

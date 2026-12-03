@@ -15,6 +15,29 @@ constexpr int TOKEN_ROWS = 8;
 constexpr int ROW_BYTES = 32;
 constexpr int COPY_BYTES = 16;
 
+inline bool valid_weight_partition(int part_rows, int rows, int first_row) {
+    return part_rows > 0 && part_rows % WEIGHT_ROWS == 0
+        && rows >= part_rows && rows % WEIGHT_ROWS == 0
+        && first_row >= 0 && first_row % WEIGHT_ROWS == 0 && first_row <= rows - part_rows;
+}
+
+template<int KTilesPerGroup>
+__device__ __forceinline__ size_t packed_weight_index(
+    int output_tile, int k_tile, int output_tiles, int k_tiles) {
+    // Store the same 128 input elements for eight neighboring output tiles
+    // together so work on adjacent outputs reads from the same region.
+    constexpr int OutputTilesPerGroup = 8;
+    if (output_tiles % OutputTilesPerGroup != 0 || k_tiles % KTilesPerGroup != 0) {
+        return static_cast<size_t>(output_tile) * k_tiles + k_tile;
+    }
+    const size_t output_group = static_cast<size_t>(output_tile / OutputTilesPerGroup);
+    const int k_group = k_tile / KTilesPerGroup;
+    const int tile_in_group = (output_tile % OutputTilesPerGroup) * KTilesPerGroup
+                              + k_tile % KTilesPerGroup;
+    return (output_group * k_tiles + k_group * KTilesPerGroup) * OutputTilesPerGroup
+           + tile_in_group;
+}
+
 __device__ __forceinline__ uint8_t* fragment_address(uint8_t* tile, int row, int half) {
     // XOR the two 16-byte halves at each four-row boundary for ldmatrix.
     return tile + row * ROW_BYTES + (half ^ ((row >> 2) & 1)) * COPY_BYTES;

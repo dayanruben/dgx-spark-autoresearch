@@ -48,6 +48,46 @@ def load_projection(weight_map, prefix, names):
     return parts, weight_scales, reference, input_scale, weight_scale, normalize
 
 
+def pack_native_fp8(lib, parts, scales, reference, weight_scale, normalize):
+    import torch
+
+    n, k = reference.shape
+    packed = torch.empty_like(reference, dtype=torch.uint8)
+    stream = c.c_void_p(torch.cuda.current_stream().cuda_stream)
+    pack_part = getattr(lib, "qwen38_fp8_pack_part", None)
+    inverse_target = c.c_float(weight_scale.reciprocal().item()) if normalize else c.c_float(1)
+    first_row = 0
+    for part, scale in zip(parts, scales, strict=True):
+        rows = part.shape[0]
+        source = c.c_void_p(part.data_ptr())
+        value = c.c_float(scale.item()) if normalize else c.c_float(1)
+        if pack_part is not None:
+            status = pack_part(source, c.c_void_p(packed.data_ptr()), rows, k, n, first_row,
+                               value, inverse_target, int(normalize), stream)
+        else:
+            destination = c.c_void_p(packed.data_ptr() + first_row * k)
+            if normalize:
+                status = lib.qwen38_fp8_pack_normalized(source, destination, rows, k, value,
+                                                       inverse_target, stream)
+            else:
+                status = lib.qwen38_fp8_pack(source, destination, rows, k, stream)
+        if status:
+            raise RuntimeError(f"packing native FP8 weights returned {status}")
+        first_row += rows
+    return packed
+
+
+def unpack_native_fp8(packed, interleaved):
+    n, k = packed.shape
+    if interleaved and n % 128 == 0 and k % 128 == 0:
+        # The CUDA layout groups eight output fragments and four input fragments.
+        tiles = packed.view(n // 128, k // 128, 8, 4, 16, 32).transpose(1, 2)
+        tiles = tiles.reshape(n // 16, k // 32, 16, 32)
+    else:
+        tiles = packed.view(n // 16, k // 32, 16, 32)
+    return tiles.transpose(1, 2).reshape(n, k)
+
+
 def measure(weight_map, layer, side, lib, repeats, reference_dir, prefill):
     import torch
     from vllm import _custom_ops as ops
@@ -68,18 +108,8 @@ def measure(weight_map, layer, side, lib, repeats, reference_dir, prefill):
     n, k = w.shape
     if w.dtype != torch.float8_e4m3fn or n % 16 or k % 32:
         raise ValueError(f"{prefix}.{side} has an incompatible E4M3 shape")
-    packed = torch.empty_like(w, dtype=torch.uint8)
-    inverse_target = c.c_float(weight_scale.reciprocal().item())
-    offset = 0
-    for part, scale in zip(parts, scales, strict=True):
-        dst = c.c_void_p(packed.data_ptr() + offset)
-        if normalize:
-            launch(lib.qwen38_fp8_pack_normalized, ptr(part), dst, part.shape[0], k,
-                   c.c_float(scale.item()), inverse_target)
-        else:
-            launch(lib.qwen38_fp8_pack, ptr(part), dst, part.shape[0], k)
-        offset += part.numel()
-    unpacked = packed.view(n // 16, k // 32, 16, 32).transpose(1, 2).reshape(n, k)
+    packed = pack_native_fp8(lib, parts, scales, w, weight_scale, normalize)
+    unpacked = unpack_native_fp8(packed, hasattr(lib, "qwen38_fp8_pack_part"))
     different = (unpacked != w.view(torch.uint8)).count_nonzero().item()
     if different:
         raise RuntimeError(f"{prefix}.{side} normalization differed on {different} weight bytes")

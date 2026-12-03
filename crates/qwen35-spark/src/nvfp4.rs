@@ -18,12 +18,14 @@ const SCALE_GROUP: usize = 16;
 const MAX_DECODE_ROWS: usize = 16;
 
 unsafe extern "C" {
-    fn qwen38_nvfp4_pack(
+    fn qwen38_nvfp4_pack_part(
         weight: *const u8,
         scales: *const u8,
         packed: *mut u8,
         n: i32,
         k: i32,
+        output_rows: i32,
+        first_row: i32,
         stream: Qwen35Stream,
     ) -> i32;
     fn qwen38_nvfp4_quantize(
@@ -351,6 +353,7 @@ impl Nvfp4Linear {
             .checked_mul(k / 2 + k / SCALE_GROUP)
             .context("NVFP4 packed size overflow")?;
         let columns = i32::try_from(k)?;
+        let output_rows = i32::try_from(n)?;
         // ModelOpt folds the gate and up shards with a shared global scale
         // while leaving each row's stored block-scale bytes intact.
         let input_scale = parts
@@ -369,25 +372,27 @@ impl Nvfp4Linear {
         let mut raw = Q35Buf::alloc(largest.weight.len())?;
         let mut scales = Q35Buf::alloc(largest.scales.len())?;
         let mut packed = Q35Buf::<u8>::alloc(packed_bytes)?;
-        let mut offset = 0;
+        let mut first_row = 0;
         for part in parts {
             let rows = i32::try_from(part.n)?;
             raw.copy_from_bytes_staged(part.weight, stream)?;
             scales.copy_from_bytes_staged(part.scales, stream)?;
-            // SAFETY: Each validated partition fits an aligned region of the
-            // packed allocation. Upload and packing run in order on this stream.
+            // SAFETY: Each validated partition owns these rows in the full
+            // packed matrix. Upload and packing run in order on this stream.
             let code = unsafe {
-                qwen38_nvfp4_pack(
+                qwen38_nvfp4_pack_part(
                     raw.as_ptr(),
                     scales.as_ptr(),
-                    packed.as_mut_ptr().wrapping_add(offset),
+                    packed.as_mut_ptr(),
                     rows,
                     columns,
+                    output_rows,
+                    first_row,
                     stream.raw(),
                 )
             };
             check_cuda(code, "pack NVIDIA NVFP4 weights")?;
-            offset += part.weight.len() + part.scales.len();
+            first_row += rows;
         }
         stream.sync()?;
         Ok(Self {

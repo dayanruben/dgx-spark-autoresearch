@@ -11,6 +11,9 @@ namespace {
 constexpr int K_TILE = 32;
 constexpr int OUTPUT_TILE = 16;
 constexpr int TOKEN_TILE = 8;
+// Preserve the reference's 128-product FP32 scaling groups.
+constexpr int SCALE_K = 128;
+constexpr int K_STEPS = SCALE_K / K_TILE;
 constexpr int WARPS = 4;
 
 // Packed E4M3 weights, sixteen output rows by thirty-two input elements.
@@ -38,6 +41,8 @@ __global__ void pack_fp8_decode_weights(
     const uint4* __restrict__ weight,
     WeightTile* __restrict__ packed,
     int k_tiles,
+    int output_tiles,
+    int first_tile,
     float weight_scale,
     float inverse_target_scale) {
     const int output_tile = blockIdx.x;
@@ -45,7 +50,9 @@ __global__ void pack_fp8_decode_weights(
     const int lane = threadIdx.x;
     const int row = output_tile * OUTPUT_TILE + lane / 2;
     const size_t offset = static_cast<size_t>(row) * k_tiles + k_tile;
-    WeightTile& tile = packed[static_cast<size_t>(output_tile) * k_tiles + k_tile];
+    const size_t index = qwen38_prefill::packed_weight_index<K_STEPS>(
+        first_tile + output_tile, k_tile, output_tiles, k_tiles);
+    WeightTile& tile = packed[index];
     uint4 value = weight[offset * 2 + (lane & 1)];
     if constexpr (NORMALIZE_WEIGHTS) {
         // The pinned ModelOpt loader multiplies the FP16 tensor by a scalar
@@ -97,7 +104,7 @@ project_fp8_decode(
     const int group = (threadIdx.x & 31) / 4;
     const int quad_lane = threadIdx.x & 3;
     const int first_token = blockIdx.y * TOKEN_TILES * TOKEN_TILE;
-    const WeightTile* row_tiles = weight + static_cast<size_t>(output_tile) * k_tiles;
+    const int output_tiles = n / OUTPUT_TILE;
     float accum[TOKEN_TILES][4] = {};
     float partial[TOKEN_TILES][4] = {};
 
@@ -105,7 +112,9 @@ project_fp8_decode(
     // participating tokens.
 #pragma unroll 4
     for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
-        const WeightTile& tile = row_tiles[k_tile];
+        const size_t index = qwen38_prefill::packed_weight_index<K_STEPS>(
+            output_tile, k_tile, output_tiles, k_tiles);
+        const WeightTile& tile = weight[index];
         const uint32_t a0 = tile.values[group][quad_lane];
         const uint32_t a1 = tile.values[group + 8][quad_lane];
         const uint32_t a2 = tile.values[group][quad_lane + 4];
@@ -154,10 +163,6 @@ project_fp8_decode(
     }
 }
 
-// Keep the same 128-product scaling groups used by the operator reference.
-constexpr int SCALE_K = 128;
-constexpr int K_STEPS = SCALE_K / K_TILE;
-
 template<int Columns, int Rows, int WarpRows, bool Coalesce>
 __global__ __launch_bounds__(32 * (Columns / 32) * (Rows / WarpRows))
 void project_fp8_prefill(
@@ -191,8 +196,8 @@ void project_fp8_prefill(
             const int fragment = i / (K_STEPS * CopiesPerWeightTile);
             const int step = (i / CopiesPerWeightTile) % K_STEPS;
             const int copy = i % CopiesPerWeightTile;
-            const auto* source = weight + static_cast<size_t>(col_base / WEIGHT_ROWS + fragment)
-                                          * k_tiles + kb * K_STEPS + step;
+            const auto* source = weight + qwen38_prefill::packed_weight_index<K_STEPS>(
+                col_base / WEIGHT_ROWS + fragment, kb * K_STEPS + step, n / WEIGHT_ROWS, k_tiles);
             stage_16(fragment_address(tile.weight[fragment][step], copy / 2, copy & 1),
                      reinterpret_cast<const uint8_t*>(source) + copy * COPY_BYTES, COPY_BYTES);
         }
@@ -263,28 +268,37 @@ void project_fp8_prefill(
 
 }  // namespace
 
-extern "C" int qwen38_fp8_pack(
-    const uint8_t* weight, uint8_t* packed,
-    int n, int k, void* stream) {
-    if (n <= 0 || n % OUTPUT_TILE != 0 || k <= 0 || k % K_TILE != 0) return -3;
+extern "C" int qwen38_fp8_pack_part(
+    const uint8_t* weight, uint8_t* packed, int n, int k, int output_rows, int first_row,
+    float weight_scale, float inverse_target_scale, int normalize, void* stream) {
+    if (!qwen38_prefill::valid_weight_partition(n, output_rows, first_row)
+        || k <= 0 || k % K_TILE != 0) return -3;
     const int k_tiles = k / K_TILE;
     const dim3 grid(n / OUTPUT_TILE, k_tiles);
-    pack_fp8_decode_weights<false><<<grid, 32, 0, static_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<const uint4*>(weight),
-        reinterpret_cast<WeightTile*>(packed), k_tiles, 1.0f, 1.0f);
+    const int output_tiles = output_rows / OUTPUT_TILE;
+    const int first_tile = first_row / OUTPUT_TILE;
+    const auto* raw = reinterpret_cast<const uint4*>(weight);
+    auto* destination = reinterpret_cast<WeightTile*>(packed);
+    const auto cuda_stream = static_cast<cudaStream_t>(stream);
+    if (normalize) {
+        pack_fp8_decode_weights<true><<<grid, 32, 0, cuda_stream>>>(
+            raw, destination, k_tiles, output_tiles, first_tile, weight_scale, inverse_target_scale);
+    } else {
+        pack_fp8_decode_weights<false><<<grid, 32, 0, cuda_stream>>>(
+            raw, destination, k_tiles, output_tiles, first_tile, 1.0f, 1.0f);
+    }
     return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int qwen38_fp8_pack(
+    const uint8_t* weight, uint8_t* packed, int n, int k, void* stream) {
+    return qwen38_fp8_pack_part(weight, packed, n, k, n, 0, 1.0f, 1.0f, 0, stream);
 }
 
 extern "C" int qwen38_fp8_pack_normalized(
     const uint8_t* weight, uint8_t* packed, int n, int k,
     float weight_scale, float inverse_target_scale, void* stream) {
-    if (n <= 0 || n % OUTPUT_TILE != 0 || k <= 0 || k % K_TILE != 0) return -3;
-    const int k_tiles = k / K_TILE;
-    const dim3 grid(n / OUTPUT_TILE, k_tiles);
-    pack_fp8_decode_weights<true><<<grid, 32, 0, static_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<const uint4*>(weight), reinterpret_cast<WeightTile*>(packed),
-        k_tiles, weight_scale, inverse_target_scale);
-    return static_cast<int>(cudaGetLastError());
+    return qwen38_fp8_pack_part(weight, packed, n, k, n, 0, weight_scale, inverse_target_scale, 1, stream);
 }
 
 extern "C" int qwen38_fp8_quantize(

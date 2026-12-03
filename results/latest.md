@@ -1,5 +1,83 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Grouped FP8 and NVFP4 weight layout
+
+The native packer places the existing 128-input groups for eight
+adjacent 16-output tiles together. Decode and prefill read the
+same layout and retain their accumulation order. Split checkpoint
+matrices pack into global output rows, including when a shard
+boundary crosses a group. Unaligned matrix dimensions use the
+original order. The allocation size and quantized values are
+identical.
+
+The isolated GB10 sweep compared the original layout and two
+group sizes across 49 matrix shapes and row counts, with a
+64 MiB cache eviction pass before each timed kernel. Both
+variants matched the control's BF16 outputs across 181,321,152
+comparisons. Weighted by the target's projection counts, the
+eight-tile layout reduced the sum of isolated projection times
+by 13.1–14.8% at 9–54 verification rows. The four-tile layout
+had mixed results. The split-packing test compared another
+467,072 packed bytes, including FP8 normalization, NVFP4 scales,
+and cases using the original order.
+
+The prototype and integrated implementation ran the matched
+HTTP coding workloads in opposite orders to the native fork
+control with draft warm-up by width. Each process started with
+an empty request cache and used six 262,144-position slots,
+NVIDIA Qwen `dbb8f445`, DFlash2 `50307d4c`, and E4M3 target KV.
+Each client ran three turns, with temperature zero, seed 42,
+and a 96-token cap. All 156 native request and completion
+records matched. The pinned vLLM results use the same requests
+and differ on the greedy completions.
+
+| Initial tokens | Clients | Control / layout aggregate tok/s | Control / layout / vLLM cold decode tok/s per stream | Control / layout cold SSE-gap p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 21.60 / 22.01 | 40.01 / 40.83 / 44.20 | 108.09 / 105.99 ms |
+| 9,122 | 4 | 65.96 / 67.21 | 30.09 / 31.09 / 34.88 | 141.24 / 135.23 ms |
+| 9,122 | 8 | 91.27 / 92.68 | 23.26 / 24.61 / 14.78 | 176.12 / 157.55 ms |
+| 18,207 | 1 | 15.69 / 15.81 | 38.60 / 39.15 / 43.05 | 111.92 / 110.50 ms |
+| 18,207 | 4 | 47.46 / 48.04 | 26.95 / 27.34 / 24.65 | 152.58 / 150.24 ms |
+| 18,207 | 8 | 66.90 / 67.67 | 21.82 / 22.61 / 14.40 | 180.30 / 177.85 ms |
+
+Native columns average the two paired results. Short four-client
+cold decode improved in both pairs, from 30.57 to 31.68 tok/s
+and from 29.61 to 30.50 tok/s. Eight-client aggregate throughput
+at 9,122 tokens was 89.97 and 95.38 tok/s, with respective
+controls of 91.55 and 90.99. SSE events may contain multiple
+tokens. The full matrix includes TTFT, warm decode, and warm
+event gaps. The one-client and short four-client cold rates
+remain behind vLLM with the signed fork policy.
+
+Nsight Systems measured 20 four-request verifier graphs for
+the control and 19 for the integrated layout. Median graph
+time fell from 127.70 to 124.69 ms. Within the target, median
+FP8 projection time fell from 33.98 to 33.13 ms and NVFP4
+from 47.86 to 45.90 ms. The traced FP8 prefill kernel used
+104 registers per thread, up from 92, and NVFP4 used 126,
+up from 80. Shared memory stayed at 24 and 27 KiB per block.
+Both layouts reported zero per-thread local memory in these
+traces. Active warps, stall counters, and achieved memory
+bandwidth were outside the trace's coverage. Another 12
+requests and completions matched in the traced pair.
+
+The integrated sources passed strict Clippy and 26 Rust tests.
+The two real-weight tests passed serial greedy parity and
+batched fork verification with partial commit and continuation.
+The live smoke probes covered Responses streaming, non-streaming,
+function calls, and over-context rejection.
+
+Raw results, compiler reports, binary and source digests, and
+300-second bounded receipts are in `shortlist-study/packed-layout/`
+under `results/autoresearch-qwen38-resident-admission-20261203/`.
+The integrated CUDA and real-weight checks are in
+`cycle-20261203-160010.json`, `cycle-20261203-160053.json`, and
+`cycle-20261203-160112.json`. The opposite-order HTTP receipts
+are `cycle-20261203-160314.json`, `cycle-20261203-160411.json`,
+`cycle-20261203-160510.json`, and `cycle-20261203-160624.json`.
+The traced pair used `cycle-20261203-160758.json` and
+`cycle-20261203-160831.json`.
+
 ## 2026-12-03 Qwen streaming latency and prompt scheduling
 
 The Spark trials used six 262,144-position slots, NVIDIA Qwen

@@ -15,20 +15,16 @@ const OUTPUT_TILE: usize = 16;
 const MAX_DECODE_ROWS: usize = 16;
 
 unsafe extern "C" {
-    fn qwen38_fp8_pack(
+    fn qwen38_fp8_pack_part(
         weight: *const u8,
         packed: *mut u8,
         n: i32,
         k: i32,
-        stream: Qwen35Stream,
-    ) -> i32;
-    fn qwen38_fp8_pack_normalized(
-        weight: *const u8,
-        packed: *mut u8,
-        n: i32,
-        k: i32,
+        output_rows: i32,
+        first_row: i32,
         weight_scale: f32,
         inverse_target_scale: f32,
+        normalize: i32,
         stream: Qwen35Stream,
     ) -> i32;
     fn qwen38_fp8_quantize(
@@ -198,6 +194,7 @@ impl Fp8Linear {
     /// Returns an error for a CUDA allocation, copy, or tiling failure.
     pub fn upload(projection: &Fp8Projection<'_>, stream: &Q35Stream) -> Result<Self> {
         let k = i32::try_from(projection.k)?;
+        let output_rows = i32::try_from(projection.n)?;
         let packed_bytes = projection
             .n
             .checked_mul(projection.k)
@@ -217,31 +214,28 @@ impl Fp8Linear {
             .parts
             .iter()
             .any(|part| part.weight_scale.to_bits() != projection.weight_scale.to_bits());
-        let mut offset = 0;
+        let mut first_row = 0;
         for part in &projection.parts {
             let n = i32::try_from(part.rows)?;
             raw.copy_from_bytes_staged(part.bytes, stream)?;
-            let destination = packed.as_mut_ptr().wrapping_add(offset);
-            let code = if normalize {
-                // SAFETY: The checked partition spans this tile-aligned region of
-                // the packed allocation and the source copy precedes this launch.
-                unsafe {
-                    qwen38_fp8_pack_normalized(
-                        raw.as_ptr(),
-                        destination,
-                        n,
-                        k,
-                        part.weight_scale,
-                        inverse_target_scale,
-                        stream.raw(),
-                    )
-                }
-            } else {
-                // SAFETY: The checked partition and preceding copy cover both ranges.
-                unsafe { qwen38_fp8_pack(raw.as_ptr(), destination, n, k, stream.raw()) }
+            // SAFETY: The checked partition owns these rows in the full packed
+            // matrix. Its source copy precedes this launch on the same stream.
+            let code = unsafe {
+                qwen38_fp8_pack_part(
+                    raw.as_ptr(),
+                    packed.as_mut_ptr(),
+                    n,
+                    k,
+                    output_rows,
+                    first_row,
+                    part.weight_scale,
+                    inverse_target_scale,
+                    i32::from(normalize),
+                    stream.raw(),
+                )
             };
             check_cuda(code, "pack NVIDIA FP8 attention weights")?;
-            offset += part.bytes.len();
+            first_row += n;
         }
         stream.sync()?;
         Ok(Self {
