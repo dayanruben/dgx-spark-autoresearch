@@ -321,7 +321,7 @@ __global__ void attention_tile_kernel(const BF* __restrict__ q,
                                      BF* __restrict__ debug_out,
                                      float* __restrict__ partials, int rows) {
     constexpr int QueryRows = Paired ? 2 : 1;
-    static_assert(!Paired || (Split && Overlap && Heads == GROUP));
+    static_assert(!Paired || (Split && Heads == GROUP));
     const int first_row = blockIdx.y * QueryRows;
     const int final_row = min(first_row + QueryRows - 1, rows - 1);
     const int first_q = blockIdx.x * Heads;
@@ -990,12 +990,19 @@ extern "C" int qwen38_paged_attention(const void* q, const void* gate, const voi
     const bool overlap = sequences * context <= L2_BYTES / (KVH * 2 * D);
     if (splits > 1) {
         const dim3 grid(KVH, rows, splits);
-        if (overlap && page_stride == 0 && rows > 1) {
+        if (page_stride == 0 && rows > 1) {
             // Chronological rows with stride zero use the same page table.
             // The paired kernel applies each row's own causal length.
-            attention_tile_kernel<GROUP, true, true, true>
-                <<<dim3(KVH, (rows + 1) / 2, splits), THREADS, 0, st>>>(
+            const dim3 paired_grid(KVH, (rows + 1) / 2, splits);
+            // Seven verification rows give the copy pipeline enough work
+            // to hide tile loads even when the active KV exceeds L2.
+            if (overlap || rows >= 7) {
+                attention_tile_kernel<GROUP, true, true, true><<<paired_grid, THREADS, 0, st>>>(
                     qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
+            } else {
+                attention_tile_kernel<GROUP, true, false, true><<<paired_grid, THREADS, 0, st>>>(
+                    qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
+            }
         } else if (overlap) {
             attention_tile_kernel<GROUP, true, true><<<grid, THREADS, 0, st>>>(
                 qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
