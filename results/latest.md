@@ -49,10 +49,12 @@ matched the requests. Their generated completions differed.
 | 18,207 | 8 | 60.10 / 29.72 | 27.37 / 14.40 |
 
 Native warm time to first token at eight clients was 3.89 s on the
-18,207-token replay. Warmed vLLM took 1.44 s. On the shorter replay,
-native one-client warm decode was 27.59 tok/s, pinned llama.cpp reached
-28.98, and pinned vLLM reached 31.04. Full-context generation quality
-remains unverified.
+18,207-token replay. Warmed vLLM took 1.44 s. Across the 16 native warm
+turns, median server prefill after admission took 172 ms and median TTFT
+minus that prefill time was 3.72 s. On the shorter replay, native
+one-client warm decode was 27.59 tok/s, pinned llama.cpp reached 28.98,
+and pinned vLLM reached 31.04. Full-context generation quality remains
+unverified.
 
 ### Wider verifier trial
 
@@ -62,14 +64,36 @@ native HTTP completions. One-client warm decode on the 18,207-token
 replay rose from 32.15 to 40.00 tok/s, and aggregate throughput rose from
 15.68 to 16.46 tok/s. The 9,122-token four-client aggregate rate fell
 from 66.39 to 63.93 tok/s. The cold SSE event-gap p95 rose from 153.97
-to 163.74 ms at four clients on the long replay. The wide fork remains
-experimental.
+to 163.74 ms at four clients on the long replay.
+
+The next trial selected the wider fork only when one long request
+occupied the worker. On the two opposite-order long replays, one-client
+warm decode averaged 40.00 tok/s, up from 32.10. Four-client warm decode
+fell from 23.91 to 22.52 tok/s per stream.
+
+The final trial used the larger fork only on requests that had occupied
+the worker alone since admission. Both 96-token real-weight fixtures and
+all 78 completions in the two matched long replays passed. Both
+eight-client replays favored the nine-row verifier, so the stricter
+policy was discarded.
+
+| Clients at 18,207 tokens | Control / stricter trial aggregate tok/s | Control / stricter trial warm decode tok/s per stream | Control / stricter trial cold SSE-gap p95 |
+| ---: | ---: | ---: | ---: |
+| 1 | 15.49 / 16.38 | 31.90 / 39.94 | 113.42 / 114.87 ms |
+| 4 | 46.92 / 47.00 | 23.21 / 23.00 | 157.46 / 154.88 ms |
+| 8 | 60.07 / 58.48 | 17.47 / 17.08 | 156.11 / 159.06 ms |
+
+An offline twelve-token candidate tree used 20 rounds on the first
+cold coding trajectory and 118 across six held-out trajectories. The
+signed fork used 22 and 137. The tree has only offline results.
 
 The signed replays and validation receipts are in `verified-13a0c0b/`.
 The signed HTTP receipts are `cycle-20261203-122323.json` and
 `cycle-20261203-122422.json`. The signed Nsight receipt is
 `cycle-20261203-122615.json`. The wider fork's real-weight receipt is
-`wider-fork/cycle-20261203-121717.json`. These directories are under
+`wider-fork/cycle-20261203-121717.json`. The opposite-order long replay
+comparisons are `adaptive-fork/paired-long.json` and
+`exclusive-fork/reversed-pairs.json`. These directories are under
 `results/autoresearch-qwen38-dflash-parity-20261203/`.
 
 ## 2026-12-03 Pinned DFlash2 operator parity
