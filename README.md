@@ -12,6 +12,9 @@ model quality, or serving functionality.
 
 ## Measured performance on DGX Spark
 
+The [concurrent DFlash2 results](results/latest.md#2026-12-03-concurrent-dflash2-on-the-spark)
+record matched one-, four-, and eight-stream coding replays with the
+NVIDIA Sync Qwen3.8 27B NVFP4 checkpoint.
 The [shared DFlash2 verification results](results/latest.md#2026-12-03-shared-prefix-dflash2-verification)
 compare one- and four-stream native inference with the pinned vLLM and
 llama.cpp baselines.

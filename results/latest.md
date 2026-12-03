@@ -1,5 +1,213 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Concurrent DFlash2 on the Spark
+
+Signed revision `c14363fe19ab357711b302868c92959eebb0032c` keeps
+speculative decoding active for ready requests while other requests
+prefill or wait for a slot. On the fixed GB10, paired verification
+queries share KV tile loads and retain their own causal masks. The
+signed control was `5e1d90d59f9277074ad501de2d8665cbc9fd41d0`.
+
+The native runs used the NVIDIA Sync Qwen3.8 27B NVFP4 checkpoint
+and BF16 DFlash2 draft, E4M3 KV, and four slots with 262,144 positions
+each. Each stream ran three turns with 9,122 initial prompt tokens,
+temperature zero, seed 42, and a 96-token output cap. The one- and
+four-stream competitor results use the earlier pinned replays. The
+new eight-stream replay used the same vLLM image, eight sequence
+slots, and a shared cache with 1,378,403 tokens of reported capacity.
+All providers received matching requests at the compared client counts.
+The competitor runs produced different greedy completions. Cold and
+warm latency are medians across the first and the two later turns,
+respectively. An SSE event may carry multiple tokens.
+
+| Provider | Clients | End-to-end tok/s | Cold TTFT | Warm TTFT | Cold / warm decode tok/s per stream | Cold SSE gap p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native, signed control | 1 | 20.21 | 3.50 s | 0.45 s | 39.47 / 27.38 | 109.9 ms |
+| Native, signed candidate | 1 | 20.36 | 3.49 s | 0.45 s | 39.84 / 27.62 | 108.7 ms |
+| vLLM DFlash2, pinned | 1 | 14.30 | 6.78 s | 1.41 s | 44.20 / 31.04 | 122.9 ms |
+| llama.cpp DFlash2, pinned | 1 | 12.98 | 8.87 s | 0.50 s | 31.24 / 28.98 | 133.6 ms |
+| Native, signed control | 4 | 51.50 | 4.31 s | 0.60 s | 20.87 / 15.08 | 145.4 ms |
+| Native, signed candidate | 4 | 51.56 | 4.35 s | 0.59 s | 23.60 / 18.15 | 142.0 ms |
+| vLLM DFlash2, pinned | 4 | 27.67 | 13.25 s | 1.51 s | 34.88 / 15.22 | 158.4 ms |
+| llama.cpp DFlash2, pinned | 4 | 22.22 | 24.37 s | 1.77 s | 19.31 / 16.74 | 179.6 ms |
+| Native, signed control | 8 | 30.05 | 10.09 s | 11.75 s | 8.66 / 8.31 | 103.6 ms |
+| Native, signed candidate | 8 | 59.41 | 6.45 s | 4.82 s | 22.29 / 18.61 | 140.8 ms |
+| vLLM DFlash2, pinned | 8 | 29.78 | 23.62 s | 4.87 s | 14.78 / 7.14 | 222.7 ms |
+
+Eight-client throughput rose 97.7% and median warm TTFT fell 59%.
+Cold SSE gap p95 increased by 37.2 ms with speculative bursts. At
+eight clients, the signed candidate reached 1.99 times vLLM's end-to-end
+throughput and delivered first tokens 17.17 s sooner on the cold turn.
+The native and vLLM runs emitted 1,720 and 1,734 tokens, respectively.
+The vLLM endpoint omitted request-level cache counts and reported
+151,616 prefix cache hits over 220,528 queried tokens in `/metrics`.
+The one- and four-client replays changed aggregate throughput by less
+than 1% against the native control. Four-client cold and warm decode
+rose by 13% and 20% per stream. vLLM still leads cold decode at one
+and four clients and warm decode at one client. llama.cpp also leads
+warm decode at one client. Full-context generation quality remains
+open, and the native 262,144 positions are below the repository's
+500,000-token qualification floor.
+
+All 39 signed native request and completion records matched, including
+text, reasoning, finish reason, and token counts. Real-weight verification
+matched 8,939,520 BF16 logits and 993,280 continuation logits. The
+9,122-token coding fixture and the 12,279-token fixture that crosses the
+attention overlap cutoff each matched all 96 serial output tokens. The
+build, strict Clippy, 25 Rust unit tests, 25 formal specs, and 30 mutation
+checks passed. Responses streaming, non-streaming, and function calls
+passed the live smoke test.
+
+The raw data and binary SHA are in
+`results/autoresearch-qwen38-tree-20261203/verified-c14363f/`. The native
+HTTP receipts are `cycle-20261203-070943.json`, `cycle-20261203-071025.json`,
+`cycle-20261203-071134.json`, and `cycle-20261203-071215.json`.
+The wrapper's interim updates to `results/latest.md` account for the
+dirty markers in follow-on receipts. The clean build receipt
+`cycle-20261203-070553.json` and binary SHA identify the executable.
+The pinned vLLM weight-loading and live HTTP receipts are
+`cycle-20261203-073436.json` and `cycle-20261203-073751.json`.
+The three earlier starts reached their readiness deadlines during
+GPU initialization. Their logs are in the `vllm-startup-*` directories.
+
+## 2026-12-03 Draft width and paired verification queries
+
+The trials used signed control `5e1d90d59f9277074ad501de2d8665cbc9fd41d0`
+on the fixed GB10 with the NVIDIA Sync Qwen3.8 27B NVFP4 target and BF16
+DFlash2 draft. Target and draft KV stayed E4M3, with 262,144 positions
+reserved per target slot. The one- and four-stream HTTP coding workloads
+used three turns, 9,122 initial input tokens, temperature zero, seed 42,
+and a 96-token output cap. The paired attention trials ran in opposite
+orders. Each wider draft ran once against the two replay controls.
+
+### Draft selection and block width
+
+Jointly optimizing the primary path and fork at the existing nine-row
+budget used 58 verification rounds on the three tuning trajectories
+and 132 on the six held-out trajectories. The signed policy used 57
+and 137. Both needed 22 rounds on the first cold trajectory. An adaptive
+linear fallback used 59 tuning rounds and 131 held-out rounds. The
+offline results are in `fixed-cost-tree-policies.json`, with receipt
+`cycle-20261203-062952.json`.
+
+The width trials used the checkpoint's original weights and validated
+its eight-proposal configuration. Their experimental runtime passed
+10 or 12 mask positions through the draft and kept two fork rows in
+the target verifier. The four-slot tests matched 10,926,080 and
+12,912,640 BF16 logits with 44 and 52 target rows, respectively.
+Each also matched 993,280 continuation logits and all 96 output tokens
+on the serial coding fixture. Both widths finished that fixture in 21
+verification rounds, down from 22. The initial ten-proposal HTTP run
+hit the 36-row verifier capacity at four streams. The repeated test
+raised the experimental CUDA workspace cap and completed all 15
+requests for each width with the same native completion records.
+
+| Draft proposals | Streams | End-to-end tok/s | Cold decode tok/s per stream | Warm decode tok/s per stream | Cold SSE gap p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8, control mean | 1 | 20.30 | 39.70 | 27.52 | 109.1 ms |
+| 10 | 1 | 20.36 | 41.46 | 27.19 | 110.1 ms |
+| 12 | 1 | 20.80 | 40.64 | 29.29 | 111.4 ms |
+| 8, control mean | 4 | 51.61 | 22.11 | 16.42 | 146.6 ms |
+| 10 | 4 | 51.24 | 23.71 | 14.90 | 149.9 ms |
+| 12 | 4 | 50.02 | 20.82 | 17.93 | 154.5 ms |
+
+Wider drafts improved individual single-stream measurements and
+reduced four-stream end-to-end throughput. The signed eight-proposal
+configuration remains the default. The four-slot parity receipts are
+`cycle-20261203-064825.json` and `cycle-20261203-065025.json`.
+The HTTP receipts are `cycle-20261203-064945.json` and
+`cycle-20261203-065216.json`.
+
+### Sharing KV tile loads across two query rows
+
+The paired CUDA attention trial put two chronological query rows
+in the two halves of the SM121a BF16 MMA fragment. The rows shared
+the E4M3 KV tile load and kept independent causal masks, online
+softmax state, and split reductions. In seven four-request graph
+replays, attention time fell from 12.58 to 10.64 ms and the full
+verification graph fell from 107.49 to 105.64 ms. The attention
+kernel used 90 registers and 48,320 bytes of shared memory per block,
+up from 80 registers and 42,336 bytes. Both versions used zero local
+memory.
+
+The paired and control kernels produced exactly the same 8,939,520
+BF16 verification logits and 993,280 continuation logits. A second
+byte-for-byte comparison used query pairs that crossed 64-token tile
+boundaries and matched the same number of values. The native serial
+test and all 30 paired HTTP completion records matched. Four-stream
+end-to-end throughput rose from 51.61 to 52.15 tok/s and cold SSE
+gap p95 fell from 146.6 to 145.0 ms. Cold and warm decode per-stream
+medians moved from 22.11 and 16.42 to 21.42 and 15.19 tok/s.
+
+The latest signed control Nsight trace measured 105.27 ms for a
+single-stream speculative graph, including 18.36 ms for the draft
+and 86.91 ms for target verification. The four-request HTTP graph
+took 130.10 ms, including 21.00 ms for the draft and 109.03 ms
+for the target. Four-request target attention and recurrence took
+13.32 ms and 9.33 ms. The active-warp, stall, and achieved-bandwidth
+counters remain unmeasured.
+
+Raw traces and receipts are under
+`results/autoresearch-qwen38-tree-20261203/`. The control breakdown
+is in `baseline-profile/phase-summary.json`. The paired
+measurements are in `pair-attention-trial/phase-comparison.json`
+and `pair-attention-trial/paired-http-means.json`. The tile-boundary
+receipts are `cycle-20261203-064722.json` and
+`cycle-20261203-064749.json`.
+
+### Scheduling ready requests during prefill and queueing
+
+The scheduler advances one prefill chunk per loop and verifies the
+ready requests together. A prefilling slot receives no speculative
+commit. Waiting requests enter in FIFO order when a slot becomes free.
+In the four-stream trials, enabling both the scheduler change and
+paired attention raised mean end-to-end throughput from 51.71 to
+52.89 tok/s and reduced cold SSE-gap p95 from 146.1 to 142.7 ms.
+Median cold TTFT averaged 4.38 s, up from 4.34 s. The control used
+three replays and the combined trial used two.
+
+At eight clients on four full-context slots, all three trial
+configurations completed the same 24 requests and generated the
+same 1,720 tokens. Keeping speculation active for ready slots
+raised throughput from 30.11 to 58.94 tok/s. Paired attention
+brought it to 59.48 tok/s. Median warm TTFT fell from 11.79 to
+4.75 s, and cold SSE-gap p95 rose from 103.8 to 141.3 ms as
+the fallback's single-token events gave way to speculative bursts.
+Seven of the eight first-turn requests reused 8,192 prefix tokens
+in every configuration.
+
+The raw four-stream factorial results are in
+`mixed-prefill-trial/factor-comparison.json`. The eight-stream
+results are in `queued-eight-trial/comparison.json`, with receipts
+`cycle-20261203-065929.json`, `cycle-20261203-070038.json`, and
+`cycle-20261203-070120.json`.
+
+### Eight-slot capacity trial
+
+An isolated build reserved eight slots at the model's native 262,144
+positions and reported 25.19 GiB available after load. The 72-row
+verification matched 17,879,040 BF16 logits and 1,986,560 continuation
+logits. The same eight clients produced all 24 matching completions.
+End-to-end throughput reached 69.17 tok/s and warm TTFT fell to 1.03 s.
+Median per-stream cold and warm decode fell to 15.22 and 12.91 tok/s,
+and cold and warm SSE gap p95 rose to 387.8 and 582.8 ms. The signed
+server retains four slots for better streaming latency. The capacity
+trial is in `eight-slot-trial/comparison.json`. The HTTP and parity
+receipts are `cycle-20261203-071902.json` and `cycle-20261203-071945.json`.
+
+### Final prompt snapshot trial
+
+The token fixture shares 9,122 tokens between coding turns one and
+two and 9,188 between turns two and three. The signed replay reused
+8,192 tokens. A separate GPU snapshot of the target recurrent state
+and draft context at the final prompt boundary reduced warm TTFT
+from 451 to 116 ms for one client and from 594 to 245 ms for four.
+It changed two one-client completions and six four-client completions,
+so it failed the greedy parity gate. With eight clients queued on four
+slots, the trial reused 8,192 tokens and matched all 24 completions.
+The raw trial is in `warm-snapshot-trial/comparison.json` with HTTP
+receipts `cycle-20261203-073240.json` and `cycle-20261203-073322.json`.
+
 ## 2026-12-03 Shared-prefix DFlash2 verification
 
 Signed revision `5e1d90d59f9277074ad501de2d8665cbc9fd41d0` uses seven
