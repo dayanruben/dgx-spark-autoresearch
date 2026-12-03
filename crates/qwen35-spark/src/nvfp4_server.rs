@@ -29,6 +29,7 @@ use crate::tokenizer::Qwen35Tokenizer;
 /// Advertised ID for the fixed NVIDIA checkpoint.
 pub const MODEL_ID: &str = "nvidia/Qwen3.8-27B-NVFP4";
 const CHUNK: usize = QWEN38_PREFILL_CHUNK_ROWS;
+const VERIFICATION_WIDTH: usize = DRAFT_TOKENS + 1;
 const PAGES_PER_SLOT: usize = CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
 const GPU_TOP_K: i32 = 64;
 
@@ -221,6 +222,12 @@ enum SnapshotAction {
 }
 
 impl Job {
+    fn can_verify_draft(&self) -> bool {
+        self.position <= CONTEXT_LENGTH - VERIFICATION_WIDTH
+            && self.request.sampling.temperature == 0.0
+            && self.request.sampling.max_tokens.saturating_sub(self.emitted) > 1
+    }
+
     fn chunk_end(&self) -> usize {
         (self.position + CHUNK).min(self.request.prompt.len())
     }
@@ -700,9 +707,7 @@ impl Worker {
                 .all(|job| job.next.is_some())
             && ready.iter().all(|&slot| {
                 self.slots[slot].job.as_ref().is_some_and(|job| {
-                    job.request.sampling.temperature == 0.0
-                        && job.request.sampling.max_tokens.saturating_sub(job.emitted) > 1
-                        && draft.ready(slot, job.position)
+                    job.can_verify_draft() && draft.ready(slot, job.position)
                 })
             })
     }
@@ -719,7 +724,7 @@ impl Worker {
             .speculation
             .as_mut()
             .context("missing speculative workspace")?;
-        let chunks = verification_chunks(&self.prefill, indices, lengths, DRAFT_TOKENS + 1)?;
+        let chunks = verification_chunks(&self.prefill, indices, lengths, VERIFICATION_WIDTH)?;
         let scores = draft.score(&mut self.model, &chunks, anchors)?;
         let mut committed = [0; MAX_DECODE_BATCH];
         let mut produced = 0;
@@ -960,6 +965,21 @@ mod tests {
                 "first token should leave output capacity"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn greedy_verification_stays_inside_native_context() -> Result<()> {
+        let mut slot = Slot::default();
+        let mut request = request(1, CHUNK + 3);
+        request.sampling.temperature = 0.0;
+        request.sampling.max_tokens = 16;
+        slot.start(request);
+        let job = slot.job.as_mut().context("live decode job")?;
+        job.position = CONTEXT_LENGTH - VERIFICATION_WIDTH;
+        ensure!(job.can_verify_draft(), "a full verification block fits");
+        job.position += 1;
+        ensure!(!job.can_verify_draft(), "partial space requires one-token decode");
         Ok(())
     }
 
