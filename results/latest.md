@@ -1,5 +1,62 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Verifying a second DFlash2 continuation
+
+The experiment used the fixed GB10, CUDA 13.0.88, and the NVIDIA Sync
+Qwen3.8 27B NVFP4 target and BF16 DFlash2 draft. It reused the
+`d2e4a66` engine, E4M3 KV, 262,144 positions per slot, three coding
+turns, a 96-token cap, temperature zero, and seed 42. The first prompt
+had 9,122 tokens. The HTTP replay used one cold turn and two warm
+turns per stream and reused the same request and cache settings.
+
+A probe recorded the draft's predecessor-conditioned scores for all
+16 candidates per position across 65 rounds. At the recorded starting
+positions, a six-proposal alternate picked by the lowest score gap plus
+its depth added 24 matched proposals to the 152 on the primary paths.
+This was a replay of fixed starting positions. The live verifier
+scored both paths with the same target weights, gave the alternate
+private E4M3 pages, and committed the longest verified prefix.
+
+| Verification | Streams | End-to-end tok/s | Cold TTFT | Warm TTFT | Cold decode tok/s per stream | Cold SSE gap p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One path | 1 | 18.96 | 3.48 s | 0.45 s | 35.01 | 109.6 ms |
+| Alternate for one active stream | 1 | 19.48 | 3.52 s | 0.45 s | 37.97 | 115.2 ms |
+| Alternate for every active stream | 1 | 19.52 | 3.50 s | 0.45 s | 37.97 | 115.2 ms |
+| One path | 4 | 49.34 | 4.31 s | 0.76 s | 23.25 | 146.4 ms |
+| Alternate for one active stream | 4 | 49.25 | 4.34 s | 0.74 s | 22.75 | 146.6 ms |
+| Alternate for every active stream | 4 | 49.12 | 4.30 s | 1.01 s | 21.09 | 169.6 ms |
+
+The single-stream test matched native serial tokens across all three
+prompts, including the stop token. Both HTTP variants matched all 15
+control requests and completions. The number and sizes of reused prefixes
+matched. Concurrent arrival order changed which stream first populated the
+cache. The all-stream alternate increased four-stream p95 by 15.8%.
+Both variants were discarded under the latency and concurrency goals.
+The pinned vLLM run remains ahead in post-first-token throughput at
+44.20 and 34.88 tokens/s per stream. Full-context generation quality is open.
+
+Raw data and experiment sources are under
+`results/autoresearch-qwen38-branches-20261203/`. The score traces are
+`candidate-edges-turn*.json`, serial parity is in `two-path-turn*.json`,
+and HTTP receipts are `http/cycle-20261203-045352.json`,
+`http/cycle-20261203-045434.json`, and
+`http/cycle-20261203-045708.json`.
+
+### Packed verifier attention
+
+A separate experiment packed the attention launches for multiple request
+suffixes into one grid. Each query retained its page assignment and XQA
+split order. The real-weight check matched 13,409,280 BF16 logits and
+993,280 continuation logits after committing 0, 1, 6, and 9 inputs.
+The four-request verifier took 110.00 ms at the median. On HTTP, packed
+attention produced 50.03 tokens/s across four streams versus 50.05 for
+per-request launches, and cold p95 was 150.6 versus 149.3 ms. All 15 HTTP
+request and completion records matched. The timing did not justify
+keeping the experimental kernel or allocating the larger split buffers.
+The receipts are `packed-attention/cycle-20261203-050027.json`,
+`packed-attention/cycle-20261203-050148.json`, and
+`packed-attention/cycle-20261203-050229.json` in the same results directory.
+
 ## 2026-12-03 Replaying accepted Gated DeltaNet updates
 
 Signed revision `d2e4a6604be73a614483563b4b96228e179b1120` keeps recurrent
