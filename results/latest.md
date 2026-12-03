@@ -1,5 +1,83 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Projection layout and wider verification tree
+
+The Spark control was signed revision `56692f3` with six slots of
+262,144 positions, NVIDIA Qwen snapshot `dbb8f445`, DFlash2 draft
+`50307d4c`, and E4M3 target KV. Each service started on a free loopback
+port with no other GPU jobs present. Each run started with a fresh
+prefix cache and replayed three turns at 9,122 initial tokens, seed 42,
+temperature zero, and an output cap of 96 tokens per turn.
+
+Packing projection weights in the consuming CUDA lane order let each
+lane load its four words as a vector. Both opposite-order replays
+matched all 78 native request and completion records. The Nsight pair
+matched another 15. These are the means of the two uninstrumented
+replays, with single-run controls for the output-cap trial.
+
+| Trial | Clients | Control / trial aggregate tok/s | Control / trial cold decode tok/s per stream | Control / trial cold SSE-gap p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Lane-order weights | 1 | 21.75 / 21.91 | 40.21 / 40.29 | 107.55 / 107.42 ms |
+| Lane-order weights | 4 | 66.70 / 67.42 | 29.89 / 30.57 | 141.74 / 138.48 ms |
+| Lane-order weights | 8 | 90.50 / 89.12 | 24.11 / 23.38 | 158.10 / 174.27 ms |
+| Mixed output caps | 4 | 66.22 / 67.52 | 29.67 / 30.37 | 140.89 / 137.70 ms |
+| Mixed output caps | 8 | 93.30 / 91.41 | 24.42 / 23.51 | 188.40 / 162.02 ms |
+
+The lane-order graph median changed from 104.28 to 104.32 ms at one
+request and from 127.01 to 126.76 ms at four. At one request, FP8
+target projections went from 33.41 to 33.25 ms and NVFP4 target
+projections went from 45.91 to 46.09 ms. The mixed output-cap
+trial allowed a greedy request on its final allowed token to stay
+in a speculative batch serving other active suffixes. It matched
+all 36 native completions. Both runtime trials were discarded after
+their mixed throughput and latency results.
+
+An isolated CUDA planner built a 13-node tree from 715 recorded
+DFlash2 candidate score frames. Planning took 21.28 µs per CUDA
+graph operation. The CPU and GPU replays agreed for all nine
+trajectories. Compared with the current fork, the wider tree went
+from 22 to 20 rounds on the first cold coding trace and from 137
+to 118 over six held-out traces. Two policies that kept one
+fork and reused the existing nine rows left the cold trace at
+22 rounds or increased its count at the tested temperatures.
+
+The tree attention operator paired query rows over their shared
+prefix and processed divergent splits from private pages. It
+matched 798,720 gated and ungated BF16 outputs against independent
+causal paths, including a split-group crossing. The packed Gated
+DeltaNet operator matched 159,744 BF16 outputs, 20,447,232 FP32
+state values, and 798,720 BF16 convolution-history values against
+serial execution and commit. Both operator probes used synthetic
+inputs and the Spark's native layouts.
+
+| Prefix tokens | One-fork attention per layer | Tree attention per layer |
+| ---: | ---: | ---: |
+| 9,122 | 149.97 µs | 236.93 µs |
+| 9,213 | 149.96 µs | 215.14 µs |
+| 18,207 | 353.78 µs | 456.54 µs |
+| 65,533 | 1,430.64 µs | 1,436.15 µs |
+
+The tree page table took about 2.8 µs per round to build. Tree
+recurrent verification averaged 71.84 µs per layer versus 37.38 µs
+for the one-fork path. The tree planner, paired attention, private
+attention, and recurrent kernels used 40, 80, 70, and 128 registers
+per thread, respectively, with zero spills. Scaling the timed
+attention and recurrent layer deltas to the model suggests 3.0
+to 3.3 ms in additional verification work per round at the two
+coding lengths, before measuring projection, commit, and serving costs.
+Active-warp, stall, and achieved-bandwidth counters were unavailable.
+The tree still needs a real-weight full-model parity and serving replay.
+
+The raw trials are in
+`results/autoresearch-qwen38-resident-admission-20261203/`. The paired
+lane-order receipts are `cycle-20261203-132316.json`,
+`cycle-20261203-132413.json`, `cycle-20261203-132535.json`, and
+`cycle-20261203-132632.json`. The mixed output-cap receipts are
+`cycle-20261203-132002.json` and `cycle-20261203-132050.json`.
+The tree attention, recurrence, and planner receipts are
+`cycle-20261203-133339.json`, `cycle-20261203-133558.json`, and
+`cycle-20261203-133851.json`, respectively.
+
 ## 2026-12-03 Six resident slots for NVIDIA Qwen DFlash2
 
 Signed revision `56692f3` defaults to six resident DFlash2 requests, each
