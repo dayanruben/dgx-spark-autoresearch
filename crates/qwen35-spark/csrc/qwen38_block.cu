@@ -207,12 +207,19 @@ extern "C" int qwen38_gdn_ba_verify(
     void* handle, const void* weight, const __nv_bfloat16* input, __nv_bfloat16* output,
     int rows, void* stream) {
     if (rows < 1 || rows > qwen38_prefill::VERIFICATION_ROWS) return CUBLAS_STATUS_INVALID_VALUE;
-    for (int row = 0; row < rows; ++row) {
-        const int status = project_gdn_ba(handle, weight, input + row * Hidden,
-            output + row * BaWidth, 1, nullptr, 0, stream);
-        if (status != CUBLAS_STATUS_SUCCESS) return status;
-    }
-    return CUBLAS_STATUS_SUCCESS;
+    if (rows == 1) return project_gdn_ba(handle, weight, input, output, 1, nullptr, 0, stream);
+    auto blas = static_cast<cublasHandle_t>(handle);
+    const auto status = cublasSetStream(blas, static_cast<cudaStream_t>(stream));
+    if (status != CUBLAS_STATUS_SUCCESS) return static_cast<int>(status);
+    // Use the single-row reduction geometry for each input, with zero stride
+    // for the shared BA weights.
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    return static_cast<int>(cublasGemmStridedBatchedEx(
+        blas, CUBLAS_OP_T, CUBLAS_OP_N, BaWidth, 1, Hidden,
+        &alpha, weight, CUDA_R_16BF, Hidden, 0, input, CUDA_R_16BF, Hidden, Hidden,
+        &beta, output, CUDA_R_16BF, BaWidth, BaWidth, rows, CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 
 extern "C" int qwen38_gdn_ba_prefill(
