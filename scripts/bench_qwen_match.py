@@ -133,7 +133,7 @@ def main():
     parser.add_argument("--url", required=True)
     parser.add_argument("--model", default=DEFAULT_MODEL, help="model ID exposed by the endpoint")
     parser.add_argument("--label", required=True)
-    parser.add_argument("--concurrency", type=int, choices=[1, 4], required=True)
+    parser.add_argument("--concurrency", type=int, choices=[1, 4, 8], required=True)
     parser.add_argument("--max-tokens", type=int, default=96)
     parser.add_argument("--output", type=Path, required=True)
     options = parser.parse_args()

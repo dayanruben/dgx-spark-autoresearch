@@ -699,17 +699,13 @@ impl Worker {
         let Some(draft) = &self.speculation else {
             return false;
         };
-        self.queue.is_empty()
-            && self
-                .slots
-                .iter()
-                .filter_map(|slot| slot.job.as_ref())
-                .all(|job| job.next.is_some())
-            && ready.iter().all(|&slot| {
-                self.slots[slot].job.as_ref().is_some_and(|job| {
-                    job.can_verify_draft() && draft.ready(slot, job.position)
-                })
+        // Prefill advances before decode, and queued requests wait for a slot.
+        // Only ready slots enter the verifier and commit state.
+        ready.iter().all(|&slot| {
+            self.slots[slot].job.as_ref().is_some_and(|job| {
+                job.can_verify_draft() && draft.ready(slot, job.position)
             })
+        })
     }
 
     fn advance_speculative(
@@ -1008,6 +1004,19 @@ mod tests {
         json!({"state": {"arena": arena}})
     }
 
+    fn commit_tokens(slot: &mut Slot, tokens: std::ops::Range<u32>) -> Result<()> {
+        let count = tokens.len();
+        let job = slot.job.as_mut().context("live speculative job")?;
+        for token in tokens {
+            ensure!(
+                job.record_token(token),
+                "speculative block should leave output capacity"
+            );
+        }
+        job.position += count;
+        Ok(())
+    }
+
     #[test]
     fn live_slot_transitions_conform_to_scheduler() -> Result<()> {
         let mut slots = [Slot::default(), Slot::default()];
@@ -1053,6 +1062,10 @@ mod tests {
                 "new prompt reused a prefix"
             );
             trace.push(state(&slots));
+            if slot == 1 {
+                commit_tokens(&mut slots[0], 13..15)?;
+                trace.push(state(&slots));
+            }
             for _ in 0..2 {
                 prefill(&mut slots[slot])?;
                 trace.push(state(&slots));
@@ -1068,15 +1081,8 @@ mod tests {
         }
         trace.push(state(&slots));
 
-        for (slot, count) in slots.iter_mut().zip([3, 2]) {
-            let job = slot.job.as_mut().context("live packed speculative job")?;
-            for token in 14..14 + count {
-                ensure!(
-                    job.record_token(token),
-                    "packed speculative block should leave output capacity"
-                );
-            }
-            job.position += usize::try_from(count)?;
+        for (slot, tokens) in slots.iter_mut().zip([14..17, 14..16]) {
+            commit_tokens(slot, tokens)?;
         }
         trace.push(state(&slots));
 
@@ -1092,14 +1098,7 @@ mod tests {
 
         slots[1].job = None;
         trace.push(state(&slots));
-        let job = slots[0].job.as_mut().context("live speculative job")?;
-        for token in [14, 15, 16] {
-            ensure!(
-                job.record_token(token),
-                "speculative block should leave output capacity"
-            );
-        }
-        job.position += 3;
+        commit_tokens(&mut slots[0], 14..17)?;
         trace.push(state(&slots));
         ensure!(
             slots[1].start(request(1, CHUNK + 3)) == 0,

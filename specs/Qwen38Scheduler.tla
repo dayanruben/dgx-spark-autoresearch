@@ -2,6 +2,7 @@
 \* A prompt key abstracts equality of the tokens in a complete prefix.
 \* Each slot owns its KV pages and recurrent snapshot. Packed decode advances
 \* all ready slots. Speculative decode commits one prefix per ready slot.
+\* A slot still prefilling receives no speculative commit.
 \* Cancellation and completion both release the slot.
 EXTENDS Naturals, Sequences
 
@@ -80,7 +81,6 @@ PackedDecode ==
 
 Speculate(committed) ==
     /\ \E i \in 1..Slots : arena[i].stage = "decode"
-    /\ \A i \in 1..Slots : arena[i].stage # "prefill"
     /\ \A i \in 1..Slots :
         IF arena[i].stage = "decode"
         THEN /\ committed[i] > 0

@@ -282,6 +282,14 @@ __device__ __forceinline__ void mma(float (&a)[4], uint32_t q0, uint32_t q1,
                  : "r"(q0), "r"(q1), "r"(k0), "r"(k1), "r"(0u));
 }
 
+__device__ __forceinline__ void mma_queries(float (&a)[4], uint2 lo, uint2 hi,
+                                          uint32_t k0, uint32_t k1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(a[0]), "+f"(a[1]), "+f"(a[2]), "+f"(a[3])
+                 : "r"(lo.x), "r"(hi.x), "r"(lo.y), "r"(hi.y), "r"(k0), "r"(k1));
+}
+
 // Cooperative copies and matrix loads keep packed E4M3 in shared memory
 // until each fragment is needed by the BF16 tensor-core instruction.
 __device__ __forceinline__ void copy_grain(void* dst, const void* src, int bytes) {
@@ -303,7 +311,7 @@ __device__ __forceinline__ uint2 load_matrix_pair(const void* ptr, bool transpos
     return r;
 }
 
-template <int Heads, bool Split, bool Overlap>
+template <int Heads, bool Split, bool Overlap, bool Paired = false>
 __global__ void attention_tile_kernel(const BF* __restrict__ q,
                                      const BF* __restrict__ gate,
                                      const uint8_t* __restrict__ cache,
@@ -311,39 +319,51 @@ __global__ void attention_tile_kernel(const BF* __restrict__ q,
                                      const int32_t* __restrict__ lengths,
                                      BF* __restrict__ output,
                                      BF* __restrict__ debug_out,
-                                     float* __restrict__ partials) {
-    const int row = blockIdx.y;
+                                     float* __restrict__ partials, int rows) {
+    constexpr int QueryRows = Paired ? 2 : 1;
+    static_assert(!Paired || (Split && Overlap && Heads == GROUP));
+    const int first_row = blockIdx.y * QueryRows;
+    const int final_row = min(first_row + QueryRows - 1, rows - 1);
     const int first_q = blockIdx.x * Heads;
     const int kv_head = first_q / GROUP;
     const int threads = blockDim.x, t = threadIdx.x, warp = t / WARP, lane = t % WARP;
     const int group = lane / 4, p = (lane & 3) * 2;
-    const int seq = lengths[row];
+    const int seq = Paired ? max(lengths[first_row], lengths[final_row]) : lengths[first_row];
     const int chunks = (seq + TILE - 1) / TILE;
     const int nb_splits = gridDim.z;
     const int first_tile = 4 * blockIdx.z;
-    const size_t qoff = (static_cast<size_t>(row) * QH + first_q) * D;
+    const size_t qoff = (static_cast<size_t>(first_row) * QH + first_q) * D;
     const BF* q_start = q + qoff;
     const BF* gates = gate + qoff;
-    const int32_t* table = pages + static_cast<size_t>(row) * page_stride;
+    const int32_t* table = pages + static_cast<size_t>(first_row) * page_stride;
 
-    __shared__ float scores[8][TILE];
-    __shared__ BF probabilities[8][TILE];
-    __shared__ float current_max[8], hints[4][8], alpha[8], beta[8];
+    constexpr int ScoreHeads = Paired ? Heads : 8;
+    __shared__ float scores[QueryRows][ScoreHeads][TILE];
+    __shared__ BF probabilities[QueryRows][ScoreHeads][TILE];
+    __shared__ float current_max[QueryRows][8], hints[QueryRows][4][8];
+    __shared__ float alpha[QueryRows][8], beta[QueryRows][8];
     __shared__ uint32_t page_ids[Overlap ? 1 : TILE / PAGE];
     __shared__ __align__(16) uint8_t vals[TILE][D + 16], keys[TILE][D + 16];
-    __shared__ __align__(16) BF queries[8][D + 8];
+    __shared__ __align__(16) BF queries[QueryRows][8][D + 8];
     float pv[8][4]{};
-    float total = 0.f;
+    float total[QueryRows]{};
 
     constexpr int q_grains = D * sizeof(BF) / sizeof(uint4);
-    for (int g = t; g < 8 * q_grains; g += threads) {
-        const int head = g / q_grains;
-        const int dim = (g % q_grains) * (sizeof(uint4) / sizeof(BF));
-        copy_grain(queries[head] + dim, q_start + min(head, Heads - 1) * D + dim,
-                   head < Heads ? 16 : 0);
+    int query_lengths[QueryRows];
+    #pragma unroll
+    for (int i = 0; i < QueryRows; ++i) {
+        const int token = min(first_row + i, final_row);
+        query_lengths[i] = lengths[token];
+        const auto* group_query = q_start + (token - first_row) * QH * D;
+        for (int g = t; g < 8 * q_grains; g += threads) {
+            const int head = g / q_grains;
+            const int dim = (g % q_grains) * (sizeof(uint4) / sizeof(BF));
+            copy_grain(queries[i][head] + dim, group_query + min(head, Heads - 1) * D + dim,
+                       head < Heads ? 16 : 0);
+        }
+        if (t < 8) current_max[i][t] = -CUDART_INF_F;
+        if (t < 32) hints[i][t / 8][t % 8] = -CUDART_INF_F;
     }
-    if (t < 8) current_max[t] = -CUDART_INF_F;
-    if (t < 32) hints[t / 8][t % 8] = -CUDART_INF_F;
     asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
 
@@ -400,26 +420,37 @@ __global__ void attention_tile_kernel(const BF* __restrict__ q,
         }
         __syncthreads();
 
-        // Each warp computes 16 time positions for the six-query group.
+        // Each warp computes 16 time positions for one or two query rows.
         const int first_token = warp * 16;
         const int token = first_token + group;
         if (first_token < count) {
             float a[4]{}, b[4]{};
             #pragma unroll 4
             for (int d = 0; d < D; d += 16) {
-                const uint2 q_pair = load_matrix_pair(queries[lane & 7] + d + (lane & 8), false);
+                const uint2 q_pair = load_matrix_pair(queries[0][lane & 7] + d + (lane & 8), false);
                 const auto* k = keys[token] + d + p;
                 const auto* k2 = keys[token + 8] + d + p;
-                mma(a, q_pair.x, q_pair.y, bf16_pair_from_fp8(*reinterpret_cast<const uint16_t*>(k)),
-                    bf16_pair_from_fp8(*reinterpret_cast<const uint16_t*>(k + 8)));
-                mma(b, q_pair.x, q_pair.y, bf16_pair_from_fp8(*reinterpret_cast<const uint16_t*>(k2)),
-                    bf16_pair_from_fp8(*reinterpret_cast<const uint16_t*>(k2 + 8)));
+                const auto k0 = bf16_pair_from_fp8(*reinterpret_cast<const uint16_t*>(k));
+                const auto k1 = bf16_pair_from_fp8(*reinterpret_cast<const uint16_t*>(k + 8));
+                const auto k2_low = bf16_pair_from_fp8(*reinterpret_cast<const uint16_t*>(k2));
+                const auto k2_high = bf16_pair_from_fp8(*reinterpret_cast<const uint16_t*>(k2 + 8));
+                if constexpr (Paired) {
+                    const uint2 upper = load_matrix_pair(queries[1][lane & 7] + d + (lane & 8), false);
+                    mma_queries(a, q_pair, upper, k0, k1);
+                    mma_queries(b, q_pair, upper, k2_low, k2_high);
+                } else {
+                    mma(a, q_pair.x, q_pair.y, k0, k1);
+                    mma(b, q_pair.x, q_pair.y, k2_low, k2_high);
+                }
             }
             if (group < Heads) {
-                scores[group][first_token + p] = a[0] * QK_SCALE;
-                scores[group][first_token + p + 1] = a[1] * QK_SCALE;
-                scores[group][first_token + 8 + p] = b[0] * QK_SCALE;
-                scores[group][first_token + 9 + p] = b[1] * QK_SCALE;
+                #pragma unroll
+                for (int i = 0; i < QueryRows; ++i) {
+                    scores[i][group][first_token + p] = a[2 * i] * QK_SCALE;
+                    scores[i][group][first_token + p + 1] = a[2 * i + 1] * QK_SCALE;
+                    scores[i][group][first_token + 8 + p] = b[2 * i] * QK_SCALE;
+                    scores[i][group][first_token + 9 + p] = b[2 * i + 1] * QK_SCALE;
+                }
             }
         }
         __syncthreads();
@@ -432,27 +463,42 @@ __global__ void attention_tile_kernel(const BF* __restrict__ q,
         // the same rounded probabilities as the BF16 value contraction.
         const int head = t / 16, c = t % 16;
         if (head < Heads) {
-            float local_max = hints[tile % 4][head];
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int pos = c + i * 16;
-                if (pos < count) local_max = fmaxf(local_max, scores[head][pos]);
-            }
-            #pragma unroll
-            for (int dist = 8; dist; dist /= 2) local_max = fmaxf(local_max, __shfl_xor_sync(0xffffu << (t & 16), local_max, dist));
-            const float scaled_max = local_max * LOG2E;
-            if (c == 0) {
-                const float combined = fmaxf(current_max[head], local_max);
-                alpha[head] = __expf(current_max[head] - combined);
-                beta[head] = __expf(local_max - combined);
-                if (local_max != current_max[head]) hints[tile % 4][head] = combined;
-                current_max[head] = combined;
-            }
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int pos = c + i * 16;
-                probabilities[head][pos] = pos < count ?
-                    bf(exp2f(fmaf(scores[head][pos], LOG2E, -scaled_max))) : bf(0.f);
+            for (int s = 0; s < QueryRows; ++s) {
+                const int valid = Paired ? max(0, min(count, query_lengths[s] - begin)) : count;
+                if (Paired && !valid) {
+                    if (c == 0) {
+                        alpha[s][head] = 1.f;
+                        beta[s][head] = 0.f;
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) probabilities[s][head][c + i * 16] = bf(0.f);
+                    continue;
+                }
+                float local_max = hints[s][tile % 4][head];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int pos = c + i * 16;
+                    if (pos < valid) local_max = fmaxf(local_max, scores[s][head][pos]);
+                }
+                #pragma unroll
+                for (int dist = 8; dist; dist /= 2) {
+                    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffu << (t & 16), local_max, dist));
+                }
+                const float scaled_max = local_max * LOG2E;
+                if (c == 0) {
+                    const float combined = fmaxf(current_max[s][head], local_max);
+                    alpha[s][head] = __expf(current_max[s][head] - combined);
+                    beta[s][head] = __expf(local_max - combined);
+                    if (local_max != current_max[s][head]) hints[s][tile % 4][head] = combined;
+                    current_max[s][head] = combined;
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int pos = c + i * 16;
+                    probabilities[s][head][pos] = pos < valid ?
+                        bf(exp2f(fmaf(scores[s][head][pos], LOG2E, -scaled_max))) : bf(0.f);
+                }
             }
         }
         if constexpr (Overlap) {
@@ -464,23 +510,41 @@ __global__ void attention_tile_kernel(const BF* __restrict__ q,
         }
         __syncthreads();
 
-        const float rescale = group < Heads ? alpha[group] : 0.f;
-        const float probability_scale = group < Heads ? beta[group] : 1.f;
-        const uint32_t sbf = __bfloat16_as_ushort(bf(probability_scale));
-        const uint32_t scale_pair = sbf | (sbf << 16);
+        float rescale[QueryRows], probability_scale[QueryRows];
+        uint32_t scale_pair[QueryRows];
         float denominator[4]{};
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            pv[i][0] *= rescale;
-            pv[i][1] *= rescale;
+        for (int s = 0; s < QueryRows; ++s) {
+            rescale[s] = group < Heads ? alpha[s][group] : 0.f;
+            probability_scale[s] = group < Heads ? beta[s][group] : 1.f;
+            const uint32_t rounded = __bfloat16_as_ushort(bf(probability_scale[s]));
+            scale_pair[s] = rounded | (rounded << 16);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                pv[i][2 * s] *= rescale[s];
+                pv[i][2 * s + 1] *= rescale[s];
+            }
         }
         for (int k = 0; k < count; k += 16) {
-            uint32_t a0 = group < Heads ? pair(probabilities[group] + k + p) : 0;
-            uint32_t a1 = group < Heads ? pair(probabilities[group] + k + p + 8) : 0;
-            mma(denominator, a0, a1, 0x3f803f80u, 0x3f803f80u);
-            if (probability_scale != 1.f) {
-                asm("mul.bf16x2 %0, %0, %2; mul.bf16x2 %1, %1, %2;"
-                    : "+r"(a0), "+r"(a1) : "r"(scale_pair));
+            uint2 probs[QueryRows]{};
+            #pragma unroll
+            for (int s = 0; s < QueryRows; ++s) {
+                if (group < Heads) {
+                    const auto* probabilities_for_head = probabilities[s][group] + k + p;
+                    probs[s] = make_uint2(pair(probabilities_for_head), pair(probabilities_for_head + 8));
+                }
+            }
+            if constexpr (Paired) {
+                mma_queries(denominator, probs[0], probs[1], 0x3f803f80u, 0x3f803f80u);
+            } else {
+                mma(denominator, probs[0].x, probs[0].y, 0x3f803f80u, 0x3f803f80u);
+            }
+            #pragma unroll
+            for (int s = 0; s < QueryRows; ++s) {
+                if (probability_scale[s] != 1.f) {
+                    asm("mul.bf16x2 %0, %0, %2; mul.bf16x2 %1, %1, %2;"
+                        : "+r"(probs[s].x), "+r"(probs[s].y) : "r"(scale_pair[s]));
+                }
             }
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -490,43 +554,56 @@ __global__ void attention_tile_kernel(const BF* __restrict__ q,
                 const auto e1 = bf16_pair_from_fp8(static_cast<uint16_t>(__byte_perm(v.y, 0, 0x4420)));
                 const auto o0 = bf16_pair_from_fp8(static_cast<uint16_t>(__byte_perm(v.x, 0, 0x4431)));
                 const auto o1 = bf16_pair_from_fp8(static_cast<uint16_t>(__byte_perm(v.y, 0, 0x4431)));
-                mma(pv[2 * i], a0, a1, e0, e1);
-                mma(pv[2 * i + 1], a0, a1, o0, o1);
+                if constexpr (Paired) {
+                    mma_queries(pv[2 * i], probs[0], probs[1], e0, e1);
+                    mma_queries(pv[2 * i + 1], probs[0], probs[1], o0, o1);
+                } else {
+                    mma(pv[2 * i], probs[0].x, probs[0].y, e0, e1);
+                    mma(pv[2 * i + 1], probs[0].x, probs[0].y, o0, o1);
+                }
             }
         }
         // Within a quad, the reference uses the row sum from lane zero.
-        const float tile_sum = __shfl_sync(0xffffffffu, denominator[0], 0, 4);
-        total = total * rescale + tile_sum * probability_scale;
+        #pragma unroll
+        for (int s = 0; s < QueryRows; ++s) {
+            const float tile_sum = __shfl_sync(0xffffffffu, denominator[2 * s], 0, 4);
+            total[s] = total[s] * rescale[s] + tile_sum * probability_scale[s];
+        }
         __syncthreads();
         tile = next;
     }
     if (group < Heads) {
-        const float sum = total;
         const int qhead = first_q + group;
-        float* dst = partials;
-        if constexpr (Split) {
-            dst += ((static_cast<size_t>(row) * QH + qhead) * nb_splits + blockIdx.z) * (D + 2);
-            if (warp == 0 && p == 0) {
-                dst[D] = current_max[group];
-                dst[D + 1] = sum;
-            }
-        }
-        const float inv = sum > 0.f ? __frcp_rn(sum) : 0.f;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int d = warp * 64 + (i / 2) * 16 + 2 * p + (i % 2);
+        for (int s = 0; s < QueryRows; ++s) {
+            const int row = first_row + s;
+            if (row > final_row) continue;
+            const float sum = total[s];
+            float* dst = partials;
             if constexpr (Split) {
-                dst[d] = as_float(bf(pv[i][0] * inv));
-                dst[d + 2] = as_float(bf(pv[i][1] * inv));
-            } else {
-                const BF y0 = bf(pv[i][0] * inv), y1 = bf(pv[i][1] * inv);
-                const int j = group * D + d;
-                if (debug_out) {
-                    debug_out[qoff + j] = y0;
-                    debug_out[qoff + j + 2] = y1;
+                dst += ((static_cast<size_t>(row) * QH + qhead) * nb_splits + blockIdx.z) * (D + 2);
+                if (warp == 0 && p == 0) {
+                    dst[D] = current_max[s][group];
+                    dst[D + 1] = sum;
                 }
-                output[qoff + j] = __hmul(y0, gates[j]);
-                output[qoff + j + 2] = __hmul(y1, gates[j + 2]);
+            }
+            const float inv = sum > 0.f ? __frcp_rn(sum) : 0.f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = warp * 64 + (i / 2) * 16 + 2 * p + (i % 2);
+                if constexpr (Split) {
+                    dst[d] = as_float(bf(pv[i][2 * s] * inv));
+                    dst[d + 2] = as_float(bf(pv[i][2 * s + 1] * inv));
+                } else {
+                    const BF y0 = bf(pv[i][0] * inv), y1 = bf(pv[i][1] * inv);
+                    const int j = group * D + d;
+                    if (debug_out) {
+                        debug_out[qoff + j] = y0;
+                        debug_out[qoff + j + 2] = y1;
+                    }
+                    output[qoff + j] = __hmul(y0, gates[j]);
+                    output[qoff + j + 2] = __hmul(y1, gates[j + 2]);
+                }
             }
         }
     }
@@ -913,25 +990,31 @@ extern "C" int qwen38_paged_attention(const void* q, const void* gate, const voi
     const bool overlap = sequences * context <= L2_BYTES / (KVH * 2 * D);
     if (splits > 1) {
         const dim3 grid(KVH, rows, splits);
-        if (overlap) {
+        if (overlap && page_stride == 0 && rows > 1) {
+            // Chronological rows with stride zero use the same page table.
+            // The paired kernel applies each row's own causal length.
+            attention_tile_kernel<GROUP, true, true, true>
+                <<<dim3(KVH, (rows + 1) / 2, splits), THREADS, 0, st>>>(
+                    qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
+        } else if (overlap) {
             attention_tile_kernel<GROUP, true, true><<<grid, THREADS, 0, st>>>(
-                qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials);
+                qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
         } else {
             attention_tile_kernel<GROUP, true, false><<<grid, THREADS, 0, st>>>(
-                qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials);
+                qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
         }
         const int err = cudaGetLastError();
         if (err != cudaSuccess) return err;
         join_splits<<<rows * QH, D, 0, st>>>(partials, splits, gg, oo, dbg);
     } else if (sequences == 1 && context <= 128) {
         attention_tile_kernel<1, false, true><<<dim3(QH, rows), THREADS, 0, st>>>(
-            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials);
+            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
     } else if (overlap) {
         attention_tile_kernel<GROUP, false, true><<<dim3(KVH, rows), THREADS, 0, st>>>(
-            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials);
+            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
     } else {
         attention_tile_kernel<GROUP, false, false><<<dim3(KVH, rows), THREADS, 0, st>>>(
-            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials);
+            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
     }
     return cudaGetLastError();
 }
