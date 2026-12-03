@@ -1,7 +1,12 @@
+#include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <limits.h>
 
 #include "qwen38_prefill_gemm.cuh"
 
@@ -174,6 +179,22 @@ extern "C" int qwen38_blas_create(void** out) {
 
 extern "C" void qwen38_blas_destroy(void* handle) {
     cublasDestroy(static_cast<cublasHandle_t>(handle));
+}
+
+static bool loaded_library(const void* symbol, const char* filename) {
+    Dl_info info{};
+    char path[PATH_MAX];
+    if (dladdr(symbol, &info) == 0 || !info.dli_fname || !realpath(info.dli_fname, path)) {
+        return false;
+    }
+    const char* basename = std::strrchr(path, '/');
+    return basename && std::strcmp(basename + 1, filename) == 0;
+}
+
+extern "C" bool qwen38_blas_supports_prompt_checkpoints() {
+    // The prompt BA reduction classes were measured with these runtime builds.
+    return loaded_library(reinterpret_cast<const void*>(&cublasGetProperty), "libcublas.so.13.1.1.3")
+        && loaded_library(reinterpret_cast<const void*>(&cublasLtGetVersion), "libcublasLt.so.13.1.1.3");
 }
 
 static int project_gdn_ba(

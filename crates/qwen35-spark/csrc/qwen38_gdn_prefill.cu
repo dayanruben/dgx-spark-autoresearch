@@ -337,12 +337,13 @@ __device__ __forceinline__ void store_transposed(BF* base, int token, int row, i
                     "r"(bf2(vals.x,vals.y)), "r"(bf2(vals.z,vals.w)) : "memory");
 }
 
-template<bool TrimTail>
+template<bool TrimTail, bool Capture = false>
 __global__ __launch_bounds__(Threads)
 void chunk_prefill(const BF* __restrict__ query, const BF* __restrict__ key,
                    const BF* __restrict__ value, const float* __restrict__ alpha,
                    const float* __restrict__ beta,
-                   const float* start_state, float* end_state, BF* __restrict__ output, int m) {
+                   const float* start_state, float* end_state, BF* __restrict__ output, int m,
+                   float* saved_state, int capture_rows) {
     extern __shared__ __align__(16) uint8_t storage[];
     auto& s = *reinterpret_cast<Shared*>(storage);
     auto* alternate_q = reinterpret_cast<BF*>(storage + sizeof(Shared));
@@ -384,6 +385,15 @@ void chunk_prefill(const BF* __restrict__ query, const BF* __restrict__ key,
     // One block retains a value head's FP32 state across 64-token tiles.
     // Preload the next Q/K while computing on the current buffers.
     stage(0,s.q,s.k,true,true);
+
+    const auto store_state = [&](float* destination) {
+#pragma unroll
+        for (int x = 0; x < HeadWidth / 8; ++x) {
+            float* s0 = destination + state_row + x * 8 + col;
+            *reinterpret_cast<float2*>(s0) = {state[x].x, state[x].y};
+            *reinterpret_cast<float2*>(s0 + 8 * HeadWidth) = {state[x].z, state[x].w};
+        }
+    };
     for (int base = 0; base < m; base += TileRows) {
         const int valid = TrimTail ? min(m - base, TileRows) : TileRows;
         const bool alternate = (base / TileRows) & 1;
@@ -491,14 +501,12 @@ void chunk_prefill(const BF* __restrict__ query, const BF* __restrict__ key,
             for (int i = 0; i < HeadWidth/8; i+=2) mma_pair(state[i],state[i+1],a,load_b_pair<HeadWidth,true>(ktile,j*16,i*8,lane));
         }
         __syncthreads();
+        if constexpr (Capture) {
+            if (base + valid == capture_rows) store_state(saved_state);
+        }
         if (base+TileRows<m) stage(base+TileRows,nullptr,nullptr,false,true);
     }
-#pragma unroll
-    for (int x = 0; x < HeadWidth/8; ++x) {
-        float* s0 = end_state + state_row + x * 8 + col;
-        *reinterpret_cast<float2*>(s0)={state[x].x,state[x].y};
-        *reinterpret_cast<float2*>(s0+8*HeadWidth)={state[x].z,state[x].w};
-    }
+    store_state(end_state);
 }
 
 
@@ -510,7 +518,13 @@ static_assert(SharedBytes <= 99 * 1024);
 extern "C" int qwen38_configure_gdn_prefill() {
     auto code = cudaFuncSetAttribute(chunk_prefill<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SharedBytes);
     if (code != cudaSuccess) return code;
-    return cudaFuncSetAttribute(chunk_prefill<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SharedBytes);
+    code = cudaFuncSetAttribute(chunk_prefill<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SharedBytes);
+    if (code != cudaSuccess) return code;
+    code = cudaFuncSetAttribute(chunk_prefill<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                SharedBytes);
+    if (code != cudaSuccess) return code;
+    return cudaFuncSetAttribute(chunk_prefill<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                SharedBytes);
 }
 
 extern "C" int qwen38_gdn_prefill_chunk(
@@ -520,10 +534,33 @@ extern "C" int qwen38_gdn_prefill_chunk(
     auto s = static_cast<cudaStream_t>(stream);
     if (rows % TileRows == 0) {
         chunk_prefill<false><<<VHeads, Threads, SharedBytes, s>>>(
-            q, k, v, alpha, beta, initial_state, final_state, output, rows);
+            q, k, v, alpha, beta, initial_state, final_state, output, rows, nullptr, 0);
     } else {
         chunk_prefill<true><<<VHeads, Threads, SharedBytes, s>>>(
-            q, k, v, alpha, beta, initial_state, final_state, output, rows);
+            q, k, v, alpha, beta, initial_state, final_state, output, rows, nullptr, 0);
+    }
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_gdn_prefill_checkpoint(
+    const BF* q, const BF* k, const BF* v, const float* alpha, const float* beta,
+    const float* initial_state, float* final_state, BF* output, int rows,
+    float* checkpoint, int capture_rows, void* stream) {
+    if (!checkpoint && capture_rows == 0) {
+        return qwen38_gdn_prefill_chunk(q, k, v, alpha, beta, initial_state, final_state, output,
+                                       rows, stream);
+    }
+    if (rows < 1 || rows > qwen38_prefill::MAX_ROWS || !checkpoint ||
+        capture_rows < TileRows || capture_rows > rows || capture_rows % TileRows != 0) {
+        return cudaErrorInvalidValue;
+    }
+    auto s = static_cast<cudaStream_t>(stream);
+    if (rows % TileRows == 0) {
+        chunk_prefill<false, true><<<VHeads, Threads, SharedBytes, s>>>(
+            q, k, v, alpha, beta, initial_state, final_state, output, rows, checkpoint, capture_rows);
+    } else {
+        chunk_prefill<true, true><<<VHeads, Threads, SharedBytes, s>>>(
+            q, k, v, alpha, beta, initial_state, final_state, output, rows, checkpoint, capture_rows);
     }
     return cudaGetLastError();
 }

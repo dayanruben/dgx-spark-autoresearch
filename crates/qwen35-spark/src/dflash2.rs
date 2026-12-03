@@ -660,6 +660,8 @@ pub struct DFlash2Context {
 }
 
 impl DFlash2Context {
+    pub(crate) const BYTES: usize = LAYERS * RING * 2 * KV_WIDTH;
+
     pub(crate) const fn position(&self) -> usize {
         self.next
     }
@@ -676,6 +678,22 @@ impl DFlash2Context {
         }
         self.start = source.start;
         self.next = source.next;
+        Ok(())
+    }
+
+    pub(crate) fn copy_prefix_from(
+        &mut self,
+        source: &Self,
+        end: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(
+            (source.start.max(source.next.saturating_sub(RING - WINDOW))..=source.next)
+                .contains(&end),
+            "DFlash2 snapshot is outside the retained window"
+        );
+        self.copy_from(source, stream)?;
+        self.next = end;
         Ok(())
     }
 
@@ -806,7 +824,7 @@ impl DFlash2Draft {
     /// # Errors
     /// Returns an error if the cache cannot be allocated within device headroom.
     pub fn context(&self) -> Result<DFlash2Context> {
-        require_memory(LAYERS * RING * 2 * KV_WIDTH)?;
+        require_memory(DFlash2Context::BYTES)?;
         let layers = (0..LAYERS)
             .map(|_| Q35Buf::alloc(RING * 2 * KV_WIDTH))
             .collect::<Result<_>>()?;

@@ -68,6 +68,11 @@ pub struct Qwen38Decode {
 #[derive(Debug)]
 pub(crate) struct Qwen38PrefixState(Vec<GdnState>);
 
+pub(crate) struct PrefillCheckpoint<'a> {
+    pub(crate) state: &'a mut Qwen38PrefixState,
+    pub(crate) rows: usize,
+}
+
 /// Buffers reused across all prompt chunks on the decoder's stream.
 #[derive(Debug)]
 pub struct Qwen38PromptScratch {
@@ -238,7 +243,7 @@ impl Qwen38Decode {
         scratch: &mut Qwen38PromptScratch,
         output: PromptOutput,
     ) -> Result<()> {
-        self.prefill_chunk(chunk, scratch, output, None)
+        self.prefill_chunk(chunk, scratch, output, None, None)
     }
 
     /// Prefill a prompt chunk and collect the auxiliary features used by the draft.
@@ -251,16 +256,16 @@ impl Qwen38Decode {
         output: PromptOutput,
         features: &mut DFlash2Features,
     ) -> Result<()> {
-        features.require_rows(chunk.rows())?;
-        self.prefill_chunk(chunk, scratch, output, Some(features))
+        self.prefill_chunk(chunk, scratch, output, Some(features), None)
     }
 
-    fn prefill_chunk(
+    pub(crate) fn prefill_chunk(
         &mut self,
         chunk: &AttentionChunk<'_>,
         scratch: &mut Qwen38PromptScratch,
         output: PromptOutput,
         mut features: Option<&mut DFlash2Features>,
+        checkpoint: Option<PrefillCheckpoint<'_>>,
     ) -> Result<()> {
         chunk.validate_arena(self.rows, self.pages, self.positions)?;
         let rows = chunk.rows();
@@ -273,13 +278,25 @@ impl Qwen38Decode {
             rows,
             slot: chunk.slot(),
         };
+        if let Some(features) = features.as_ref() {
+            features.require_rows(rows)?;
+        }
+        let (mut checkpoints, checkpoint_rows) = if let Some(checkpoint) = checkpoint {
+            (Some(checkpoint.state.0.iter_mut()), checkpoint.rows)
+        } else {
+            (None, 0)
+        };
         for (index, layer) in self.layers.iter_mut().enumerate() {
             match layer {
-                Layer::Recurrent(block, state) => block.prefill(
+                Layer::Recurrent(block, state) => block.prefill_with_checkpoint(
                     &mut scratch.activations,
                     state,
                     &mut scratch.recurrent,
-                    step,
+                    (step, chunk.reference_rows()),
+                    checkpoints
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .map(|state| (state, checkpoint_rows)),
                     stream,
                 )?,
                 Layer::Attention(block, cache) => block.prefill(
@@ -415,7 +432,7 @@ impl Qwen38Decode {
     }
 
     pub(crate) fn prefix_state(&self) -> Result<Qwen38PrefixState> {
-        let required = (RECURRENT_LAYERS * GdnState::bytes(self.rows)) + RUNTIME_HEADROOM_BYTES;
+        let required = self.prefix_state_bytes() + RUNTIME_HEADROOM_BYTES;
         let (available, _) =
             read_proc_meminfo_bytes().context("read GB10 unified memory from /proc/meminfo")?;
         ensure!(available >= u64::try_from(required)?, "insufficient memory for Qwen prefix state");
@@ -423,6 +440,26 @@ impl Qwen38Decode {
             .map(|_| GdnState::alloc(self.rows, RECURRENT_LAYERS, &self.stream))
             .collect::<Result<_>>()?;
         Ok(Qwen38PrefixState(states))
+    }
+
+    pub(crate) fn prompt_checkpoint_state(
+        &self,
+        draft_bytes: usize,
+    ) -> Result<Option<Qwen38PrefixState>> {
+        if !crate::block::BlasHandle::supports_prompt_checkpoints() {
+            return Ok(None);
+        }
+        let required = self.prefix_state_bytes() + draft_bytes + RUNTIME_HEADROOM_BYTES;
+        let (available, _) =
+            read_proc_meminfo_bytes().context("read GB10 unified memory from /proc/meminfo")?;
+        if available < u64::try_from(required)? {
+            return Ok(None);
+        }
+        self.prefix_state().map(Some)
+    }
+
+    fn prefix_state_bytes(&self) -> usize {
+        RECURRENT_LAYERS * GdnState::bytes(self.rows)
     }
 
     pub(crate) fn save_prefix(&self, row: usize, prefix: &mut Qwen38PrefixState) -> Result<()> {

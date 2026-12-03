@@ -62,6 +62,7 @@ unsafe extern "C" {
     ) -> i32;
     fn qwen38_blas_create(out: *mut *mut c_void) -> i32;
     fn qwen38_blas_destroy(handle: *mut c_void);
+    fn qwen38_blas_supports_prompt_checkpoints() -> bool;
     fn qwen38_gdn_ba(
         handle: *mut c_void,
         weights: *const u16,
@@ -134,6 +135,11 @@ impl BlasHandle {
 
     pub(crate) fn raw(&self) -> *mut c_void {
         self.0.as_ptr()
+    }
+
+    pub(crate) fn supports_prompt_checkpoints() -> bool {
+        // SAFETY: This queries the loaded libraries and does not require a handle.
+        unsafe { qwen38_blas_supports_prompt_checkpoints() }
     }
 }
 
@@ -617,7 +623,26 @@ impl GdnBlock {
         chunk: PrefillChunk,
         stream: &Q35Stream,
     ) -> Result<()> {
-        let PrefillChunk { rows, slot } = chunk;
+        self.prefill_with_checkpoint(
+            activations,
+            state,
+            scratch,
+            (chunk, chunk.rows),
+            None,
+            stream,
+        )
+    }
+
+    pub(crate) fn prefill_with_checkpoint(
+        &self,
+        activations: &mut DecodeActivations,
+        state: &mut GdnState,
+        scratch: &mut GdnPrefillBlockScratch,
+        shape: (PrefillChunk, usize),
+        checkpoint: Option<(&mut GdnState, usize)>,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let (PrefillChunk { rows, slot }, ba_rows) = shape;
         ensure!(
             slot < state.capacity(),
             "invalid recurrent prompt state slot {slot}"
@@ -625,10 +650,22 @@ impl GdnBlock {
         let shape = BlockRows::Standard(rows);
         self.projections
             .prepare(activations, &mut scratch.input.projections, shape, stream)?;
+        ensure!(
+            (rows..=scratch.input.projections.rows).contains(&ba_rows),
+            "invalid reference BA projection shape"
+        );
+        if ba_rows > rows {
+            // Keep the cuBLAS reduction geometry of the full prompt chunk.
+            scratch.input.projections.normed.zero_range(
+                rows * HIDDEN_SIZE,
+                (ba_rows - rows) * HIDDEN_SIZE,
+                stream,
+            )?;
+        }
         self.project_ba(
             &mut scratch.input,
             Some(&mut scratch.blas_workspace),
-            shape,
+            BlockRows::Standard(ba_rows),
             stream,
         )?;
         let input = GdnPrefillInput {
@@ -637,8 +674,13 @@ impl GdnBlock {
             rows,
             slot,
         };
-        self.recurrent
-            .prefill(&input, state, &mut scratch.gdn, stream)?;
+        self.recurrent.prefill_with_checkpoint(
+            &input,
+            state,
+            &mut scratch.gdn,
+            checkpoint,
+            stream,
+        )?;
         self.projections.finish(
             scratch.gdn.output(),
             activations,

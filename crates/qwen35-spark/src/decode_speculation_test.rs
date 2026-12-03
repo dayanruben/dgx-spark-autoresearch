@@ -62,7 +62,7 @@ fn prime(
 ) -> Result<u32> {
     model.reset_row(0)?;
     if let Some(lane) = draft.as_mut() {
-        lane.restore(0, 0, model.stream())?;
+        lane.reset(0)?;
     }
     for (i, ids) in tokens.chunks(QWEN38_PREFILL_CHUNK_ROWS).enumerate() {
         let start = i * QWEN38_PREFILL_CHUNK_ROWS;
@@ -74,7 +74,7 @@ fn prime(
             PromptOutput::CacheOnly
         };
         if let Some(lane) = draft.as_mut() {
-            lane.prefill(model, &chunk, prompt, output)?;
+            lane.prefill(model, &chunk, prompt, output, None)?;
         } else {
             model.prefill(&chunk, prompt, output)?;
         }

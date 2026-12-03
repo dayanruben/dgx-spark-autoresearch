@@ -1,6 +1,6 @@
 //! Stateful BF16 and FP32 Gated `DeltaNet` for NVIDIA Qwen3.8.
 
-use std::ops::Range;
+use std::{ops::Range, ptr::null_mut};
 
 use anyhow::{Result, ensure};
 use ds_config::{hw, qwen35};
@@ -23,6 +23,7 @@ const STATE_ELEMENTS: usize = qwen35::SSM_INNER_SIZE * qwen35::SSM_STATE_SIZE;
 // Matches the 16-byte aligned RecurrentUpdate in qwen38_gdn.cu.
 const UPDATE_ELEMENTS: usize = qwen35::SSM_TIME_STEP_RANK * (2 * qwen35::SSM_STATE_SIZE + 4);
 const MAX_ROWS: usize = 16;
+pub(crate) const PREFILL_TILE_ROWS: usize = 64;
 
 unsafe extern "C" {
     fn qwen38_configure_gdn_prefill() -> i32;
@@ -41,7 +42,7 @@ unsafe extern "C" {
         rows: i32,
         stream: Qwen35Stream,
     ) -> i32;
-    fn qwen38_gdn_prefill_chunk(
+    fn qwen38_gdn_prefill_checkpoint(
         q: *const u16,
         k: *const u16,
         v: *const u16,
@@ -51,6 +52,8 @@ unsafe extern "C" {
         final_state: *mut f32,
         output: *mut u16,
         rows: i32,
+        checkpoint: *mut f32,
+        capture_rows: i32,
         stream: Qwen35Stream,
     ) -> i32;
     fn qwen38_gdn_prefill_finish(
@@ -370,6 +373,17 @@ impl GdnLayer {
         scratch: &mut GdnPrefillScratch,
         stream: &Q35Stream,
     ) -> Result<()> {
+        self.prefill_with_checkpoint(input, state, scratch, None, stream)
+    }
+
+    pub(crate) fn prefill_with_checkpoint(
+        &self,
+        input: &GdnPrefillInput<'_>,
+        state: &mut GdnState,
+        scratch: &mut GdnPrefillScratch,
+        checkpoint: Option<(&mut GdnState, usize)>,
+        stream: &Q35Stream,
+    ) -> Result<()> {
         let rows = input.rows;
         ensure!(
             (1..=scratch.rows).contains(&rows) && input.slot < state.rows,
@@ -413,10 +427,35 @@ impl GdnLayer {
             code,
             "prepare NVIDIA Qwen Gated DeltaNet prompt activations",
         )?;
+        let (captured, capture_rows) = if let Some((saved, capture_rows)) = checkpoint {
+            const HISTORY_ROWS: usize = qwen35::SSM_CONV_KERNEL - 1;
+            ensure!(
+                input.slot < saved.rows
+                    && (PREFILL_TILE_ROWS..=input.rows).contains(&capture_rows)
+                    && capture_rows.is_multiple_of(PREFILL_TILE_ROWS),
+                "invalid Gated DeltaNet prompt checkpoint"
+            );
+            for (dst, src) in (capture_rows - HISTORY_ROWS..capture_rows).enumerate() {
+                saved.history.copy_range_from_device(
+                    input.slot * HISTORY_ELEMENTS + dst * CONV_WIDTH,
+                    input.qkvz,
+                    src * QKVZ_WIDTH,
+                    CONV_WIDTH,
+                    stream,
+                )?;
+            }
+            let captured = saved
+                .recurrent
+                .as_mut_ptr()
+                .wrapping_add(input.slot * STATE_ELEMENTS);
+            (captured, i32::try_from(capture_rows)?)
+        } else {
+            (null_mut(), 0)
+        };
         // SAFETY: Each block reads and updates its own head. The initial and final
-        // state can share that allocation, since all of its reads precede any store.
+        // state share storage, and the optional checkpoint is a separate checked slot.
         let code = unsafe {
-            qwen38_gdn_prefill_chunk(
+            qwen38_gdn_prefill_checkpoint(
                 scratch.q.as_ptr(),
                 scratch.k.as_ptr(),
                 scratch.v.as_ptr(),
@@ -426,6 +465,8 @@ impl GdnLayer {
                 recurrent,
                 scratch.output.as_mut_ptr(),
                 rows,
+                captured,
+                capture_rows,
                 stream.raw(),
             )
         };

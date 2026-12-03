@@ -11,24 +11,28 @@ use anyhow::{Context, Result, ensure};
 use ds_config::qwen35::{CONTEXT_LENGTH, VOCAB_SIZE};
 
 use crate::QWEN38_PREFILL_CHUNK_ROWS;
-use crate::attention::{AttentionBatch, AttentionChunk, AttentionRow, PAGE_TOKENS};
+use crate::attention::{
+    AttentionBatch, AttentionChunk, AttentionRow, PAGE_TOKENS, same_prefill_partition,
+};
 use crate::cuda::{Q35Buf, Q35Graph, Q35Stream, check_cuda, ffi};
 use crate::decode::{
-    DraftPrefix, PromptOutput, Qwen38Decode, Qwen38PrefixState, Qwen38PromptScratch,
-    Qwen38Speculation,
+    DraftPrefix, PrefillCheckpoint, PromptOutput, Qwen38Decode, Qwen38PrefixState,
+    Qwen38PromptScratch, Qwen38Speculation,
 };
 use crate::dflash2::DRAFT_TOKENS;
 use crate::engine::{
     EngineEvent, EngineMetrics, FinishReason, MAX_DECODE_BATCH, RequestTimings, SamplingParams,
     build_top_kp_from_topk, sample_from_dist,
 };
-use crate::gdn::GdnSlotMap;
+use crate::gdn::{GdnSlotMap, PREFILL_TILE_ROWS};
 use crate::server::{self, GenerationEvents, ServerConfig, ServingConfig, ServingEngine};
 use crate::tokenizer::Qwen35Tokenizer;
 
 /// Advertised ID for the fixed NVIDIA checkpoint.
 pub const MODEL_ID: &str = "nvidia/Qwen3.8-27B-NVFP4";
 const CHUNK: usize = QWEN38_PREFILL_CHUNK_ROWS;
+// Keep the packed projection path and the 32-thread RMS reduction of a full tile.
+const MIN_CHECKPOINT_SUFFIX: usize = 17;
 const VERIFICATION_WIDTH: usize = DRAFT_TOKENS + 1;
 const PAGES_PER_SLOT: usize = CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
 const GPU_TOP_K: i32 = 64;
@@ -229,12 +233,12 @@ impl Job {
     }
 
     fn chunk_end(&self) -> usize {
-        (self.position + CHUNK).min(self.request.prompt.len())
+        ((self.position / CHUNK + 1) * CHUNK).min(self.request.prompt.len())
     }
 
     fn snapshot_action(&self, end: usize) -> SnapshotAction {
         let remaining = self.request.prompt.len() - end;
-        if (1..=CHUNK).contains(&remaining) {
+        if end.is_multiple_of(PAGE_TOKENS) && (1..=CHUNK).contains(&remaining) {
             SnapshotAction::Replace
         } else {
             SnapshotAction::Keep
@@ -293,15 +297,74 @@ impl Job {
     }
 }
 
+// Reduction classes measured on the fixed GB10 with the pinned cuBLAS build.
+fn ba_reduction_class(rows: usize) -> Option<u8> {
+    Some(match rows {
+        64..=114 => 0,
+        115..=160 => 1,
+        161..=320 => 2,
+        321..=352 => 3,
+        353..=424 => 4,
+        425..=457 | 555..=896 => 5,
+        458..=554 => 6,
+        897..=1696 => 7,
+        1697..=2048 => 8,
+        _ => return None,
+    })
+}
+
+pub(crate) fn can_resume_prompt_checkpoint(
+    checkpoint: usize,
+    previous_end: usize,
+    next_prompt_end: usize,
+) -> bool {
+    if previous_end == 0
+        || checkpoint > previous_end
+        || !checkpoint.is_multiple_of(PREFILL_TILE_ROWS)
+    {
+        return false;
+    }
+    let start = (previous_end - 1) / CHUNK * CHUNK;
+    let next_end = next_prompt_end.min(start + CHUNK);
+    if checkpoint <= start || next_end.saturating_sub(checkpoint) < MIN_CHECKPOINT_SUFFIX {
+        return false;
+    }
+    ba_reduction_class(previous_end - start).is_some_and(|class| {
+        ba_reduction_class(next_end - start) == Some(class)
+            && same_prefill_partition(start, previous_end, next_end)
+    })
+}
+
+#[derive(Default)]
+struct PromptCheckpoint {
+    tokens: Vec<u32>,
+    shape_end: usize,
+}
+
+impl PromptCheckpoint {
+    fn record(&mut self, tokens: &[u32], shape_end: usize) {
+        self.tokens.clear();
+        self.tokens.extend_from_slice(tokens);
+        self.shape_end = shape_end;
+    }
+}
+
 #[derive(Default)]
 struct Slot {
     prefix: Vec<u32>,
+    checkpoint: PromptCheckpoint,
     job: Option<Job>,
 }
 
 impl Slot {
     fn reusable(&self, prompt: &[u32]) -> usize {
-        if self.prefix.len() < prompt.len() && prompt.starts_with(&self.prefix) {
+        let checkpoint = self.checkpoint.tokens.len();
+        if checkpoint > self.prefix.len()
+            && prompt.starts_with(&self.checkpoint.tokens)
+            && can_resume_prompt_checkpoint(checkpoint, self.checkpoint.shape_end, prompt.len())
+        {
+            checkpoint
+        } else if self.prefix.len() < prompt.len() && prompt.starts_with(&self.prefix) {
             self.prefix.len()
         } else {
             0
@@ -310,6 +373,9 @@ impl Slot {
 
     fn start(&mut self, request: Request) -> usize {
         let cached = self.reusable(&request.prompt);
+        if cached != self.checkpoint.tokens.len() {
+            self.checkpoint.record(&[], 0);
+        }
         if cached == 0 {
             self.prefix.clear();
         }
@@ -348,22 +414,32 @@ impl Slot {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PrefixState {
+    Live,
+    Coarse,
+    Checkpoint,
+}
+
 #[derive(Clone, Copy)]
 struct PrefixImport {
     slot: usize,
     end: usize,
-    saved: bool,
+    state: PrefixState,
 }
 
 fn best_import(slots: &[Slot], index: usize) -> Option<PrefixImport> {
     let job = slots[index].job.as_ref()?;
+    if !job.position.is_multiple_of(PAGE_TOKENS) {
+        return None;
+    }
     let mut best = None;
     let mut longest = job.position;
     for (slot, source) in slots.iter().enumerate() {
         if slot == index {
             continue;
         }
-        let mut consider = |candidate: &[u32], saved| {
+        let mut consider = |candidate: &[u32], state| {
             if candidate.len() > longest
                 && candidate.len() < job.request.prompt.len()
                 && job.request.prompt.starts_with(candidate)
@@ -372,17 +448,25 @@ fn best_import(slots: &[Slot], index: usize) -> Option<PrefixImport> {
                 best = Some(PrefixImport {
                     slot,
                     end: longest,
-                    saved,
+                    state,
                 });
             }
         };
-        consider(&source.prefix, true);
+        consider(&source.prefix, PrefixState::Coarse);
+        let candidate = &source.checkpoint.tokens;
+        let length = job.request.prompt.len();
+        if source.checkpoint.shape_end == length
+            && job.position == length.saturating_sub(1) / CHUNK * CHUNK
+            && can_resume_prompt_checkpoint(candidate.len(), length, length)
+        {
+            consider(candidate, PrefixState::Checkpoint);
+        }
         if let Some(active) = &source.job
             && active.next.is_none()
             && active.position < active.request.prompt.len()
             && active.position.is_multiple_of(CHUNK)
         {
-            consider(&active.request.prompt[..active.position], false);
+            consider(&active.request.prompt[..active.position], PrefixState::Live);
         }
     }
     best
@@ -402,6 +486,7 @@ struct Worker {
     prefill: AttentionBatch,
     scratch: Qwen38PromptScratch,
     snapshots: Qwen38PrefixState,
+    prompt_snapshots: Option<Qwen38PrefixState>,
     slots: Vec<Slot>,
     pages: Vec<Vec<usize>>,
     arena_pages: usize,
@@ -430,10 +515,19 @@ impl Worker {
         let scratch = model.prompt_scratch(CHUNK)?;
         let snapshots = model.prefix_state()?;
         let sampler = Sampler::new(count)?;
-        let speculation = match mode {
+        let mut speculation = match mode {
             DecodeMode::Packed => None,
             DecodeMode::Speculative => Some(Qwen38Speculation::load(&model, count)?),
         };
+        let draft_bytes = speculation
+            .as_ref()
+            .map_or(0, Qwen38Speculation::prompt_checkpoint_bytes);
+        let prompt_snapshots = model.prompt_checkpoint_state(draft_bytes)?;
+        if prompt_snapshots.is_some()
+            && let Some(draft) = &mut speculation
+        {
+            draft.enable_prompt_checkpoints()?;
+        }
         model.stream().sync()?;
         Ok(Self {
             graphs: HashMap::new(),
@@ -442,6 +536,7 @@ impl Worker {
             prefill,
             scratch,
             snapshots,
+            prompt_snapshots,
             slots: (0..count).map(|_| Slot::default()).collect(),
             pages,
             arena_pages,
@@ -502,13 +597,31 @@ impl Worker {
                 continue;
             }
             let position = self.slots[slot].start(request);
+            let prompt_snapshot =
+                position != 0 && self.slots[slot].checkpoint.tokens.len() == position;
             if position == 0 {
                 self.model.reset_row(slot)?;
             } else {
-                self.model.restore_prefix(slot, &self.snapshots)?;
+                let state = if prompt_snapshot {
+                    self.prompt_snapshots
+                        .as_ref()
+                        .context("prompt checkpoint cache is disabled")?
+                } else {
+                    &self.snapshots
+                };
+                self.model.restore_prefix(slot, state)?;
             }
             if let Some(draft) = &mut self.speculation {
-                draft.restore(slot, position, self.model.stream())?;
+                if position == 0 {
+                    draft.reset(slot)?;
+                } else {
+                    let prefix = if prompt_snapshot {
+                        DraftPrefix::Checkpoint(slot)
+                    } else {
+                        DraftPrefix::Saved(slot)
+                    };
+                    draft.import(prefix, slot, position, self.model.stream())?;
+                }
             }
             metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -530,14 +643,36 @@ impl Worker {
         };
         self.next_prefill = (index + 1) % count;
         if let Some(import) = best_import(&self.slots, index) {
-            return self.import_prefix(index, import);
+            self.import_prefix(index, import)?;
+            if import.state != PrefixState::Checkpoint {
+                return Ok(());
+            }
         }
+        let shared_checkpoint = self
+            .prompt_snapshots
+            .as_ref()
+            .and_then(|_| self.shared_prompt_boundary(index));
         let slot = &mut self.slots[index];
         let job = slot.job.as_mut().context("selected prefill job")?;
         let prompt = &job.request.prompt;
         let begin = job.position;
         let end = job.chunk_end();
+        let aligned_end = shared_checkpoint.unwrap_or(end / PREFILL_TILE_ROWS * PREFILL_TILE_ROWS);
         let final_chunk = end == prompt.len();
+        let checkpoint = self
+            .prompt_snapshots
+            .as_mut()
+            .filter(|_| {
+                final_chunk
+                    && aligned_end > begin
+                    && aligned_end >= CHUNK
+                    && !aligned_end.is_multiple_of(CHUNK)
+            })
+            .map(|state| PrefillCheckpoint {
+                state,
+                rows: aligned_end - begin,
+            });
+        let local_snapshot = checkpoint.is_some();
         let snapshot = job.snapshot_action(end);
         let output = if final_chunk {
             PromptOutput::LastTokenLogits
@@ -546,79 +681,143 @@ impl Worker {
         };
         self.model
             .set_prompt_tokens(&mut self.scratch, &prompt[begin..end])?;
-        let chunk = AttentionChunk::new(&self.prefill, index, begin, end - begin)?;
+        let mut chunk = AttentionChunk::new(&self.prefill, index, begin, end - begin)?;
+        if !begin.is_multiple_of(CHUNK) {
+            chunk = chunk.use_unsplit_prompt_shape(begin / CHUNK * CHUNK, end)?;
+        }
         if let Some(draft) = &mut self.speculation {
-            draft.prefill(&mut self.model, &chunk, &mut self.scratch, output)?;
+            draft.prefill(
+                &mut self.model,
+                &chunk,
+                &mut self.scratch,
+                output,
+                checkpoint,
+            )?;
         } else {
-            self.model.prefill(&chunk, &mut self.scratch, output)?;
+            self.model
+                .prefill_chunk(&chunk, &mut self.scratch, output, None, checkpoint)?;
+        }
+        if local_snapshot {
+            slot.checkpoint.record(&prompt[..aligned_end], end);
         }
         if final_chunk {
-            let [token, ..] = self.sampler.sample(
-                self.scratch.logits(),
-                std::iter::once(job.sample_parameters()),
-                self.model.stream(),
-            )?;
-            let job = slot.commit_chunk(end, SnapshotAction::Keep)?;
-            job.prompt_ms = milliseconds(job.started);
-            let prompt_n = end - job.cached;
+            return self.finish_prefill(index, end, metrics);
+        }
+        // Save only the last completed chunk before scoring the prompt. Its
+        // KV pages stay in this slot and the recurrent state can be restored
+        // after decoding a different continuation.
+        if matches!(snapshot, SnapshotAction::Replace) {
+            slot.prefix.clear();
+            self.model.save_prefix(index, &mut self.snapshots)?;
+            if let Some(draft) = &mut self.speculation {
+                draft.save(index, self.model.stream())?;
+            }
+        }
+        self.model.stream().sync()?;
+        slot.commit_chunk(end, snapshot)?;
+        Ok(())
+    }
+
+    fn finish_prefill(&mut self, index: usize, end: usize, metrics: &EngineMetrics) -> Result<()> {
+        let slot = &mut self.slots[index];
+        let job = slot.job.as_ref().context("selected prefill job")?;
+        let [token, ..] = self.sampler.sample(
+            self.scratch.logits(),
+            std::iter::once(job.sample_parameters()),
+            self.model.stream(),
+        )?;
+        let job = slot.commit_chunk(end, SnapshotAction::Keep)?;
+        job.prompt_ms = milliseconds(job.started);
+        let prompt_n = end - job.cached;
+        metrics
+            .prompt_tokens_total
+            .fetch_add(u64::try_from(prompt_n)?, Ordering::Relaxed);
+        metrics
+            .prefix_cache_queries_total
+            .fetch_add(u64::try_from(end)?, Ordering::Relaxed);
+        if job.cached != 0 {
             metrics
-                .prompt_tokens_total
-                .fetch_add(u64::try_from(prompt_n)?, Ordering::Relaxed);
+                .cached_tokens_total
+                .fetch_add(u64::try_from(job.cached)?, Ordering::Relaxed);
             metrics
-                .prefix_cache_queries_total
-                .fetch_add(u64::try_from(end)?, Ordering::Relaxed);
-            if job.cached != 0 {
-                metrics
-                    .cached_tokens_total
-                    .fetch_add(u64::try_from(job.cached)?, Ordering::Relaxed);
-                metrics
-                    .prefix_cache_hits_total
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            let live = job.send(EngineEvent::PrefillDone {
-                prompt_n,
-                cache_n: job.cached,
-                prompt_ms: job.prompt_ms,
-            });
-            job.decode_started = Some(Instant::now());
-            if !live || !job.accept(token, &self.tokenizer, metrics) {
-                slot.job = None;
-            }
-        } else {
-            // Save only the last completed chunk before scoring the prompt. Its
-            // KV pages stay in this slot and the recurrent state can be restored
-            // after decoding a different continuation.
-            if matches!(snapshot, SnapshotAction::Replace) {
-                slot.prefix.clear();
-                self.model.save_prefix(index, &mut self.snapshots)?;
-                if let Some(draft) = &mut self.speculation {
-                    draft.save(index, self.model.stream())?;
-                }
-            }
-            self.model.stream().sync()?;
-            slot.commit_chunk(end, snapshot)?;
+                .prefix_cache_hits_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let live = job.send(EngineEvent::PrefillDone {
+            prompt_n,
+            cache_n: job.cached,
+            prompt_ms: job.prompt_ms,
+        });
+        job.decode_started = Some(Instant::now());
+        if !live || !job.accept(token, &self.tokenizer, metrics) {
+            slot.job = None;
         }
         Ok(())
+    }
+
+    fn shared_prompt_boundary(&self, index: usize) -> Option<usize> {
+        let job = self.slots[index].job.as_ref()?;
+        let prompt = &job.request.prompt;
+        let end = job.chunk_end();
+        if end != prompt.len() {
+            return None;
+        }
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(other, slot)| {
+                let sibling = slot.job.as_ref()?;
+                let other_prompt = &sibling.request.prompt;
+                if index == other || sibling.next.is_some() || prompt.len() != other_prompt.len() {
+                    return None;
+                }
+                let shared = prompt
+                    .iter()
+                    .zip(other_prompt)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let checkpoint = shared.min(end.saturating_sub(MIN_CHECKPOINT_SUFFIX))
+                    / PREFILL_TILE_ROWS
+                    * PREFILL_TILE_ROWS;
+                (checkpoint > job.position && checkpoint >= CHUNK).then_some(checkpoint)
+            })
+            .max()
     }
 
     fn import_prefix(&mut self, index: usize, import: PrefixImport) -> Result<()> {
         let slot = &mut self.slots[index];
         let job = slot.job.as_ref().context("prefix destination job")?;
-        let snapshot = job.snapshot_action(import.end);
-        self.model.copy_prompt_prefix(
-            import.slot,
-            index,
-            job.position..import.end,
-            import.saved.then_some(&self.snapshots),
-        )?;
+        let state = match import.state {
+            PrefixState::Live => None,
+            PrefixState::Coarse => Some(&self.snapshots),
+            PrefixState::Checkpoint => Some(
+                self.prompt_snapshots
+                    .as_ref()
+                    .context("prompt checkpoint cache is disabled")?,
+            ),
+        };
+        self.model
+            .copy_prompt_prefix(import.slot, index, job.position..import.end, state)?;
         if let Some(draft) = &mut self.speculation {
-            let prefix = if import.saved {
-                DraftPrefix::Saved(import.slot)
-            } else {
-                DraftPrefix::Live(import.slot)
+            let prefix = match import.state {
+                PrefixState::Live => DraftPrefix::Live(import.slot),
+                PrefixState::Coarse => DraftPrefix::Saved(import.slot),
+                PrefixState::Checkpoint => DraftPrefix::Checkpoint(import.slot),
             };
             draft.import(prefix, index, import.end, self.model.stream())?;
         }
+        if import.state == PrefixState::Checkpoint {
+            let checkpoints = self
+                .prompt_snapshots
+                .as_mut()
+                .context("prompt checkpoint cache is disabled")?;
+            self.model.save_prefix(index, checkpoints)?;
+            self.model.stream().sync()?;
+            slot.checkpoint
+                .record(&job.request.prompt[..import.end], job.request.prompt.len());
+            return slot.commit_import(import.end, SnapshotAction::Keep);
+        }
+        let snapshot = job.snapshot_action(import.end);
         if matches!(snapshot, SnapshotAction::Replace) {
             self.model.save_prefix(index, &mut self.snapshots)?;
             if let Some(draft) = &mut self.speculation {
@@ -980,11 +1179,24 @@ mod tests {
     }
 
     fn state(slots: &[Slot]) -> Value {
+        state_with_resumes(slots, &[None, None])
+    }
+
+    fn checkpoint_state(checkpoint: &PromptCheckpoint) -> Value {
+        json!({
+            "pos": checkpoint.tokens.len(),
+            "key": checkpoint.tokens.first().copied().unwrap_or(0),
+            "shape": checkpoint.shape_end,
+        })
+    }
+
+    fn state_with_resumes(slots: &[Slot], resumes: &[Option<&Value>]) -> Value {
         let arena: Vec<_> = slots
             .iter()
-            .map(|slot| {
+            .zip(resumes)
+            .map(|(slot, resumed)| {
                 let saved_key = slot.prefix.first().copied().unwrap_or(0);
-                match &slot.job {
+                let mut state = match &slot.job {
                     Some(job) => json!({
                         "stage": if job.next.is_some() { "decode" } else { "prefill" },
                         "key": job.request.prompt[0],
@@ -998,7 +1210,13 @@ mod tests {
                         "stage": "idle", "key": 0, "pos": 0, "len": 0,
                         "saved": slot.prefix.len(), "savedKey": saved_key, "restoredKey": 0,
                     }),
-                }
+                };
+                state["checkpoint"] = checkpoint_state(&slot.checkpoint);
+                state["resumed"] = resumed.map_or_else(
+                    || checkpoint_state(&PromptCheckpoint::default()),
+                    Value::clone,
+                );
+                state
             })
             .collect();
         json!({"state": {"arena": arena}})
@@ -1018,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn live_slot_transitions_conform_to_scheduler() -> Result<()> {
+    fn everystate_conform_qwen38_slot_transitions() -> Result<()> {
         let mut slots = [Slot::default(), Slot::default()];
         let mut trace = vec![state(&slots)];
         ensure!(
@@ -1046,7 +1264,7 @@ mod tests {
         trace.push(state(&slots));
         let import = best_import(&slots, 1).context("live shared prefix")?;
         ensure!(
-            (import.slot, import.end, import.saved) == (0, CHUNK, false),
+            (import.slot, import.end, import.state) == (0, CHUNK, PrefixState::Live),
             "expected the source's completed live chunk"
         );
         slots[1].commit_import(import.end, SnapshotAction::Replace)?;
@@ -1105,10 +1323,55 @@ mod tests {
             "retained a foreign prefix"
         );
         trace.push(state(&slots));
-        check_conformance(&trace)
+        check_conformance("slots", &trace)
     }
 
-    fn check_conformance(trace: &[Value]) -> Result<()> {
+    #[test]
+    fn everystate_conform_qwen38_checkpoint_transitions() -> Result<()> {
+        const BEFORE: usize = CHUNK + 930;
+        const AFTER: usize = CHUNK + 996;
+        const CHECKPOINT: usize = CHUNK + 896;
+        let mut slots = [Slot::default(), Slot::default()];
+        let mut trace = vec![state(&slots)];
+        ensure!(slots[0].start(request(1, BEFORE)) == 0);
+        trace.push(state(&slots));
+        prefill(&mut slots[0])?;
+        trace.push(state(&slots));
+        prefill(&mut slots[0])?;
+        slots[0].checkpoint.record(&vec![1; CHECKPOINT], BEFORE);
+        trace.push(state(&slots));
+
+        let mut foreign = request(1, BEFORE);
+        foreign.prompt[CHECKPOINT - 1] = 2;
+        ensure!(slots[0].reusable(&foreign.prompt) == CHUNK);
+        ensure!(slots[1].start(request(1, BEFORE)) == 0);
+        trace.push(state(&slots));
+        let coarse = best_import(&slots, 1).context("missing coarse restore")?;
+        ensure!(coarse.state == PrefixState::Coarse && coarse.end == CHUNK);
+        slots[1].commit_import(coarse.end, SnapshotAction::Replace)?;
+        trace.push(state(&slots));
+        let fine = best_import(&slots, 1).context("missing same-shape checkpoint")?;
+        ensure!(fine.state == PrefixState::Checkpoint && fine.end == CHECKPOINT);
+        let resume = checkpoint_state(&slots[0].checkpoint);
+        slots[1].checkpoint.record(&vec![1; CHECKPOINT], BEFORE);
+        slots[1].commit_import(fine.end, SnapshotAction::Keep)?;
+        let reused = [None, Some(&resume)];
+        trace.push(state_with_resumes(&slots, &reused));
+        prefill(&mut slots[1])?;
+        trace.push(state_with_resumes(&slots, &reused));
+        slots[1].job = None;
+        trace.push(state(&slots));
+
+        ensure!(slots[1].start(request(1, AFTER)) == CHECKPOINT);
+        trace.push(state_with_resumes(&slots, &reused));
+        slots[0].job = None;
+        trace.push(state_with_resumes(&slots, &reused));
+        ensure!(slots[0].start(request(1, CHUNK + 1760)) == CHUNK);
+        trace.push(state_with_resumes(&slots, &reused));
+        check_conformance("checkpoints", &trace)
+    }
+
+    fn check_conformance(name: &str, trace: &[Value]) -> Result<()> {
         if Command::new("everystate")
             .arg("--version")
             .output()
@@ -1116,8 +1379,8 @@ mod tests {
         {
             return Ok(());
         }
-        let file =
-            std::env::temp_dir().join(format!("qwen38-scheduler-{}.jsonl", std::process::id()));
+        let file = std::env::temp_dir()
+            .join(format!("qwen38-scheduler-{name}-{}.jsonl", std::process::id()));
         let mut writer = std::fs::File::create(&file)?;
         for step in trace {
             writeln!(writer, "{step}")?;

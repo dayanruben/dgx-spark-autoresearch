@@ -414,6 +414,7 @@ pub struct AttentionChunk<'batch> {
     slot: usize,
     prefix: usize,
     rows: usize,
+    reference_rows: usize,
     chunk: usize,
     splits: usize,
 }
@@ -450,9 +451,27 @@ impl<'batch> AttentionChunk<'batch> {
             slot,
             prefix,
             rows,
+            reference_rows: rows,
             chunk,
             splits,
         })
+    }
+
+    pub(crate) fn use_unsplit_prompt_shape(mut self, start: usize, end: usize) -> Result<Self> {
+        ensure!(
+            start <= self.prefix
+                && self.prefix + self.rows <= end
+                && end - start <= QWEN38_PREFILL_CHUNK_ROWS
+                && end <= self.batch.context,
+            "invalid attention reference partition"
+        );
+        self.reference_rows = end - start;
+        (self.chunk, self.splits) = prefill_partition(self.reference_rows, end);
+        Ok(self)
+    }
+
+    pub(crate) const fn reference_rows(&self) -> usize {
+        self.reference_rows
     }
 
     /// Number of new tokens in the chunk.
@@ -646,6 +665,12 @@ struct AttentionQuery {
     sequences: usize,
     context: usize,
     pipeline_context: usize,
+}
+
+pub(crate) fn same_prefill_partition(start: usize, previous: usize, next: usize) -> bool {
+    let previous = prefill_partition(previous - start, previous);
+    let next = prefill_partition(next - start, next);
+    (previous.1 == 1 && next.1 == 1) || previous == next
 }
 
 fn prefill_partition(rows: usize, end: usize) -> (usize, usize) {

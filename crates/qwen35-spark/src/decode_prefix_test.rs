@@ -7,6 +7,7 @@ use serde_json::json;
 
 use super::*;
 use crate::attention::AttentionRow;
+use crate::nvfp4_server::can_resume_prompt_checkpoint;
 
 const PREFIX: usize = 8192;
 
@@ -55,6 +56,15 @@ fn check_reference(got: &[u16], path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+fn read_prompt_logits(
+    model: &Qwen38Decode,
+    scratch: &Qwen38PromptScratch,
+    output: &mut [u16],
+) -> Result<()> {
+    scratch.logits().copy_to_host(output, model.stream())?;
+    model.stream().sync()
 }
 
 fn decode_step(
@@ -159,6 +169,140 @@ fn copied_prefix_matches_evaluated_prefix_at_fixed_batch_shape() -> Result<()> {
     Ok(())
 }
 
+const CHECKPOINT_CASES: &[(usize, &[[usize; 3]])] = &[
+    (
+        2_048,
+        &[
+            [65, 129, 64],
+            [129, 129, 64],
+            [930, 996, 896],
+            [897, 897, 832],
+        ],
+    ),
+    (
+        8_192,
+        &[
+            [930, 930, 896],
+            [930, 996, 896],
+            [996, 1064, 960],
+            [128, 128, 64],
+            [129, 193, 128],
+            [767, 833, 704],
+            [895, 961, 832],
+            [1984, 2048, 1920],
+        ],
+    ),
+    (12_288, &[[65, 129, 64], [930, 996, 896], [1023, 1023, 960]]),
+    (
+        32_768,
+        &[[255, 321, 192], [930, 996, 896], [1535, 1535, 1472]],
+    ),
+];
+
+#[test]
+#[ignore = "requires an idle GB10 with the pinned cuBLAS build and NVIDIA checkpoint"]
+fn prompt_checkpoint_preserves_full_logits_with_a_different_suffix() -> Result<()> {
+    std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
+    let stride = CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
+    let first: Vec<_> = (1..=stride).collect();
+    let second: Vec<_> = (stride + 1..=2 * stride).collect();
+    let capacity = 2 * stride + 1;
+    let mut model = Qwen38Decode::load(2, capacity, CONTEXT_LENGTH)?;
+    let rows = [first.as_slice(), second.as_slice()].map(|pages| AttentionRow {
+        pages,
+        shared_prefix_pages: 0,
+        length: 1,
+    });
+    let batch = AttentionBatch::upload(&rows, capacity, CONTEXT_LENGTH, model.stream())?;
+    let mut scratch = model.prompt_scratch(QWEN38_PREFILL_CHUNK_ROWS)?;
+    let mut coarse = model.prefix_state()?;
+    let mut checkpoint = model
+        .prompt_checkpoint_state(0)?
+        .context("expected pinned cuBLAS")?;
+    let tokens: Vec<_> = (0..34_816_u32).map(|i| 256 + (i * 71 % 8191)).collect();
+    let mut expected = vec![0; VOCAB_SIZE];
+    let mut actual = vec![0; VOCAB_SIZE];
+    let mut reused = 0;
+    let mut fell_back = 0;
+    for &(start, cases) in CHECKPOINT_CASES {
+        model.reset_row(0)?;
+        for begin in (0..start).step_by(QWEN38_PREFILL_CHUNK_ROWS) {
+            prompt_chunk(
+                &mut model,
+                &mut scratch,
+                &batch,
+                0,
+                begin,
+                &tokens[begin..begin + QWEN38_PREFILL_CHUNK_ROWS],
+                PromptOutput::CacheOnly,
+            )?;
+        }
+        model.copy_prompt_prefix(0, 1, 0..start, None)?;
+        for slot in 0..2 {
+            model.save_prefix(slot, &mut coarse)?;
+        }
+        for &[before, after, saved_rows] in cases {
+            let end = start + after;
+            let saved_end = start + saved_rows;
+            model.restore_prefix(0, &coarse)?;
+            prompt_chunk(
+                &mut model,
+                &mut scratch,
+                &batch,
+                0,
+                start,
+                &tokens[start..end],
+                PromptOutput::LastTokenLogits,
+            )?;
+            read_prompt_logits(&model, &scratch, &mut expected)?;
+
+            let mut old = tokens[start..start + before].to_vec();
+            old[saved_rows..].fill(47);
+            model.restore_prefix(0, &coarse)?;
+            model.set_prompt_tokens(&mut scratch, &old)?;
+            let chunk = AttentionChunk::new(&batch, 0, start, before)?;
+            model.prefill_chunk(
+                &chunk,
+                &mut scratch,
+                PromptOutput::CacheOnly,
+                None,
+                Some(PrefillCheckpoint {
+                    state: &mut checkpoint,
+                    rows: saved_rows,
+                }),
+            )?;
+
+            let begin = if can_resume_prompt_checkpoint(saved_end, start + before, end) {
+                reused += 1;
+                model.copy_prompt_prefix(0, 1, start..saved_end, Some(&checkpoint))?;
+                saved_end
+            } else {
+                fell_back += 1;
+                model.restore_prefix(1, &coarse)?;
+                start
+            };
+            model.set_prompt_tokens(&mut scratch, &tokens[begin..end])?;
+            let chunk = AttentionChunk::new(&batch, 1, begin, end - begin)?
+                .use_unsplit_prompt_shape(start, end)?;
+            model.prefill(&chunk, &mut scratch, PromptOutput::LastTokenLogits)?;
+            read_prompt_logits(&model, &scratch, &mut actual)?;
+            ensure!(
+                actual == expected,
+                "checkpoint changed logits at {start}+{before}->{after}"
+            );
+        }
+    }
+    ensure!(
+        reused >= 8 && fell_back >= 4,
+        "expected checkpoint and coarse restores"
+    );
+    eprintln!(
+        "Matched {} BF16 logits across {reused} checkpoint and {fell_back} coarse restores",
+        (reused + fell_back) * VOCAB_SIZE
+    );
+    Ok(())
+}
+
 fn load_reference() -> Result<(PathBuf, Reference)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     std::env::set_current_dir(root)?;
@@ -212,8 +356,7 @@ fn prepare_copies(
             &case.tokens[PREFIX..],
             PromptOutput::LastTokenLogits,
         )?;
-        scratch.logits().copy_to_host(&mut single, model.stream())?;
-        model.stream().sync()?;
+        read_prompt_logits(model, &scratch, &mut single)?;
         check_reference(&single, &path.join(&case.logits))?;
     }
 

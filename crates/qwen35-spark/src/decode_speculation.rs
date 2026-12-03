@@ -9,7 +9,7 @@ use super::{
 use crate::{
     QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     cuda::{Q35Graph, check_cuda, ffi},
-    decode::{PromptOutput, Qwen38PromptScratch},
+    decode::{PrefillCheckpoint, PromptOutput, Qwen38PromptScratch},
     dflash2::{DFlash2Context, DFlash2Draft, DFlashForkOutput, DRAFT_TOKENS},
     engine::MAX_DECODE_BATCH,
 };
@@ -37,6 +37,7 @@ fn slot_mask(layout: &VerificationLayout<'_>) -> u16 {
 pub(crate) enum DraftPrefix {
     Live(usize),
     Saved(usize),
+    Checkpoint(usize),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -56,6 +57,7 @@ pub(crate) struct Qwen38Speculation {
     draft: DFlash2Draft,
     live: Vec<DFlash2Context>,
     saved: Vec<DFlash2Context>,
+    saved_prompt: Vec<DFlash2Context>,
     features: DFlash2Features,
     scratch: Qwen38VerificationScratch,
     anchors: Q35Buf<u32>,
@@ -81,6 +83,7 @@ impl Qwen38Speculation {
             graphs: HashMap::new(),
             live: contexts()?,
             saved: contexts()?,
+            saved_prompt: Vec::new(),
             draft,
             features: DFlash2Features::alloc(QWEN38_PREFILL_CHUNK_ROWS)?,
             scratch: model.verification_scratch(WIDTH * slots)?,
@@ -92,21 +95,19 @@ impl Qwen38Speculation {
         })
     }
 
-    pub(crate) fn restore(
-        &mut self,
-        slot: usize,
-        position: usize,
-        stream: &Q35Stream,
-    ) -> Result<()> {
-        if position == 0 {
-            self.live[slot].reset(0)
-        } else {
-            ensure!(
-                self.saved[slot].position() == position,
-                "draft prefix position differs"
-            );
-            self.live[slot].copy_from(&self.saved[slot], stream)
-        }
+    pub(crate) fn prompt_checkpoint_bytes(&self) -> usize {
+        self.live.len() * DFlash2Context::BYTES
+    }
+
+    pub(crate) fn enable_prompt_checkpoints(&mut self) -> Result<()> {
+        self.saved_prompt = (0..self.live.len())
+            .map(|_| self.draft.context())
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
+
+    pub(crate) fn reset(&mut self, slot: usize) -> Result<()> {
+        self.live[slot].reset(0)
     }
 
     pub(crate) fn save(&mut self, slot: usize, stream: &Q35Stream) -> Result<()> {
@@ -128,6 +129,16 @@ impl Qwen38Speculation {
                 );
                 self.live[dst].copy_from(&self.saved[src], stream)
             }
+            DraftPrefix::Checkpoint(src) => {
+                let source = self.saved_prompt.get(src)
+                    .context("draft checkpoint cache is disabled")?;
+                ensure!(source.position() == position, "draft checkpoint position differs");
+                self.live[dst].copy_from(source, stream)?;
+                if src != dst {
+                    self.saved_prompt[dst].copy_from(&self.live[dst], stream)?;
+                }
+                Ok(())
+            }
             DraftPrefix::Live(src) => {
                 let [source, target] = self.live.get_disjoint_mut([src, dst])?;
                 ensure!(
@@ -145,15 +156,19 @@ impl Qwen38Speculation {
         chunk: &AttentionChunk<'_>,
         scratch: &mut Qwen38PromptScratch,
         output: PromptOutput,
+        checkpoint: Option<PrefillCheckpoint<'_>>,
     ) -> Result<()> {
-        model.prefill_with_draft_features(chunk, scratch, output, &mut self.features)?;
-        self.append(
-            model,
-            chunk.slot(),
-            chunk.prefix(),
-            0..chunk.rows(),
-            chunk.rows(),
-        )
+        let slot = chunk.slot();
+        let snapshot_end = checkpoint.as_ref().map(|entry| chunk.prefix() + entry.rows);
+        model.prefill_chunk(chunk, scratch, output, Some(&mut self.features), checkpoint)?;
+        self.append(model, slot, chunk.prefix(), 0..chunk.rows(), chunk.rows())?;
+        if let Some(end) = snapshot_end {
+            self.saved_prompt
+                .get_mut(slot)
+                .context("draft checkpoint cache is disabled")?
+                .copy_prefix_from(&self.live[slot], end, model.stream())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn refresh(
