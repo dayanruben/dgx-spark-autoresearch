@@ -7,7 +7,7 @@ use crate::{
     attention::{PAGE_TOKENS, VerificationLayout},
     dflash2::DFlash2Features,
     engine::MAX_DECODE_BATCH,
-    gdn::GdnVerification,
+    gdn::{GdnCommitPath, GdnVerification},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -368,41 +368,45 @@ impl Qwen38Decode {
                 && spans.len() == accepted.len()
                 && shared.len() >= accepted.len()
         );
-        for (index, (span, &count)) in spans.iter().zip(accepted).enumerate() {
-            let ancestor = shared[index];
-            ensure!(
-                count == 0
-                    || if ancestor == 0 {
-                        count <= span.rows
-                    } else {
-                        ancestor < span.rows
-                            && count > ancestor
-                            && count - ancestor <= layout.fork_rows
-                    },
-                "invalid forked verification acceptance"
-            );
-        }
+        let mut paths = [GdnCommitPath::default(); MAX_DECODE_BATCH];
+        let mut active = 0;
         for (index, (span, &count)) in spans.iter().zip(accepted).enumerate() {
             if count == 0 {
                 continue;
             }
             let ancestor = shared[index];
-            if ancestor == 0 {
-                self.commit_verified_state(
-                    span.slot,
-                    span.offset..span.offset + count,
-                    0..0,
-                    updates,
-                )?;
+            ensure!(
+                if ancestor == 0 {
+                    count <= span.rows
+                } else {
+                    ancestor < span.rows && count > ancestor && count - ancestor <= layout.fork_rows
+                },
+                "invalid forked verification acceptance"
+            );
+            let (primary, fork) = if ancestor == 0 {
+                (span.offset..span.offset + count, 0..0)
             } else {
-                let branch = count - ancestor;
                 let start = span.offset + span.rows;
-                self.commit_verified_state(
-                    span.slot,
+                (
                     span.offset..span.offset + ancestor,
-                    start..start + branch,
-                    updates,
-                )?;
+                    start..start + (count - ancestor),
+                )
+            };
+            paths[active] = GdnCommitPath::new(span.slot, primary, fork)?;
+            active += 1;
+        }
+        if active == 0 {
+            return Ok(());
+        }
+        let states = self.layers.iter_mut().filter_map(|layer| match layer {
+            Layer::Recurrent(_, state) => Some(state),
+            Layer::Attention(..) => None,
+        });
+        GdnVerification::commit_batch(states.zip(updates), &paths[..active], &self.stream)?;
+        for (index, &count) in accepted.iter().enumerate() {
+            let ancestor = shared[index];
+            if count != 0 && ancestor != 0 {
+                let branch = count - ancestor;
                 for layer in &mut self.layers {
                     if let Layer::Attention(_, cache) = layer {
                         cache.commit_fork(layout, index, ancestor, branch, &self.stream)?;

@@ -2,7 +2,7 @@
 
 use std::{ops::Range, ptr::null_mut};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ds_config::{hw, qwen35};
 
 use crate::{
@@ -23,6 +23,8 @@ const STATE_ELEMENTS: usize = qwen35::SSM_INNER_SIZE * qwen35::SSM_STATE_SIZE;
 // Matches the 16-byte aligned RecurrentUpdate in qwen38_gdn.cu.
 const UPDATE_ELEMENTS: usize = qwen35::SSM_TIME_STEP_RANK * (2 * qwen35::SSM_STATE_SIZE + 4);
 const MAX_ROWS: usize = 16;
+const COMMIT_LAYERS: usize =
+    qwen35::NUM_TRUNK_LAYERS - qwen35::NUM_TRUNK_LAYERS / qwen35::FULL_ATTENTION_INTERVAL;
 pub(crate) const PREFILL_TILE_ROWS: usize = 64;
 
 unsafe extern "C" {
@@ -106,6 +108,12 @@ unsafe extern "C" {
         accepted: i32,
         shared: i32,
         gap: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_gdn_commit_batch(
+        layers: *const GdnCommitLayer,
+        paths: *const GdnCommitPath,
+        requests: i32,
         stream: Qwen35Stream,
     ) -> i32;
 }
@@ -668,6 +676,56 @@ pub(crate) struct GdnVerificationRows<'a> {
     pub(crate) fork: Option<GdnFork<'a>>,
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(crate) struct GdnCommitPath {
+    slot: i32,
+    first: i32,
+    last: i32,
+    accepted: i32,
+    shared: i32,
+    gap: i32,
+}
+
+impl GdnCommitPath {
+    pub(crate) fn new(slot: usize, primary: Range<usize>, fork: Range<usize>) -> Result<Self> {
+        let accepted = primary.len().saturating_add(fork.len());
+        ensure!(
+            (1..=MAX_ROWS).contains(&accepted)
+                && !primary.is_empty()
+                && (fork.is_empty() || fork.start >= primary.end),
+            "invalid Gated DeltaNet verified prefix"
+        );
+        let (last, gap) = if fork.is_empty() {
+            (primary.end - 1, 0)
+        } else {
+            (fork.end - 1, fork.start - primary.end)
+        };
+        Ok(Self {
+            slot: i32::try_from(slot)?,
+            first: i32::try_from(primary.start)?,
+            last: i32::try_from(last)?,
+            accepted: i32::try_from(accepted)?,
+            shared: i32::try_from(primary.len())?,
+            gap: i32::try_from(gap)?,
+        })
+    }
+
+    fn fits(self, state: &GdnState, updates: &GdnVerification) -> bool {
+        usize::try_from(self.slot).is_ok_and(|slot| slot < state.rows)
+            && usize::try_from(self.last).is_ok_and(|last| last < updates.rows)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct GdnCommitLayer {
+    updates: *const f32,
+    snapshots: *const u16,
+    state: *mut f32,
+    history: *mut u16,
+}
+
 impl GdnVerification {
     pub(crate) const fn bytes(rows: usize) -> usize {
         rows * (HISTORY_ELEMENTS * size_of::<u16>() + UPDATE_ELEMENTS * size_of::<f32>())
@@ -693,37 +751,72 @@ impl GdnVerification {
         fork: Range<usize>,
         stream: &Q35Stream,
     ) -> Result<()> {
-        let accepted = primary.len() + fork.len();
-        ensure!(
-            slot < state.rows
-                && (1..=MAX_ROWS).contains(&accepted)
-                && !primary.is_empty()
-                && primary.end <= self.rows
-                && (fork.is_empty() || (fork.start >= primary.end && fork.end <= self.rows)),
-            "invalid Gated DeltaNet verified prefix"
-        );
-        let (last, gap) = if fork.is_empty() {
-            (primary.end - 1, 0)
-        } else {
-            (fork.end - 1, fork.start - primary.end)
-        };
+        let path = GdnCommitPath::new(slot, primary, fork)?;
+        ensure!(path.fits(state, self), "invalid Gated DeltaNet verified prefix");
         // SAFETY: The source rows and destination state are valid, disjoint
         // allocations ordered after verification on the model stream.
         let code = unsafe {
             qwen38_gdn_commit_path(
                 self.updates
                     .as_ptr()
-                    .wrapping_add(primary.start * UPDATE_ELEMENTS),
-                self.history.as_ptr().wrapping_add(last * HISTORY_ELEMENTS),
+                    .wrapping_add(usize::try_from(path.first)? * UPDATE_ELEMENTS),
+                self.history.as_ptr().wrapping_add(usize::try_from(path.last)? * HISTORY_ELEMENTS),
                 state.recurrent.as_mut_ptr().wrapping_add(slot * STATE_ELEMENTS),
                 state.history.as_mut_ptr().wrapping_add(slot * HISTORY_ELEMENTS),
-                i32::try_from(accepted)?,
-                i32::try_from(primary.len())?,
-                i32::try_from(gap)?,
+                path.accepted,
+                path.shared,
+                path.gap,
                 stream.raw(),
             )
         };
         check_cuda(code, "commit verified NVIDIA Qwen Gated DeltaNet state")
+    }
+
+    pub(crate) fn commit_batch<'a>(
+        mut layers: impl Iterator<Item = (&'a mut GdnState, &'a Self)>,
+        paths: &[GdnCommitPath],
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(!paths.is_empty(), "missing Gated DeltaNet commit paths");
+        let mut slots = 0_u16;
+        for path in paths {
+            let slot = usize::try_from(path.slot)?;
+            ensure!(slot < MAX_ROWS, "invalid Gated DeltaNet commit slot");
+            let bit = 1 << slot;
+            ensure!(slots & bit == 0, "repeated Gated DeltaNet commit slot");
+            slots |= bit;
+        }
+        let mut descriptors = [GdnCommitLayer {
+            updates: std::ptr::null(),
+            snapshots: std::ptr::null(),
+            state: null_mut(),
+            history: null_mut(),
+        }; COMMIT_LAYERS];
+        for descriptor in &mut descriptors {
+            let (state, verified) = layers.next().context("missing Gated DeltaNet commit layer")?;
+            ensure!(
+                paths.iter().all(|&path| path.fits(state, verified)),
+                "invalid Gated DeltaNet batched verified prefix"
+            );
+            *descriptor = GdnCommitLayer {
+                updates: verified.updates.as_ptr(),
+                snapshots: verified.history.as_ptr(),
+                state: state.recurrent.as_mut_ptr(),
+                history: state.history.as_mut_ptr(),
+            };
+        }
+        ensure!(layers.next().is_none(), "too many Gated DeltaNet commit layers");
+        // SAFETY: The launch copies the descriptors. Their device allocations
+        // remain live on this stream, with a distinct state slot for each path.
+        let code = unsafe {
+            qwen38_gdn_commit_batch(
+                descriptors.as_ptr(),
+                paths.as_ptr(),
+                i32::try_from(paths.len())?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "commit batched verified NVIDIA Qwen Gated DeltaNet state")
     }
 }
 

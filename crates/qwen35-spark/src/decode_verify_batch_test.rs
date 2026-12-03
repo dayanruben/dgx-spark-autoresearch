@@ -123,9 +123,10 @@ fn continuation(
     batch: &AttentionBatch,
     scratch: &mut Qwen38VerificationScratch,
     slot: usize,
+    committed: usize,
     token: u32,
 ) -> Result<Vec<u16>> {
-    let prefix = SAVED_PREFIX + TAILS[slot] + COMMITS[slot];
+    let prefix = SAVED_PREFIX + TAILS[slot] + committed;
     let next = AttentionChunk::new(batch, slot, prefix, 1)?;
     let verified = model.verify_suffix(&next, scratch, &[token])?;
     read_logits(verified.logits(), verified.stream(), VOCAB_SIZE)
@@ -147,7 +148,9 @@ fn check_commit(
         model
             .verify_suffix(chunk, scratch, &tokens[start..start + WIDTH])?
             .commit(COMMITS[slot])?;
-        expected.push(continuation(model, batch, scratch, slot, alternate(slot))?);
+        expected.push(continuation(
+            model, batch, scratch, slot, COMMITS[slot], alternate(slot),
+        )?);
         model.restore_prefix(slot, saved)?;
     }
     let rejected = model
@@ -158,10 +161,28 @@ fn check_commit(
         .verify_suffixes(chunks, scratch, tokens)?
         .commit(&COMMITS)?;
     for (slot, want) in expected.iter().enumerate() {
-        let got = continuation(model, batch, scratch, slot, alternate(slot))?;
+        let got = continuation(model, batch, scratch, slot, COMMITS[slot], alternate(slot))?;
         compare(&got, want, &format!("packed rollback for slot {slot}"))?;
     }
     Ok(())
+}
+
+fn full_context_verifier() -> Result<(Qwen38Decode, AttentionBatch)> {
+    let context_pages = CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
+    let pages: Vec<Vec<_>> = (0..SLOTS)
+        .map(|i| (i * context_pages + 1..=(i + 1) * context_pages).collect())
+        .collect();
+    let model = Qwen38Decode::load(SLOTS, SLOTS * context_pages + 1, CONTEXT_LENGTH)?;
+    let rows: Vec<_> = pages
+        .iter()
+        .map(|pages| AttentionRow {
+            pages,
+            shared_prefix_pages: 0,
+            length: 1,
+        })
+        .collect();
+    let batch = AttentionBatch::upload(&rows, model.pages, model.positions, model.stream())?;
+    Ok((model, batch))
 }
 
 #[test]
@@ -173,20 +194,7 @@ fn packed_suffixes_match_independent_verification_and_rollback() -> Result<()> {
         .iter()
         .find(|c| c.chunks == [2048, 2048, 2048, 2048, 65])
         .context("missing long Qwen verifier input")?;
-    let context_pages = CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
-    let pages: Vec<Vec<_>> = (0..SLOTS)
-        .map(|i| (i * context_pages + 1..=(i + 1) * context_pages).collect())
-        .collect();
-    let mut model = Qwen38Decode::load(SLOTS, SLOTS * context_pages + 1, CONTEXT_LENGTH)?;
-    let rows: Vec<_> = pages
-        .iter()
-        .map(|pages| AttentionRow {
-            pages,
-            shared_prefix_pages: 0,
-            length: 1,
-        })
-        .collect();
-    let batch = AttentionBatch::upload(&rows, model.pages, model.positions, model.stream())?;
+    let (mut model, batch) = full_context_verifier()?;
     let saved = seed(&mut model, &batch, &case.tokens)?;
     let mut packed = model.verification_scratch(SLOTS * WIDTH)?;
     let mut independent = (0..SLOTS)
@@ -253,30 +261,19 @@ fn stage_fork_inputs(
 #[test]
 #[ignore = "requires the idle fixed GB10 and the long QWEN38_FULL_PREFILL_REFERENCE_DIR"]
 fn shared_forks_match_independent_causal_verification() -> Result<()> {
+    const SLOTS_IN_REQUEST_ORDER: [usize; SLOTS] = [2, 0, 3, 1];
     const SHARED: [usize; SLOTS] = [2, 4, 1, 6];
-    const ACCEPTED_FORK_ROWS: [usize; SLOTS] = [2, 1, 1, 2];
     const FORK: usize = 2;
     const PRIMARY: usize = WIDTH - FORK;
+    const COMMITTED_ANCESTORS: [usize; SLOTS] = [SHARED[0], 0, SHARED[2], 0];
+    const RETAINED: [usize; SLOTS] = [SHARED[0] + 2, 0, SHARED[2] + 1, PRIMARY];
     let reference = load_reference()?;
     let case = reference
         .cases
         .iter()
         .find(|c| c.chunks == [2048, 2048, 2048, 2048, 65])
         .context("missing long Qwen verifier input")?;
-    let stride = CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
-    let pages: Vec<Vec<_>> = (0..SLOTS)
-        .map(|i| (i * stride + 1..=(i + 1) * stride).collect())
-        .collect();
-    let mut model = Qwen38Decode::load(SLOTS, SLOTS * stride + 1, CONTEXT_LENGTH)?;
-    let rows: Vec<_> = pages
-        .iter()
-        .map(|pages| AttentionRow {
-            pages,
-            shared_prefix_pages: 0,
-            length: 1,
-        })
-        .collect();
-    let batch = AttentionBatch::upload(&rows, model.pages, model.positions, model.stream())?;
+    let (mut model, batch) = full_context_verifier()?;
     let saved = seed(&mut model, &batch, &case.tokens)?;
     let mut packed = model.verification_scratch(SLOTS * WIDTH)?;
     let mut reference_scratch = model.verification_scratch(WIDTH)?;
@@ -284,8 +281,9 @@ fn shared_forks_match_independent_causal_verification() -> Result<()> {
     let mut packed_ids = Vec::new();
     let mut chunks = Vec::new();
     let vocab = u32::try_from(VOCAB_SIZE)?;
-    for (slot, (&tail, &shared)) in TAILS.iter().zip(&SHARED).enumerate() {
-        let prefix = SAVED_PREFIX + tail;
+    for (request, &slot) in SLOTS_IN_REQUEST_ORDER.iter().enumerate() {
+        let shared = SHARED[request];
+        let prefix = SAVED_PREFIX + TAILS[slot];
         let main = &case.tokens[prefix..prefix + PRIMARY];
         let fork = [(main[shared] + 1) % vocab, case.tokens[prefix + PRIMARY]];
         let mut joined = Vec::from(&main[..shared]);
@@ -297,13 +295,19 @@ fn shared_forks_match_independent_causal_verification() -> Result<()> {
         let result = model.verify_suffix(&fork_chunk, &mut reference_scratch, &joined)?;
         let logits = read_logits(result.logits(), result.stream(), joined.len() * VOCAB_SIZE)?;
         let alternate = logits[shared * VOCAB_SIZE..].to_vec();
-        let retained = shared + ACCEPTED_FORK_ROWS[slot];
-        result.commit(retained)?;
+        let retained = RETAINED[request];
+        if COMMITTED_ANCESTORS[request] != 0 {
+            result.commit(retained)?;
+        } else if retained != 0 {
+            model
+                .verify_suffix(&primary_chunk, &mut reference_scratch, main)?
+                .commit(retained)?;
+        }
         let token = case.tokens[prefix + PRIMARY + 1];
-        let next = AttentionChunk::new(&batch, slot, prefix + retained, 1)?;
-        let result = model.verify_suffix(&next, &mut reference_scratch, &[token])?;
-        let continuation = read_logits(result.logits(), result.stream(), VOCAB_SIZE)?;
-        expected.push((primary, alternate, continuation, token));
+        let next = continuation(
+            &mut model, &batch, &mut reference_scratch, slot, retained, token,
+        )?;
+        expected.push((primary, alternate, next, token));
         model.restore_prefix(slot, &saved)?;
         packed_ids.extend(main);
         packed_ids.extend(fork);
@@ -315,8 +319,8 @@ fn shared_forks_match_independent_causal_verification() -> Result<()> {
         model.forward_verifications(&layout, &mut packed, None)
     })?;
     let actual = read_logits(&packed.logits, model.stream(), SLOTS * WIDTH * VOCAB_SIZE)?;
-    for (slot, (primary, alternate, ..)) in expected.iter().enumerate() {
-        let start = slot * WIDTH * VOCAB_SIZE;
+    for (request, (primary, alternate, ..)) in expected.iter().enumerate() {
+        let start = request * WIDTH * VOCAB_SIZE;
         let split = start + PRIMARY * VOCAB_SIZE;
         compare(&actual[start..split], primary, "fork's primary logits")?;
         compare(
@@ -329,17 +333,16 @@ fn shared_forks_match_independent_causal_verification() -> Result<()> {
     for _ in 0..6 {
         times.push(replay(&graph, &model)?);
     }
-    let retained =
-        std::array::from_fn::<_, SLOTS, _>(|slot| SHARED[slot] + ACCEPTED_FORK_ROWS[slot]);
-    model.commit_forks(&layout, &retained, &SHARED, &packed.updates)?;
-    for (slot, (_, _, continuation, token)) in expected.iter().enumerate() {
-        let prefix = SAVED_PREFIX + TAILS[slot] + retained[slot];
-        let next = AttentionChunk::new(&batch, slot, prefix, 1)?;
-        let result = model.verify_suffix(&next, &mut reference_scratch, &[*token])?;
-        let actual = read_logits(result.logits(), result.stream(), VOCAB_SIZE)?;
-        compare(&actual, continuation, "continuation after fork commit")?;
+    model.commit_forks(&layout, &RETAINED, &COMMITTED_ANCESTORS, &packed.updates)?;
+    for (request, (_, _, want, token)) in expected.iter().enumerate() {
+        let slot = SLOTS_IN_REQUEST_ORDER[request];
+        let got = continuation(
+            &mut model, &batch, &mut reference_scratch, slot, RETAINED[request], *token,
+        )?;
+        compare(&got, want, "continuation after fork commit")?;
     }
-    let receipt = json!({"queries": SLOTS * WIDTH, "shared_rows": SHARED, "accepted_fork_rows": ACCEPTED_FORK_ROWS,
+    let receipt = json!({"queries": SLOTS * WIDTH, "slots": SLOTS_IN_REQUEST_ORDER, "shared_rows": SHARED,
+        "committed_ancestors": COMMITTED_ANCESTORS, "retained_rows": RETAINED,
         "matched_logits": actual.len(), "matched_continuations": SLOTS * VOCAB_SIZE,
         "graph_ms": times});
     if let Some(path) = std::env::var_os("QWEN38_FORK_RECEIPT") {

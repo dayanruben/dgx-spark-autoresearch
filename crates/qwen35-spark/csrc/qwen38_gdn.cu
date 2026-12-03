@@ -310,9 +310,11 @@ constexpr int CommitValues = 32;
 constexpr int CommitBlocksPerHead = HeadWidth / CommitValues;
 constexpr int CommitStateBlocks = ValueHeads * CommitBlocksPerHead;
 constexpr int CommitHistoryWords = History * ConvWidth / (sizeof(uint4) / sizeof(__nv_bfloat16));
+constexpr int CommitBlocks = CommitStateBlocks + CommitHistoryWords / Threads;
+constexpr int CommitLayers = 48;
 static_assert(CommitHistoryWords % Threads == 0);
 
-__global__ void __launch_bounds__(Threads) commit_verified_recurrence(
+__device__ __forceinline__ void commit_recurrence(
     const RecurrentUpdate* __restrict__ updates, const uint4* __restrict__ history_snapshot,
     float* __restrict__ state, uint4* __restrict__ history, int accepted, int shared, int gap) {
     if (blockIdx.x >= CommitStateBlocks) {
@@ -343,6 +345,41 @@ __global__ void __launch_bounds__(Threads) commit_verified_recurrence(
     }
 #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile) store_state<true>(dst + tile * TileStride, rolling[tile]);
+}
+
+__global__ void __launch_bounds__(Threads) commit_verified_recurrence(
+    const RecurrentUpdate* __restrict__ updates, const uint4* __restrict__ history_snapshot,
+    float* __restrict__ state, uint4* __restrict__ history, int accepted, int shared, int gap) {
+    commit_recurrence(updates, history_snapshot, state, history, accepted, shared, gap);
+}
+
+struct GdnCommitLayer {
+    const float* updates;
+    const __nv_bfloat16* snapshots;
+    float* state;
+    __nv_bfloat16* history;
+};
+
+struct GdnCommitPath {
+    int32_t slot, first, last, accepted, shared, gap;
+};
+
+struct CommitPlan {
+    GdnCommitLayer layers[CommitLayers];
+    GdnCommitPath paths[MaxRows];
+};
+static_assert(sizeof(CommitPlan) <= 4096);
+
+// Each block updates one part of a single request's state in one layer.
+__global__ void __launch_bounds__(Threads) commit_verified_batch(const __grid_constant__ CommitPlan plan) {
+    const auto& layer = plan.layers[blockIdx.z];
+    const auto& path = plan.paths[blockIdx.y];
+    commit_recurrence(
+        reinterpret_cast<const RecurrentUpdate*>(layer.updates) + path.first * ValueHeads,
+        reinterpret_cast<const uint4*>(layer.snapshots) + path.last * CommitHistoryWords,
+        layer.state + path.slot * ValueHeads * HeadWidth * HeadWidth,
+        reinterpret_cast<uint4*>(layer.history) + path.slot * CommitHistoryWords,
+        path.accepted, path.shared, path.gap);
 }
 
 // Match the Triton exponent and division in prompt convolution and gating.
@@ -634,11 +671,21 @@ extern "C" int qwen38_gdn_commit_path(
     if (accepted < 1 || accepted > MaxRows || shared < 1 || shared > accepted || gap < 0) {
         return cudaErrorInvalidValue;
     }
-    constexpr int Blocks = CommitStateBlocks + CommitHistoryWords / Threads;
-    commit_verified_recurrence<<<Blocks, Threads, 0, static_cast<cudaStream_t>(stream)>>>(
+    commit_verified_recurrence<<<CommitBlocks, Threads, 0, static_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const RecurrentUpdate*>(updates),
         reinterpret_cast<const uint4*>(history_snapshot), state,
         reinterpret_cast<uint4*>(history), accepted, shared, gap);
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_gdn_commit_batch(const GdnCommitLayer* layers, const GdnCommitPath* paths,
+    int requests, void* stream) {
+    if (requests < 1 || requests > MaxRows) return cudaErrorInvalidValue;
+    CommitPlan plan{};
+    for (int i = 0; i < CommitLayers; ++i) plan.layers[i] = layers[i];
+    for (int i = 0; i < requests; ++i) plan.paths[i] = paths[i];
+    const dim3 grid(CommitBlocks, requests, CommitLayers);
+    commit_verified_batch<<<grid, Threads, 0, static_cast<cudaStream_t>(stream)>>>(plan);
     return cudaGetLastError();
 }
 
