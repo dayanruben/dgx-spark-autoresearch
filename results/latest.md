@@ -1,5 +1,125 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Cold decode scheduling and prompt checkpoints
+
+The signed `c14363f` engine ran the same three-turn coding replay on
+NVIDIA Sync Qwen3.8 27B NVFP4 and its BF16 DFlash2 draft. The native
+arena kept four 262,144-position slots with E4M3 KV. The CUDA trace
+covered the single-client replay, four-client cold traffic and early
+warm traffic. The median speculative graph took 103.85 ms for one
+ready request and 126.44 ms for four. FP8 and NVFP4 target projections
+took 78.70 and 80.92 ms of those graphs, respectively. The four-client
+trace showed three 930-token prompt passes after the first speculative
+graph, with approximately 395 ms of GPU kernel time each. Achieved
+DRAM bandwidth and warp stalls were outside this trace's coverage.
+
+On one trial binary, running one, two, or four decode steps between
+prefill passes produced 52.90, 51.87, and 49.54 tok/s at four clients.
+Every trial matched all 12 signed completions. With four decode steps,
+cold per-stream decode increased from 24.27 to 24.77 tok/s and cold
+time to first token rose from 4.38 to 4.90 s. The signed scheduler
+continues to advance one prefill pass per loop.
+
+Splitting the final prompt chunk at a 64-token recurrent boundary
+changed all 15 one- and four-client completions. Keeping the original
+attention partition preserved the same completion mismatch counts.
+Capturing the FP32 recurrent state inside the unmodified prefill pass
+matched the five cold completions at one and four clients. It reused
+9,088 and 9,152 tokens on warm turns and reduced four-client warm
+median time to first token from 594 ms to 274 ms. It changed eight of
+the 15 completions and eight of the 24 eight-client completions. The
+trial is outside the signed runtime.
+
+On a 100-token resumed suffix, the first Gated DeltaNet layer had
+identical QKVZ projections, the same 817,152 convolution-history and
+recurrent-state values at the checkpoint, and 12 differing BF16
+values in its cuBLAS BA projection. The layer's recurrent operator
+then had 2,126 differing BF16 outputs. Final logits differed at
+247,315 vocabulary entries and both paths picked token 71,093.
+Padding the resumed BA projection to the original 996 rows restored
+all 65,536,000 hidden and residual BF16 values across 64 layers and
+all 248,320 final logits for that suffix. The operator and shape-parity
+receipts are `cycle-20261203-080302.json` and `cycle-20261203-080733.json`.
+
+On the matched three-turn HTTP replay, the shape-preserving trial
+matched all 39 signed completions. Each client count had one replay.
+
+| Clients | Signed / trial end-to-end tok/s | Signed / trial warm TTFT | Signed / trial cold decode tok/s per stream | Signed / trial warm decode tok/s per stream |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 20.36 / 21.71 | 451 / 125 ms | 39.84 / 39.94 | 27.62 / 27.71 |
+| 4 | 51.56 / 62.59 | 594 / 267 ms | 23.60 / 26.51 | 18.15 / 19.81 |
+| 8 | 59.41 / 64.97 | 4.82 / 3.91 s | 22.29 / 26.59 | 18.61 / 16.84 |
+
+The four-client trial improved end-to-end throughput 21.4%.
+Pinned vLLM still leads cold decode on one and four clients. The
+shape-preserving HTTP replays are `cycle-20261203-080858.json` and
+`cycle-20261203-080935.json` under `reshape-trial/`.
+
+The same checkpoint strategy then matched 13 of 24 complete logit
+vectors across varying prompt tails and coarse prefixes up to 32,768
+tokens. It changed the greedy first token in one case. That case
+extended a 2,048-token coarse prefix from 65 to 129 tail tokens. The
+shape-preserving checkpoint stays experimental. The shape matrix is
+in `reshape-trial/reshape-shape-matrix.json`, with receipt
+`cycle-20261203-081136.json`.
+
+The cuBLAS 13.1.1.3 probe varied the BA projection from 64 to 2,048
+rows and compared the first 64 output rows. Two activation fixtures
+across all 48 recurrent layers yielded nine observed reduction
+classes in ten contiguous row ranges. All 13 exact full-model cases
+stayed within the same class. All 11 mismatching cases crossed a
+class boundary. Raw classes and the comparison are in `reshape-trial/`
+with receipt `cycle-20261203-081657.json`.
+
+An isolated build checked the reduction class and attention partition
+before using the checkpoint. In the 24-shape sweep, it reused the
+checkpoint for 13 cases and used the coarse prefix for the other 11.
+All 24 complete logit vectors then matched bit for bit. Its guard
+receipt is `cycle-20261203-081907.json`.
+
+All 39 coding completions matched in fresh HTTP replays of the guarded
+build. Aggregate throughput for one, four, and eight clients was
+21.77, 63.27, and 65.00 tok/s. Median warm TTFT was 128 ms at one
+client and 317 ms at four clients. At eight clients, warm decode rose
+from 18.61 to 22.79 tok/s per stream, and cold TTFT rose from 6.45 to
+6.79 s. The results are in `guarded-trial/`, with HTTP receipts
+`cycle-20261203-082109.json` and `cycle-20261203-082146.json`.
+
+With 18,207 initial prompt tokens, the guarded build also matched all
+15 one- and four-client completions against a fresh signed control.
+Aggregate throughput rose from 13.90 to 15.56 tok/s at one client and
+from 31.01 to 40.63 tok/s at four. Median warm TTFT fell from 984 to
+148 ms at one client and from 1,150 to 303 ms at four. The comparison
+is in `extended-trial/`, with receipts `cycle-20261203-082229.json`
+and `cycle-20261203-082318.json`. The guard was tested on cuBLAS
+13.1.1.3. Runtime version enforcement and cache conformance are still
+open for production integration.
+
+The raw traces, trial patches, and output comparisons are under
+`results/autoresearch-qwen38-decode-mix-20261203/`. The signed profiling
+receipts are `cycle-20261203-074643.json` and `cycle-20261203-074735.json`.
+The inline checkpoint receipts are `cycle-20261203-075409.json` and
+`cycle-20261203-075446.json`.
+
+### One FP8 tile for four verifiers
+
+A 48-row tile across the four nine-row suffixes staged each FP8
+weight tile once. The signed 32-row geometry used two CTAs for those
+requests. Median packed verifier time fell from 105.14 to 104.23 ms.
+All 8,939,520 BF16 verification logits and 993,280 continuation logits
+matched independent execution. Both kernels used 92 registers per
+thread and zero spills. Shared memory rose from 24,576 to 28,672 bytes
+per block.
+
+In the opposite-order HTTP replays, mean four-client end-to-end
+throughput moved from 51.90 to 52.20 tok/s. Cold per-stream decode
+fell from 24.36 to 23.37 tok/s and cold SSE-gap p95 rose from 141.0 to
+147.0 ms. In the eight-client replay, aggregate throughput went from
+58.99 to 59.49 tok/s and warm TTFT rose from 4.85 to 5.16 s. All
+matched native completions agreed. The tile stays outside the signed
+runtime. The real-weight receipt is `cycle-20261203-080100.json`,
+and the opposite-order HTTP and compiler data are in `fp8-paired/`.
+
 ## 2026-12-03 Concurrent DFlash2 on the Spark
 
 Signed revision `c14363fe19ab357711b302868c92959eebb0032c` keeps
