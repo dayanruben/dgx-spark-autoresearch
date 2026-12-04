@@ -1,5 +1,74 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Projection operand lifetimes
+
+The operator screen moved either weight or activation fragment loads into
+the inner matrix multiply loop. Each accumulator kept the same input
+order and precision. Both schedules matched every BF16 word in 60 cases
+with 18, 27, 36, 45, and 54 rows. The screen reused the same packed
+weight allocation and alternated variant order after a read-only L2
+eviction and an immediate replay. It compared 233,349,120 output words
+across the two alternatives.
+
+| NVFP4 operator | Rows | Read-only eviction, control / weight-first | Immediate replay, control / weight-first |
+| --- | ---: | ---: | ---: |
+| Gate/up | 36 | 407.36 / 393.06 µs | 409.44 / 402.29 µs |
+| Gate/up | 54 | 410.03 / 393.06 µs | 417.63 / 405.34 µs |
+
+The weight-first NVFP4 kernel used 77 registers per thread versus
+126 for the control, with 27,648 shared bytes and zero spills in both.
+It slowed the down projection by 10.2–15.8% across the displayed
+row counts and cache states. The FP8 kernel used 106 registers per
+thread versus 104, with zero spills, and gains varied by projection
+and cache state. The serving trial therefore applies weight-first
+ordering only to the NVFP4 gate/up projection at 36 and 54 rows.
+The screen receipts are `cycle-20261203-214225.json` and
+`cycle-20261203-214228.json`.
+
+Both real-weight branches matched all 22,348,800 verifier logits
+and 2,483,200 continuation logits after mixed commits. Median
+device time across 16 opposite-order pairs increased from
+100.232 to 100.567 ms at 36 rows and from 112.558 to 112.880 ms
+at 54 rows. The trial was faster in three and five of the 16
+paired samples, respectively. The real-weight receipts are
+`cycle-20261203-214447.json` and `cycle-20261203-214504.json`.
+
+Two opposite-order serving pairs used the same binary and matched
+all 30 native completions. Both arms used NVIDIA Qwen `dbb8f445`,
+DFlash2 `50307d4c`, E4M3 KV, and six 262,144-token slots. Each replay
+ran three turns at 9,122 initial tokens with a 96-token cap,
+temperature zero, and seed 42.
+
+| Clients | Aggregate tok/s, control / trial | Cold decode tok/s per stream, control / trial / vLLM | Warm decode tok/s per stream, control / trial |
+| ---: | ---: | ---: | ---: |
+| 1 | 22.09 / 22.12 | 40.96 / 40.95 / 44.20 | 28.42 / 28.42 |
+| 4 | 69.11 / 69.12 | 31.14 / 31.38 / 34.88 | 21.32 / 21.22 |
+
+Four-client cold decode regressed in the first pair and improved in
+the reverse-order pair. Pinning the experimental kernel to the
+isolated operator's winning shape did not yield a repeatable
+serving improvement. The signed runtime retains the current kernel.
+The replay receipts span `cycle-20261203-214650.json` through
+`cycle-20261203-214842.json`. The earlier launch at
+`cycle-20261203-214554.json` could not find the telemetry wrapper
+and exited before starting a server.
+
+The Nsight Systems pair matched another 12 completions. It captured
+22 complete 36-row control graphs and 24 trial graphs. All 64 gate/up
+launches per trial graph used the 77-register kernel. Median summed
+gate/up time increased from 28.38 to 28.66 ms, and median graph time
+increased from 122.42 to 123.11 ms. The projection slowdown was
+visible inside the graph even with the lower register count.
+The trace measures elapsed kernel time and reported resources.
+Hardware stall, active-warp, and memory-bandwidth counters were
+outside this capture. Trace and export receipts span
+`cycle-20261203-214920.json` through `cycle-20261203-215022.json`.
+Postflight found no remaining GPU compute process.
+
+Source, raw outputs, clock samples, and receipts are in
+`shortlist-study/packed-verifier-stack/operand-lifetime/` under
+the resident-admission experiment.
+
 ## 2026-12-03 Opt-in DFlash2 tree serving
 
 `serve --nvfp4 --dflash2 --dflash2-tree` enables a 21-node single-request
