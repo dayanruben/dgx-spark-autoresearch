@@ -128,4 +128,4 @@ check_expected_fail "Qwen38DraftOverflow"           specs/Qwen38SchedulerBrokenD
 check_expected_fail "Qwen38IncompatibleCheckpoint" specs/Qwen38SchedulerBrokenCheckpoint.cfg specs/Qwen38Scheduler.tla 12 invariant
 check_expected_fail "Qwen38StaleSharedKv"            specs/Qwen38SharedKvBroken.cfg specs/Qwen38SharedKv.tla 12 invariant
 
-echo "=== All 26 specs (19 modules + 7 liveness) + 32 mutation checks verified ==="
+echo "=== All 26 specs (19 modules + 7 liveness) + 33 mutation checks verified ==="

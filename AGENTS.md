@@ -45,9 +45,9 @@ contents and use symlink setup for location changes.
 
 | Provider | Fixed entry |
 | --- | --- |
-| NVIDIA Qwen3.8 27B NVFP4 (projection validation) | `models/qwen38-nvfp4`, containing `config.json` and indexed safetensors shards |
+| NVIDIA Qwen3.8 27B NVFP4 (experimental serving) | `models/qwen38-nvfp4`, containing `config.json` and indexed safetensors shards |
 | NVIDIA Sync DFlash2 draft for Qwen3.8 | `models/qwen38-dflash2`, containing `config.json` and `model.safetensors` |
-| Experimental Qwen3.8-3.6-27B-blend | `models/qwen38-blend`, containing `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` |
+| Historical Qwen3.8-3.6-27B-blend | `models/qwen38-blend`, containing `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` |
 | DeepSeek-V4.1-Flash-1017 | `models/deepseek-4.1-flash-1017` |
 | LiquidAI/d1-3B | `models/d1-3b` |
 | Qwen3-Embedding-8B | `models/qwen3-embedding-8b` |
@@ -83,8 +83,9 @@ unavailable URL must fail before any local allocation.
 Run the existing TLA+ specs and Rust conformance tests for protocol changes.
 Extend the specification, broken mutation, and live conformance trace when a
 new protocol machine is added. The shared Responses SSE machine carries
-the existing lifecycle specification. Qwen-specific scheduling and cache
-behavior still need dedicated full-scale and formal validation.
+the existing lifecycle specification. The Qwen scheduler and shared-KV mappings
+have dedicated specifications and conformance traces. Record bounded model
+checks and full-scale serving evidence independently.
 
 ## Bounded experiments
 

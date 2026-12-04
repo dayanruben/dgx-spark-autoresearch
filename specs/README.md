@@ -2,10 +2,10 @@
 
 This directory holds executable TLA+ specifications verified with
 [`everystate`](https://github.com/mattzcarey/everystate) (`cargo install everystate`),
-covering the concurrent GPU, Qwen3.5 MTP scheduling, upstream Station engine,
-streaming-API, structured-output, and CLI state machines (`17` modules, `24`
-safety + liveness configurations, `29` broken-mutation checks, and `17` live Rust
-`everystate conform` trace tests).
+covering GPU scheduling, Qwen prefix reuse, streaming APIs, structured output,
+and CLI state machines. The verifier checks 26 safety and liveness configurations
+across 19 modules and 33 expected mutations. The shared-KV conformance test
+additionally checks real CUDA page tables on the fixed GB10.
 
 ## Quick Run
 

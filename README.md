@@ -12,40 +12,30 @@ model quality, or serving functionality.
 
 ## Measured performance on DGX Spark
 
-The [opt-in DFlash2 tree results](results/latest.md#2026-12-03-opt-in-dflash2-tree-serving)
-test wider speculative verification for single-stream decoding and measure its
-effect on concurrent serving.
-The [six-slot DFlash2 results](results/latest.md#2026-12-03-six-resident-slots-for-nvidia-qwen-dflash2)
-measure admission latency, throughput, and streaming gaps at eight clients.
-The [verifier sampling results](results/latest.md#2026-12-03-batched-qwen-verifier-sampling)
-measure the batched BF16 reduction and compare end-to-end serving under matched requests.
-The [DFlash2 operator results](results/latest.md#2026-12-03-pinned-dflash2-operator-parity)
-trace numerical differences against pinned vLLM and measure their serving impact.
-The [recurrent commit results](results/latest.md#2026-12-03-batched-qwen-recurrent-state-commits)
-measure post-verification CUDA launches and matched native, vLLM, and
-llama.cpp coding replays on the pinned NVIDIA Sync checkpoint.
-The [queued-checkpoint results](results/latest.md#2026-12-03-prompt-checkpoints-for-queued-qwen-requests)
-measure shared prompt reuse and warm latency under an eight-client queue.
-The [draft-cache projection results](results/latest.md#2026-12-03-concurrent-dflash2-context-projections)
-measure grouped context updates after DFlash2 verification across requests.
-The [long-context verification results](results/latest.md#2026-12-03-paired-verification-for-long-qwen-contexts)
-measure shared KV reads across chronological Qwen3.8 verifier queries and
-compare the signed engine with pinned vLLM at one, four, and eight clients.
-The [shared prompt-checkpoint results](results/latest.md#2026-12-03-shared-prompt-checkpoints-across-qwen-slots)
-measure local and cross-slot cache reuse on the NVIDIA Sync Qwen3.8 27B NVFP4 checkpoint.
-The [concurrent DFlash2 results](results/latest.md#2026-12-03-concurrent-dflash2-on-the-spark)
-record matched one-, four-, and eight-stream coding replays with the
-NVIDIA Sync Qwen3.8 27B NVFP4 checkpoint.
-The [shared DFlash2 verification results](results/latest.md#2026-12-03-shared-prefix-dflash2-verification)
-compare one- and four-stream native inference with the pinned vLLM and
-llama.cpp baselines.
-The [December 2 Spark results](results/latest.md#2026-12-02-autoresearch-cycle)
-include the retained NVIDIA Sync NVFP4 deployment and a fresh same-checkpoint
-comparison between the native engine and llama.cpp.
-The [native NVFP4 projection results](results/latest.md#2026-12-02-nvidia-nvfp4-projection-cycle)
-compare the retained checkpoint's decode matrices with the pinned vLLM kernel.
-The [NVIDIA Qwen HTTP benchmarks](results/latest.md#2026-12-03-nvidia-qwen-http-serving)
-compare the native NVFP4 server and pinned vLLM on the same coding workload.
+The December 4 coding replays used the NVIDIA Sync Qwen3.8 27B NVFP4
+checkpoint and DFlash2 on the fixed GB10. The opt-in native configuration led
+pinned vLLM on **42 of 42 comparisons using the means of two native sweeps** at
+1, 4, and 8 clients with 9,122- and 18,207-token prompts. It led pinned
+llama.cpp on **14 of 14 available comparisons**, covering the short workload
+at 1 and 4 clients.
+
+| Four-client replay, 9,122 input tokens | Native Rust/CUDA | Pinned vLLM | Pinned llama.cpp |
+| --- | ---: | ---: | ---: |
+| Aggregate throughput | **72.14 tok/s** | 27.67 tok/s | 22.22 tok/s |
+| Cold decode per stream | **34.96 tok/s** | 34.88 tok/s | 19.31 tok/s |
+| Warm decode per stream | **22.37 tok/s** | 15.22 tok/s | 16.74 tok/s |
+| Cold time to first token | **3.74 s** | 13.25 s | 24.37 s |
+
+The table uses simultaneous starts. The exact-source repeat of signed commit
+`0ce93eb` led vLLM on 41 of 42 comparisons. Its short four-client cold decode
+was 34.75 tok/s per stream, compared with 35.17 in the first sweep and 34.88 for
+vLLM. In a separate four-client replay that rotated an 80 ms lead, native
+aggregate throughput reached 71.86 tok/s versus 29.30 for vLLM, and cold time
+to first token was 3.63 s versus 11.61 s. Native control and trial completions
+matched. The providers received matched requests and returned different
+completions. [Exact-source repeat](results/latest.md#2026-12-04-shared-kv-verifier-repeat-on-the-signed-source) ·
+[Paired trials and CUDA profile](results/latest.md#2026-12-04-interleaved-verification-over-shared-qwen-kv-pages) ·
+[Benchmark configuration and methodology](docs/knowledge/benchmarking-and-receipts.md#matched-nvidia-qwen-inference-results).
 
 ### Historical blend comparison
 
@@ -79,21 +69,22 @@ and LightEval `MMLU-Pro` (`ds_mmlu_pro_200`, `C=4`, `0:12` slice):
 ## Systems & Architecture Decisions
 
 - **Zero-config, single-machine specialization**: Hardcoded to this exact DGX Spark GB10 (`sm_121a`, `GPU-f4c3257e-b15b-b324-7428-e1c4ef99c225`, 48 SMs, 24 MiB L2, 99 KiB opt-in SMEM/block, 20 ARMv9 cores, 128 GiB nominal LPDDR5X). No device selectors, portability layers, or user tuning configs; CUDA init validates the fixed GB10 UUID, rejects conflicting `CUDA_VISIBLE_DEVICES` / `CUDA_DEVICE_MODALITY`, and checks `/proc/meminfo` `MemAvailable` before model loads.
-- **~5-second warm boot**: Direct `mmap` GGUF loading (`qwen35-spark`) with pinned host-staged device upload and immediate CUDA Graph capture for single-slot trunk (`B=1`), `blk.64` MTP draft graph, and 4-token MTP verify graph (`~4.45–4.88 s` warm `qwen35_boot_ms`, `5.13 s` wall).
-- **Zero-allocation decode & tool-call prefix stability**: Pre-allocated `ScratchWorkspace` (`gemm_scratch`, `q8_buf`, `mtp_backup_{conv,ssm}`, `mtp_replay_*`, top-k staging) avoids per-step GPU allocations; `serde_json` `preserve_order` retains exact `<parameter=...>` emission order across tool-call round-trips (`edit(path, oldText, newText)`), lifting warm prefix reuse on `pi-coding-bench` Turns 4–6 to `96–100%`; native Rust ChatML formatter and streaming `<think>` + `<tool_call>` parser run without Jinja overhead.
-- **SM121a native kernels (0 spills)**: 40 Qwen CUDA kernels compiled for `sm_121a` with **0 register spills** (`SM121a static audit: HMMA=884, MMA=884, LDSM=208, tcgen05=0`), combining 4-warp `Q5_K`/`Q6_K` `Q8_1` GEMV (`__dp4a`), fused Gate+Up+SwiGLU GEMV (`B=1..=4`), 1D-tiled `M_TILE=8` `__launch_bounds__(128, 4)` multi-row GEMV (`m = 5..=64`), BF16 `cuBLASLt` Tensor Core L2-tiled prefill GEMM (`m > 64`), SM121 `mma.sync` `HMMA` prefill GQA FlashAttention, packed Gated `DeltaNet` recurrence + exact GPU-side `blk.64` MTP rollback, and 2-pass SMEM-filtered exact top-k sampling.
-- **Continuous batching with batched `B=2..=4` MTP + hybrid prefix caching**: Continuous scheduler across 4 × `262,144`-token slots runs up to 16-token verified `blk.64` MTP steps concurrently (`B=2..=4`), reuses live in-place slot states without snapshot copies (`5 ms` scheduling overhead on `bench_qwen_match` `C=1`), captures snapshots lazily on slot eviction (plus shared system-prompt boundaries and `>= 2048`-token prefills), and yields `1.40×` higher `C=4` coding-agent throughput (`19.25 tok/s` vs `13.75 tok/s`).
+- **Historical GGUF warm boot**: Direct `mmap` GGUF loading (`qwen35-spark`) with pinned host-staged device upload and immediate CUDA Graph capture for single-slot trunk (`B=1`), `blk.64` MTP draft graph, and 4-token MTP verify graph (`~4.45–4.88 s` warm `qwen35_boot_ms`, `5.13 s` wall).
+- **Historical GGUF decode and tool-call prefix reuse**: Pre-allocated `ScratchWorkspace` (`gemm_scratch`, `q8_buf`, `mtp_backup_{conv,ssm}`, `mtp_replay_*`, top-k staging) avoids per-step GPU allocations; `serde_json` `preserve_order` retains exact `<parameter=...>` emission order across tool-call round-trips (`edit(path, oldText, newText)`), lifting warm prefix reuse on `pi-coding-bench` Turns 4–6 to `96–100%`; native Rust ChatML formatter and streaming `<think>` + `<tool_call>` parser run without Jinja overhead.
+- **Historical GGUF SM121a kernel audit**: 40 Qwen CUDA kernels compiled for `sm_121a` with **0 register spills** (`SM121a static audit: HMMA=884, MMA=884, LDSM=208, tcgen05=0`), combining 4-warp `Q5_K`/`Q6_K` `Q8_1` GEMV (`__dp4a`), fused Gate+Up+SwiGLU GEMV (`B=1..=4`), 1D-tiled `M_TILE=8` `__launch_bounds__(128, 4)` multi-row GEMV (`m = 5..=64`), BF16 `cuBLASLt` Tensor Core L2-tiled prefill GEMM (`m > 64`), SM121 `mma.sync` `HMMA` prefill GQA FlashAttention, packed Gated `DeltaNet` recurrence + exact GPU-side `blk.64` MTP rollback, and 2-pass SMEM-filtered exact top-k sampling.
+- **Historical GGUF continuous batching and MTP**: Continuous scheduler across 4 × `262,144`-token slots runs up to 16-token verified `blk.64` MTP steps concurrently (`B=2..=4`), reuses live in-place slot states without snapshot copies (`5 ms` scheduling overhead on `bench_qwen_match` `C=1`), captures snapshots lazily on slot eviction (plus shared system-prompt boundaries and `>= 2048`-token prefills), and yields `1.40×` higher `C=4` coding-agent throughput (`19.25 tok/s` vs `13.75 tok/s`).
 - **OpenAI `/v1/responses` + `/v1/chat/completions` + `/metrics`**: Streaming SSE (`response.reasoning_summary_text.delta`, text deltas, function calls, usage details) and non-streaming JSON backed by the verified `SseMachine` FSM plus Prometheus `/metrics` (`qwen35_boot_ms`, `qwen35_decode_tps`, `qwen35_mtp_*`, `qwen35_prefix_cache_hits_total`).
-- **100% formal protocol verification (`everystate` / TLA+)**: 17 TLA+ modules, 24 safety + liveness specs, 29 bug-catching broken mutations, and 17 live Rust `everystate conform` trace tests (`just verify-specs` in `< 1s`) covering the Qwen3.5 MTP scheduler (`Qwen35MtpScheduler.tla`), HTTP API, Responses/Chat SSE FSMs, streaming parser/printer, KV pool, hot-swap, and sidecars.
+- **Native NVFP4 with DFlash2**. The worker batches speculative verification and keeps private KV copies. The opt-in shared-KV path interleaves attention reads for eligible four-request groups. In the profiled four-request rounds, the summed attention-tile kernel time fell from 10.56 to 8.20 ms. [Shared-KV measurements](results/latest.md#2026-12-04-interleaved-verification-over-shared-qwen-kv-pages).
+- **Formal protocol checks**. `everystate` verified 26 safety and liveness configurations across 19 TLA+ modules and caught 33 expected mutations. The GB10 conformance test checked CUDA page-table entries after shared-KV source and destination slot reuse. [Formal specs](specs/README.md).
 - **Symlink-only model contract**: Fixed relative symlinks (`./models/{name}`), zero Hugging Face cache scanning, zero startup downloads, and no `--model-dir` or env-var overrides.
-- **Preserved live system services**: Existing user units (`qwen-blend.service`, `vllm-current.service`) are never stopped or altered without explicit operator approval; benchmarks bind free loopback ports and verify zero lingering GPU compute processes afterward.
+- **Isolated benchmark services**. Benchmarks use free loopback ports and clean up their own processes. Changes to live inference services require explicit operator approval.
 
 ## Scope
 
 - **Rust + native SM121 CUDA**, specialized for NVIDIA DGX Spark GB10 (20 ARMv9
   Cortex-X925/A725 cores + Blackwell SM 12.1 / `sm_121a`). Portability is not a goal.
-- **Unified LPDDR5X memory discipline**: size GGUF weights, full-context FP16 KV
-  slots, GDN/conv state, scratch buffers, and hybrid prefix snapshots explicitly
+- **Unified LPDDR5X memory discipline**: size model weights, full-context KV slots, recurrent
+  state, scratch buffers, and prefix snapshots explicitly
   within the host's ~121.7 GiB OS-visible memory budget using `/proc/meminfo`
   (`MemAvailable`).
 - **Real agent workloads**: long shared prefixes, multi-turn `<think>` reasoning,
@@ -147,11 +138,11 @@ checks because NVML memory fields report `[N/A]` on GB10.
 Providers and launchers must enforce the fixed GB10 UUID and reject conflicting
 device modality before CUDA initialization.
 
-**Do not stop `qwen-blend.service`, `vllm-current.service`, or other live
-inference services without explicit operator approval.** Check live compute
-processes and `/proc/meminfo` before real model loads or GPU tests.
+**Keep live inference services running unless the operator approves a change.**
+Check live compute processes and `/proc/meminfo` before real model loads or GPU
+tests.
 
-## Memory and KV budget (`Qwen3.8-3.6-27B-blend` on GB10)
+## Historical GGUF memory and KV budget
 
 The `19.54 GB` Q5_K_M/Q6_K GGUF (64 trunk layers: 48 Gated DeltaNet + 16 full
 GQA + `blk.64` MTP) and four full `262,144`-token FP16 KV + recurrent slots fit
@@ -270,6 +261,10 @@ Set `QWEN38_EXPERIMENT_GROUPED_PREFILL=1` with DFlash2 to try grouping
 two or three eligible cached prompt suffixes in the same projection pass.
 The worker keeps separate attention, DeltaNet state, and draft context for
 each request. See the [grouped prefill benchmark](results/latest.md#2026-12-04-grouped-qwen-cached-prompt-prefill).
+
+The [benchmarked NVFP4 configuration](docs/knowledge/benchmarking-and-receipts.md#native-configuration)
+adds opt-in projection, graph preparation, and shared-KV settings to this
+server command.
 
 For a checkout with the historical `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` checkpoint:
 
@@ -417,7 +412,7 @@ full-model inference results. Missing measurements are not passes or zeroes.
 
 | Path | Purpose |
 | --- | --- |
-| `crates/qwen35-spark` | Primary DGX Spark GB10 SM121 `Qwen3.8-3.6-27B-blend` GGUF engine, kernels, server, and CLI integration |
+| `crates/qwen35-spark` | Native SM121 Qwen NVFP4 and DFlash2 serving, plus the historical GGUF engine |
 | `crates/d1-decision` | Native `LiquidAI/d1-3B` `/v1/decisions` sidecar engine (`32,768`-token decision exception) |
 | `crates/qwen3-embed` | Native `Qwen3-Embedding-8B` `/v1/embeddings` engine |
 | `crates/ds-arena` | Allocation arenas and reusable buffers |
@@ -431,7 +426,7 @@ full-model inference results. Missing measurements are not passes or zeroes.
 | `crates/ds-cli` | `ds` serve, query, chat, exec, and Pi commands |
 | `crates/ds-bench` | Benchmark and verification runner |
 | `models/{name}` | Required symlinks to local model checkpoints |
-| `specs/` | Executable TLA+ formal models (`17` modules, `24` specs, `29` broken mutations) verified by `everystate` |
+| `specs/` | Executable TLA+ models with 19 modules, 26 configurations, and 33 mutation checks |
 | `scripts/` | Bounded `<=300s` test, formal verification, SASS audit, and benchmark entry points |
 | `docs/knowledge/` | Hardware notes, kernel audits, memory budgets, and experiment history |
 | `results/` | Experiment receipts and summaries |

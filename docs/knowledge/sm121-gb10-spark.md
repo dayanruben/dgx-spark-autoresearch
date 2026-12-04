@@ -15,7 +15,25 @@ where those instructions are unavailable. Run the static audit to inspect
 ./scripts/run_test_cycle.sh --command bun scripts/sm121_static_audit.ts
 ```
 
-The installed Qwen checkpoint contains 64 trunk layers and one MTP block.
+## NVIDIA Sync NVFP4 and DFlash2
+
+The retained NVIDIA Sync Qwen3.8 27B NVFP4 checkpoint uses a paged E4M3 KV
+cache in native serving. The December 4 DFlash2 runs reserved six
+262,144-position slots. The shared-KV verifier reads matching physical prefix
+pages for eligible four-request groups and keeps each slot's private KV copy.
+The worker restores the private page mappings before either slot can overwrite
+a shared page. A live GB10 conformance test verified the CUDA page-table
+entries after source and destination slot reuse. [Formal specification](../../specs/Qwen38SharedKv.tla).
+
+In a separate same-binary CUDA profile, the median four-request verifier
+round fell from 130.36 to 127.24 ms. The summed attention-tile kernel time
+fell from 10.56 to 8.20 ms. Those two paths used 128 and 32 attention-tile
+launches per round, respectively. [Profile and serving results](../../results/latest.md#2026-12-04-interleaved-verification-over-shared-qwen-kv-pages) ·
+[Benchmark setup](benchmarking-and-receipts.md#native-configuration).
+
+## Historical GGUF engine
+
+The Q5_K_M GGUF blend checkpoint contains 64 trunk layers and one MTP block.
 The trunk uses 48 Gated DeltaNet layers and 16 gated full-attention layers,
 one every fourth layer. Decode uses the stored Q5_K/Q6_K formats, transient
 Q8_1 activation blocks for quantized matvec as in the reference CUDA path,
