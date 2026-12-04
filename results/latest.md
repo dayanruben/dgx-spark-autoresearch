@@ -1,5 +1,54 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Pinned vLLM with the same four-client arrival order
+
+The fixed GB10 ran vLLM `0.30.1rc1.dev565+g8e58ac22a.d20261002` from
+the archived image digest `d8686cc0`. The model arguments matched the
+archived run apart from the ephemeral loopback port. Both providers used
+NVIDIA Qwen `dbb8f445`, DFlash2 `50307d4c`, FP8 KV, and a 262,144-token
+request limit. vLLM had eight sequence slots and the native runs had six.
+
+After priming vLLM on the four-client workload, the prefix cache reset
+succeeded before each timed replay. The harness matched the previous native
+arrival experiment by giving each client in turn an 80 ms configured lead.
+Each replay began with four 9,122-token prompts and used three turns per
+client, a 96-token cap, temperature zero, and seed 42. All 48 request
+records matched across providers. Both generated 96 tokens per cold
+request. The native runs produced 887 tokens per three-turn replay and
+vLLM produced 875–881. Completion hashes differed across providers.
+vLLM showed zero preemptions in all four runs and did not expose its
+cached-token count in the per-request Chat Completions response.
+
+| First client | Cold decode tok/s per stream, native release | Native fusions and graph trial | vLLM |
+| ---: | ---: | ---: | ---: |
+| 0 | 33.74 | 33.73 | 35.45 |
+| 1 | 33.19 | 33.85 | 32.50 |
+| 2 | 32.17 | 32.81 | 35.33 |
+| 3 | 33.27 | 33.99 | 35.16 |
+
+| Mean of four client orders | Native release | Native fusions and graph trial | vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 70.76 | 71.44 | 29.30 |
+| Cold decode tok/s per stream | 33.09 | 33.59 | 34.61 |
+| Warm decode tok/s per stream | 21.61 | 21.90 | 15.33 |
+| Cold TTFT | 3,616 ms | 3,607 ms | 11,605 ms |
+| Warm TTFT | 269 ms | 255 ms | 1,503 ms |
+| Cold p95 SSE gap | 133.13 ms | 132.06 ms | 154.45 ms |
+| Warm p95 SSE gap | 132.96 ms | 132.51 ms | 1,189.33 ms |
+
+The release led 25 of 28 metric comparisons under this protocol. Cold decode
+was the remaining gap in three of the four orders. The tuned native build
+added 0.50 tok/s per stream on average and remained 1.01 tok/s behind vLLM.
+The earlier simultaneous-start vLLM figure was 34.88 tok/s per stream.
+
+Startup and priming receipts span `cycle-20261204-013700.json` through
+`014103`. The four timed cycles span `014134` through `014308`. All four
+replay cycles passed. The outer wrapper returned a nonzero status during
+cleanup. A subsequent check confirmed that the exact benchmark container
+was absent and that the GPU had zero compute processes. The command,
+container logs, reset receipts, metrics, and verification are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/balanced-vllm/`.
+
 ## 2026-12-04 Sampling directly from grouped prompt logits
 
 The trial sampled grouped prefill logits in one host round trip. It maintained
