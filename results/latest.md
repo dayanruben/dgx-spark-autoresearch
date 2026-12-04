@@ -1,5 +1,61 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Target FP8 weight traffic
+
+A read-only scan of NVIDIA Qwen `dbb8f445b3145f8a4c18ddc769f032d57d32867c`
+covered all 208 stored E4M3 target attention projection
+matrices, totaling 7,214,202,880 bytes across three shards. The
+weighted mean per-tensor symbol entropy was 6.505 bits per
+weight. Per-tensor dictionaries of 63 and 127 codes covered
+85.253% and 98.680% of the weights. A contiguous band of eight
+exponents covered 46.273% of 64-value tiles and 19.204% of
+128-value tiles. These counts describe the checkpoint bytes
+before runtime projection-specific normalization or repacking.
+
+A CUDA 13.0.88 probe on GB10 compared a dense read against a
+lossless packed read. Each 128-value tile used 124 dictionary
+codes and up to four literal escape bytes. Tiles with more
+than four outliers retained all raw bytes. Storage totals
+include the four-byte tile headers and 496-byte dictionary.
+CUDA rebuilt every byte in the two real tensors and matched
+the dense reference checksums. Both tensors exceeded the 24
+MiB L2. Each of seven opposite-order pairs warmed the kernel
+once, then timed 40 weight reads using CUDA events.
+
+| Target tensor | Dense bytes | Packed bytes | Dense median | Packed median |
+| --- | ---: | ---: | ---: | ---: |
+| Layer 0 DeltaNet QKV | 52,428,800 | 49,408,072 | 0.234 ms | 0.282 ms |
+| Layer 63 attention Q | 62,914,560 | 59,364,316 | 0.278 ms | 0.316 ms |
+
+The layout cut storage by 5.6–5.8% and increased GPU read
+time by 13.7–20.4%. The packed kernel used 32 registers per
+thread and 496 bytes of shared memory. The dense kernel
+used 40 registers. PTXAS reported zero spills in both. The
+test measured read and reconstruction time. Matrix
+multiplication and HTTP serving remain unmeasured for this
+format. The dictionary was rejected for target decode.
+
+The earlier 36-row four-client graph spent 32.97 ms in target
+FP8 projection kernels and approximately 42.30 ms in target
+NVFP4 FFN kernels, excluding vocabulary projection. The FFN
+checkpoint contains 9,625,927,680 bytes of weight and block
+scale tensors. Assuming one read of each checkpoint weight
+and scale per graph gives an effective rate of 219 GB/s
+for FP8 and 228 GB/s for NVFP4 FFN. These estimates divide
+checkpoint bytes by kernel time. Hardware DRAM counters
+remain unavailable. If both phases reached the 232 GB/s
+measured by the earlier dense BF16 read-only probe, their
+combined time would fall by about 2.6 ms. This projection
+favors reducing verifier rounds or bytes read over another
+same-traffic tile layout for the short four-client gap.
+
+Five bounded cycles completed successfully: scan build
+`cycle-20261203-233008.json`, scan `cycle-20261203-233009.json`,
+CUDA build `cycle-20261203-233211.json`, layer 0
+`cycle-20261203-233213.json`, and layer 63
+`cycle-20261203-233214.json`. Full outputs are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/lossless-target-fp8/`.
+
 ## 2026-12-03 Lossless DFlash2 BF16 weight packing
 
 The draft checkpoint at revision
