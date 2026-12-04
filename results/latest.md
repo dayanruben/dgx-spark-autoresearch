@@ -1,5 +1,92 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Cold decode scheduling and finishing peers
+
+The isolated build traced client SSE emissions and host worker stages
+on the same Spark clock. Its priority policy allowed at most two
+consecutive decode steps before serving a pending locally cached
+prefill. It required all active cold requests to be ready for greedy
+decode, one with at most 16 output tokens left, and no cached
+request already decoding. A separate policy allowed a finishing
+peer to remain in a speculative batch if all ready requests were
+cold and another ready request could use multiple output tokens.
+The same binary tested the standard worker, each policy separately,
+and the two together.
+
+The target was NVIDIA Qwen `dbb8f445` with DFlash2 `50307d4c`,
+E4M3 KV, and six 262,144-token slots on the fixed GB10. All
+replays used four clients with 9,122-token initial inputs,
+three coding turns, a 96-token cap, temperature zero, and seed 42.
+The priority eligibility unit test passed in
+`cycle-20261203-221506.json` and the release build in
+`cycle-20261203-221549.json`.
+
+In the first control, wall-clock overlap with locally cached
+prefill ranged from zero to 355 ms among cold streams. Subtracting
+that overlap from each stream's measured decode interval would
+raise median cold decode from 32.32 to 32.92 tok/s. This is an
+arithmetic sensitivity check. It holds verifier work and batch
+composition fixed and omits any effects of moving the prefill.
+Subtracting all prefill overlap produced 34.79 and 34.61 tok/s
+for the two controls, still below the pinned vLLM rate of 34.88.
+Verification host spans overlapped a median 88–89% of the
+cold decode intervals. These spans include graph capture and
+waiting for GPU completion.
+
+All eight three-turn replays matched native requests and completions.
+The priority-only runs deferred two prefill steps each. The combined
+runs deferred one and two. The cold-only finishing-peer condition
+never triggered under either policy that enabled it. Consequently,
+the results in that arm measure run-to-run variation in the standard
+execution path.
+
+| Four-client policy | Aggregate tok/s | Cold / warm decode tok/s per stream | Cold / warm TTFT | Cold / warm SSE-gap p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Standard | 68.10 | 32.10 / 21.86 | 3,915 / 269 ms | 132.55 / 133.00 ms |
+| Cold decode priority | 67.60 | 31.81 / 22.03 | 3,921 / 294 ms | 132.76 / 133.05 ms |
+| Finishing peer with all requests cold | 69.76 | 31.88 / 21.30 | 3,927 / 245 ms | 132.66 / 133.14 ms |
+| Combined | 68.91 | 31.51 / 22.03 | 3,923 / 354 ms | 132.78 / 132.97 ms |
+| Pinned vLLM | 27.67 | 34.88 / 15.22 | 13,248 / 1,514 ms | 158.40 / 1,209.37 ms |
+
+Cold decode priority slowed the target metric in both replay
+orders. The pinned provider used matched requests and returned
+different completions. The eight replay receipts span
+`cycle-20261203-221606.json` through `cycle-20261203-221920.json`.
+
+### Finishing peers in mixed batches
+
+The second build allows an otherwise eligible finishing peer
+to participate if at least one cold request can still use
+several speculative tokens. An entirely cached batch keeps the
+standard rule. The trace records both eligible and selected
+batches to distinguish phase timing changes from policy hits.
+
+Two opposite-order pairs matched all 24 native completions.
+The first trial encountered an entirely cached finishing batch
+and kept the standard rule. The reverse-order trial used the
+new path once, with one finishing request, one cold request
+continuing, and one cached request continuing. The standard
+arm recorded an eligible mixed batch in each order.
+
+| Four-client policy | Aggregate tok/s | Cold / warm decode tok/s per stream | Cold / warm TTFT | Cold / warm SSE-gap p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Standard | 68.90 | 31.51 / 21.66 | 3,919 / 266 ms | 132.63 / 133.04 ms |
+| Finishing peer with a cold request continuing | 69.69 | 31.47 / 21.70 | 3,923 / 272 ms | 132.67 / 132.59 ms |
+| Pinned vLLM | 27.67 | 34.88 / 15.22 | 13,248 / 1,514 ms | 158.40 / 1,209.37 ms |
+
+The slowest cold stream reached 26.18 rather than 25.34 tok/s
+in the pair with a hit, while the median cold decode rate fell
+slightly. Only one trial hit the new path, so the results do not
+establish a repeatable gain for slow streams. The signed runtime
+kept the standard scheduler. The unit and build receipts are
+`cycle-20261203-222023.json` and `cycle-20261203-222105.json`.
+Replay receipts span `cycle-20261203-222123.json` through
+`cycle-20261203-222249.json`. Hardware stall and bandwidth counters
+were outside the host trace. Postflight found no GPU compute
+processes. The patches, timing records, and receipts are under
+`shortlist-study/packed-verifier-stack/cold-drain-priority/` in the
+resident-admission experiment.
+
 ## 2026-12-03 Rank-aware nine-row DFlash2 tree
 
 The offline replay used 1,217 recorded draft frames from 15 native
