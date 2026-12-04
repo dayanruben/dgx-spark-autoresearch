@@ -1,5 +1,60 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Lossless DFlash2 BF16 weight packing
+
+The draft checkpoint at revision
+`50307d4c4cde6860d4eee73e2547cd786fe8e8a4` has 35 BF16 attention
+and FFN projection matrices across five layers. A read-only scan
+covered 1,599,078,400 values in those matrices. The file occupies
+3.85 GB and the scanned matrices occupy 3.20 GB. The 15 most
+frequent exponents in each matrix covered 99.979% of its values
+when aggregated across matrices.
+
+In 98.710% of the 256-value tiles, the smallest and largest
+exponents were at most 15 apart. Each eligible tile stores sign
+and mantissa bytes, four-bit exponent deltas, and a four-byte
+header containing an exponent base and a payload offset. The
+other tiles retain raw BF16 bits. Across the scanned matrices
+this layout occupies 2,433,915,008 bytes, including the headers,
+a 23.90% reduction. The checkpoint files were opened read-only.
+
+The CUDA 13.0.88 probe compiled for `sm_121a`. It reconstructed
+every bit of each selected tensor on the GB10, compared the
+dense results with the original weights, and matched integer
+checksums for the timed read kernels. Each tensor exceeded the
+24 MiB L2. The timed kernels read and reduced weights without
+writing a dense tensor. The first pass of each sample was a
+warm-up and seven pairs alternated execution order. Each sample
+averaged 20 reads using CUDA events.
+
+| Draft BF16 tensor | Original bytes | Packed bytes | Original read | Packed read |
+| --- | ---: | ---: | ---: | ---: |
+| Layer 0 gate | 178,257,920 | 135,683,072 | 0.769 ms | 0.740 ms |
+| Layer 4 down | 178,257,920 | 135,657,856 | 0.773 ms | 0.745 ms |
+
+The median read time fell by 3.6–3.9%. The packed read used 28
+registers per thread, compared with 14 in the original read.
+PTXAS reported zero spill loads and stores in both. The timed
+probe measured reads and integer reconstruction. BF16 matrix
+multiplication, logits, and serving throughput remain unmeasured
+for this layout.
+
+The prior 36-row profile spent 20.12 ms of a 121.19 ms verifier
+graph in the draft. Even if all draft work sped up by the full
+23.90% storage reduction, that graph would save about 4.8 ms.
+Closing the measured short four-client cold decode gap from
+31.57 to 34.88 tok/s requires about 9.5% less per-token time
+at fixed acceptance. Prioritize the target verifier, which
+accounted for 101.04 ms of this graph, and keep packing available
+for future residency experiments.
+
+The scan, build, and GPU probe used five successful bounded
+cycles: `cycle-20261203-232330.json`,
+`cycle-20261203-232331.json`, `cycle-20261203-232704.json`,
+`cycle-20261203-232706.json`, and `cycle-20261203-232708.json`.
+Full outputs are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/lossless-bf16/`.
+
 ## 2026-12-03 Fused NVFP4 gate/up layout and tile sizes
 
 The layout screen compared the existing gate/up packing with two
