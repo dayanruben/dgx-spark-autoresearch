@@ -1,5 +1,138 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Fused NVFP4 gate/up layout and tile sizes
+
+The layout screen compared the existing gate/up packing with two
+variants that group 64 gate columns beside the corresponding 64 up
+columns. One variant also pre-swizzles the values for the shared-memory
+load. All variants retained the packed weight and scale bytes while
+changing their placement. Each used the same device allocation and
+packed the gate and up partitions separately. The screen alternated
+variant order after read-only L2 eviction and after an immediate replay.
+
+Both layouts matched the dense BF16 output and the fused down-input
+values and scales. The screen compared 630,252,288 bytes across 26
+row-count and cache-state cases, including positive, negative, and
+zero projection scales.
+
+| Shape, immediate replay | Existing packing | Paired | Paired and pre-swizzled |
+| --- | ---: | ---: | ---: |
+| 36 rows, fused | 433.10 µs | 432.98 µs | 432.02 µs |
+| 54 rows, fused | 434.18 µs | 434.74 µs | 433.66 µs |
+| 512 rows, dense | 706.54 µs | 1,003.52 µs | 989.18 µs |
+
+The fused timings were within 0.5% of the original layout across
+the six row counts and both cache states. The corresponding dense
+fallbacks took about 40% longer at 512 rows, so the trial retained the
+existing packing. The build and timing receipts are
+`cycle-20261203-230609.json` and `cycle-20261203-230613.json`.
+
+The tile screen held the original packing constant and compared
+five dispatches varying CTA rows, warp rows, and output columns.
+The six fused schedules matched the separate projection and
+quantization on 70,854,912 packed value and scale bytes. No variant
+improved the 36-row median in either cache state. At 54 rows, the
+64-column, 56-row CTA with eight rows per warp moved the median
+from 434.02 to 431.46 µs after read-only eviction and from 435.04 to
+432.50 µs on immediate replay. The kernel-only gain was about 0.6%.
+That variant used 62 registers per thread and 17,280 bytes of
+shared memory, versus 124 and 27,648 in the existing geometry.
+Both compiled with zero spills. The combined serving trial kept
+the existing tile geometry. The
+tile-screen receipts are `cycle-20261203-230734.json` and
+`cycle-20261203-230738.json`.
+
+### Combining the two epilogues
+
+One trial binary enabled the previously tested gate/up quantization
+and greedy vocabulary reduction together. The fork and opt-in
+single-request tree both used the fusions at supported row counts.
+Both comparison arms used `--dflash2-tree` so they shared the
+same tree admission and proposal logic.
+
+The 36- and 54-row fixtures matched 22,348,800 BF16 verifier
+logits, 2,483,200 continuation logits, and all 90 greedy token
+selections. With dense selection, the fused gate/up path
+reduced median device graph time from 100.061 to 99.316 ms at
+36 rows and from 112.368 to 111.287 ms at 54 rows. In separate
+timed graphs with gate/up fusion active in both arms, fusing
+greedy selection reduced the median from 99.403 to 99.232 ms
+and from 111.561 to 111.128 ms. Each comparison used 16
+opposite-order pairs. The packed fixture receipts are
+`cycle-20261203-231101.json` and `cycle-20261203-231121.json`.
+
+With gate/up fusion active, the 21-node tree matched 15,644,160
+verifier logits and the same number of continuation logits
+against independent paths at prefix lengths 9,122, 18,207,
+and 32,767. This used the dense output to compare every BF16 word.
+The tree fixture and release build receipts are
+`cycle-20261203-231144.json` and `cycle-20261203-231242.json`.
+
+Two opposite-order short sweeps matched 78 native completions
+at one, four, and eight clients. Both used the NVIDIA Qwen
+`dbb8f445` target, DFlash2 `50307d4c`, E4M3 KV, and six
+262,144-token slots. Each client made three turns from 9,122
+initial tokens with temperature zero, seed 42, and a 96-token cap.
+
+| Clients | Aggregate tok/s, control / trial / vLLM | Cold decode tok/s per stream, control / trial / vLLM | Warm decode tok/s per stream, control / trial |
+| ---: | ---: | ---: | ---: |
+| 1 | 24.07 / 24.18 / 14.30 | 45.81 / 46.03 / 44.20 | 33.52 / 33.68 |
+| 4 | 69.00 / 69.09 / 27.67 | 31.14 / 31.57 / 34.88 | 21.51 / 21.70 |
+| 8 | 94.65 / 95.70 / 29.78 | 24.65 / 24.56 / 14.78 | 20.95 / 20.05 |
+
+The one- and four-client cold rates improved in both replay
+orders. Short eight-client warm SSE-gap p95 averaged 172.77 ms
+in the trial and 152.19 ms in the control. Pinned vLLM received
+the matched requests and generated different completions. The
+short receipts span `cycle-20261203-231300.json` through
+`cycle-20261203-231547.json`.
+
+The 18,207-token sweep ran the trial first and matched another
+39 native completions.
+
+| Clients | Aggregate tok/s, control / trial / vLLM | Cold decode tok/s per stream, control / trial / vLLM | Warm decode tok/s per stream, control / trial |
+| ---: | ---: | ---: | ---: |
+| 1 | 16.94 / 16.91 / 10.81 | 45.81 / 46.00 / 43.05 | 38.83 / 38.92 |
+| 4 | 49.15 / 48.66 / 19.92 | 28.24 / 27.17 / 24.65 | 24.63 / 25.02 |
+| 8 | 68.68 / 70.17 / 29.72 | 22.33 / 23.08 / 14.40 | 15.24 / 18.27 |
+
+Warm TTFT at eight long clients moved from 1,003 to 1,321 ms,
+and warm SSE-gap p95 moved from 284 to 245 ms. The longer
+four-client run lost cold decode throughput. Alongside the
+short eight-client warm regression, this kept the combined
+build experimental. The long serving receipts are
+`cycle-20261203-231643.json` and `cycle-20261203-231754.json`.
+
+Across the six workload cells, the trial led pinned vLLM on 41
+of 42 comparisons for aggregate throughput, cold and warm TTFT,
+cold and warm decode, and cold and warm SSE p95. The remaining
+cell was short four-client cold decode, at 31.57 versus 34.88
+tok/s per stream. This count covers the matched coding replay
+matrix.
+
+An Nsight Systems pair matched another 15 native completions.
+For both verifier shapes, a typical trial graph ran 64 fused
+gate/up projections and one fused vocabulary projection.
+Gate/up used 124 registers per thread and the vocabulary
+projection used 128. The trace recorded zero local bytes per
+thread in the fused gate/up kernel.
+
+| Target rows | Complete graphs, control / trial | Whole graph median, control / trial | Target phase median, control / trial |
+| ---: | ---: | ---: | ---: |
+| 21 | 59 / 59 | 106.73 / 106.52 ms | 88.88 / 88.42 ms |
+| 36 | 22 / 24 | 121.92 / 121.19 ms | 101.72 / 101.04 ms |
+
+At 36 rows the median summed gate/up time moved from 28.31 to
+27.96 ms. The vocabulary projection moved from 3.05 to 2.96 ms,
+and the subsequent token reduction moved from 70.54 to 4.54 µs.
+Hardware stall, active-warp, and DRAM bandwidth counters were
+outside the trace. Receipts span `cycle-20261203-231927.json`
+through `cycle-20261203-232047.json`. Postflight found no GPU
+compute process. The source patches, raw timings, and binary
+fingerprints are under
+`shortlist-study/packed-verifier-stack/paired-gate-layout/` in the
+resident-admission experiment.
+
 ## 2026-12-03 Fused NVFP4 verifier epilogues
 
 ### Greedy vocabulary reduction
