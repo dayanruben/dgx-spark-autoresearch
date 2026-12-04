@@ -1,5 +1,53 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Wider DeltaNet commit tiles
+
+The trial doubled the DeltaNet state columns handled by each batched verification
+commit block from 32 to 64. Path selection, FP32 update order, BF16 history
+copies, and the separate serial and tree launches were preserved. The
+four-request real-weight test matched 8,939,520 verifier and 993,280
+continuation logits bit for bit across reordered slots and mixed accepted paths.
+
+The base was `04f5bd2`, a report-only change from release control `181c0b1`.
+The trial patch SHA-256 starts with `44311bfc`. Each arm used the same fixed GB10,
+NVIDIA Sync Qwen `dbb8f445` and DFlash2 `50307d4c`, grouped prefill, and six
+262,144-position E4M3 slots. Each replay used four clients, 9,122 initial tokens,
+three turns per client, a 96-token output cap, temperature zero, and seed 42.
+All 24 unprofiled native completion pairs and 12 profiled pairs matched.
+
+| Serving metric | Control first, control / trial | Trial first, control / trial | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 69.42 / 70.61 | 69.96 / 69.73 | 27.67 |
+| Cold decode tok/s per stream | 33.40 / 33.17 | 32.19 / 33.91 | 34.88 |
+| Warm decode tok/s per stream | 21.65 / 21.67 | 22.32 / 21.71 | 15.22 |
+| Cold TTFT | 3,743 / 3,741 ms | 3,754 / 3,739 ms | 13,248 ms |
+| Warm TTFT | 252 / 251 ms | 252 / 249 ms | 1,514 ms |
+| Cold p95 SSE gap | 132.52 / 133.10 ms | 132.86 / 133.23 ms | 158.40 ms |
+| Warm p95 SSE gap | 133.02 / 133.22 ms | 133.03 / 135.25 ms | 1,209.37 ms |
+
+| CUDA trace metric | Control | Trial |
+| --- | ---: | ---: |
+| Blocks per four-request commit | 39,744 | 21,312 |
+| Registers per thread | 40 | 54 |
+| Local bytes per thread | 0 | 0 |
+| Four-request commit median | 5.584 ms (25 launches) | 5.588 ms (40 launches) |
+| Consecutive four-request round median | 132.63 ms (23 rounds) | 131.93 ms (40 rounds) |
+
+The two profiled replays produced the same completions, with different batch
+width histories. Each consecutive-round sample included two 36-row embedding
+gathers and the full verifier graph. Active warps, stalls, and DRAM bandwidth
+were unmeasured. The wider tile was rejected because the commit stayed flat,
+cold decode gains did not repeat in both orders, and warm event gaps increased.
+In a separate control trace, the first 18 steady four-request rounds took a
+median 131.41 ms. Median summed NVFP4 and FP8 projection times were 48.43 and
+32.86 ms respectively.
+
+The passing real-weight receipt is `cycle-20261204-011030.json`. The initial
+test invocation in `011020` lacked the reference fixture path. Unprofiled
+replays span `011102` through `011224`, and trace cycles span `011251` through
+`011352`. The source patch, logs, metrics, and SQLite exports are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/commit-tiles/`.
+
 ## 2026-12-04 Grouped prefill copy and padding trial
 
 On the fixed GB10, the trial reused DeltaNet BA zero padding and passed packed
