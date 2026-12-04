@@ -248,7 +248,87 @@ __device__ __forceinline__ void quantize_gate_up_tile(
     }
 }
 
-template<int Columns, int Rows, int WarpColumns, bool Fused = false>
+enum class ProjectionOutput { Dense, GateAndUp, Greedy };
+
+constexpr int VocabColumns = 128;
+constexpr int VocabBits = 18;
+constexpr int MaximumVocabulary = 1 << VocabBits;
+
+__device__ __forceinline__ uint32_t local_score(float value, int column) {
+    unsigned bits = __bfloat16_as_ushort(__float2bfloat16_rn(value));
+    const unsigned magnitude = bits & 0x7fff;
+    if (magnitude > 0x7f80 || bits == 0xff80) return 0;  // NaN or negative infinity.
+    if (!magnitude) bits = 0;  // The reference treats both signed zeroes as equal.
+    const unsigned ordered = (bits & 0x8000) ? (bits ^ 0xffff) : (bits ^ 0x8000);
+    return (ordered << 7) | (VocabColumns - 1 - column);
+}
+
+template<int Rows, int Threads, int NFragments, int MFragments>
+__device__ __forceinline__ void store_vocab_registers(
+    const float (&accum)[NFragments][MFragments][4], uint32_t* output,
+    void* shared, int m, int row_base, int weight_fragment, int token_fragment, float alpha) {
+    constexpr int ColWarps = VocabColumns / (NFragments * qwen38_prefill::WEIGHT_ROWS);
+    const int lane = threadIdx.x & 31;
+    const int group = lane / 4;
+    const int pair = (lane & 3) * 2;
+    auto* scores = static_cast<uint32_t*>(shared);
+#pragma unroll
+    for (int j = 0; j < MFragments; ++j) {
+        uint32_t best0 = 0, best1 = 0;
+#pragma unroll
+        for (int i = 0; i < NFragments; ++i) {
+            const int col = (weight_fragment + i) * qwen38_prefill::WEIGHT_ROWS + group;
+            const auto& v = accum[i][j];
+            best0 = max(best0, max(local_score(v[0] * alpha, col), local_score(v[2] * alpha, col + 8)));
+            best1 = max(best1, max(local_score(v[1] * alpha, col), local_score(v[3] * alpha, col + 8)));
+        }
+#pragma unroll
+        for (int offset = 16; offset >= 4; offset /= 2) {
+            best0 = max(best0, __shfl_xor_sync(0xffffffffu, best0, offset));
+            best1 = max(best1, __shfl_xor_sync(0xffffffffu, best1, offset));
+        }
+        if (lane < 4) {
+            const int row = (token_fragment + j) * qwen38_prefill::TOKEN_ROWS + pair;
+            const int column_warp = weight_fragment / NFragments;
+            scores[column_warp * Rows + row] = best0;
+            scores[column_warp * Rows + row + 1] = best1;
+        }
+    }
+    __syncthreads();
+    for (int row = threadIdx.x; row < Rows && row_base + row < m; row += Threads) {
+        uint32_t best = 0;
+#pragma unroll
+        for (int part = 0; part < ColWarps; ++part)
+            best = max(best, scores[part * Rows + row]);
+        output[static_cast<size_t>(row_base + row) * gridDim.y + blockIdx.y] = best;
+    }
+}
+
+__global__ void reduce_vocab_tiles(const uint32_t* keys, int32_t* ids, int tiles) {
+    const int row = blockIdx.x;
+    const auto* input = keys + static_cast<size_t>(row) * tiles;
+    uint64_t best = 0;
+    for (int tile = threadIdx.x; tile < tiles; tile += blockDim.x) {
+        const uint32_t packed = input[tile];
+        const int token = tile * VocabColumns + (VocabColumns - 1 - (packed & 127));
+        const uint64_t key = packed == 0 ? 0 :
+            (static_cast<uint64_t>(packed >> 7) << VocabBits) | (MaximumVocabulary - 1 - token);
+        best = max(best, key);
+    }
+    __shared__ uint64_t warp_best[8];
+#pragma unroll
+    for (int offset = 16; offset; offset /= 2)
+        best = max(best, __shfl_xor_sync(0xffffffffu, best, offset));
+    if (!(threadIdx.x & 31)) warp_best[threadIdx.x / 32] = best;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int warp = 1; warp < 8; ++warp) best = max(best, warp_best[warp]);
+        ids[row] = best ? MaximumVocabulary - 1 - (best & (MaximumVocabulary - 1)) : 0;
+    }
+}
+
+template<int Columns, int Rows, int WarpColumns, ProjectionOutput Output = ProjectionOutput::Dense>
 __global__ __launch_bounds__(32 * (Columns / WarpColumns) * (Rows / 32))
 void project_nvfp4_prefill(
     const WeightTile* __restrict__ weight,
@@ -273,6 +353,7 @@ void project_nvfp4_prefill(
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int row_base = blockIdx.x * Rows;
+    constexpr bool Fused = Output == ProjectionOutput::GateAndUp;
     const int col_base = blockIdx.y * (Fused ? Columns / 2 : Columns);
     const int weight_fragment = ((tid / 32) / RowWarps) * NFragments;
     const int token_fragment = ((tid / 32) % RowWarps) * MFragments;
@@ -361,6 +442,11 @@ void project_nvfp4_prefill(
         quantize_gate_up_tile<Columns, Rows, Threads>(
             accum, reinterpret_cast<uint32_t*>(output), down_scales, tiles, m, n / 2, row_base,
             col_base, weight_fragment, token_fragment, alpha, down_inverse);
+    } else if constexpr (Output == ProjectionOutput::Greedy) {
+        static_assert(Columns == VocabColumns);
+        store_vocab_registers<Rows, Threads>(
+            accum, reinterpret_cast<uint32_t*>(output), tiles, m, row_base,
+            weight_fragment, token_fragment, alpha);
     } else {
         store<Columns, Rows, Threads, true>(
             accum, output, tiles, m, n, row_base, col_base, weight_fragment, token_fragment, alpha);
@@ -458,9 +544,26 @@ extern "C" int qwen38_nvfp4_gate_quant(
         return -3;
     auto stream = static_cast<cudaStream_t>(raw);
     const dim3 grid(1, width / 64);
-    project_nvfp4_prefill<128, 64, 32, true><<<grid, 256, 0, stream>>>(
+    project_nvfp4_prefill<128, 64, 32, ProjectionOutput::GateAndUp><<<grid, 256, 0, stream>>>(
         reinterpret_cast<const WeightTile*>(weight), activation,
         reinterpret_cast<const uint32_t*>(scales), reinterpret_cast<__nv_bfloat16*>(output),
         m, 2 * width, k, alpha, down_scales, inverse);
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_nvfp4_greedy_head(
+    const uint8_t* weight, const uint8_t* activation, const uint8_t* scales,
+    uint32_t* tiles, int32_t* tokens, int m, int n, int k, float alpha, void* raw) {
+    if (m <= 16 || m > 64 || n <= 0 || n > MaximumVocabulary || n % VocabColumns != 0
+        || k <= 0 || k % SCALE_K != 0) return -3;
+    const auto stream = static_cast<cudaStream_t>(raw);
+    const dim3 grid(1, n / VocabColumns);
+    project_nvfp4_prefill<128, 64, 32, ProjectionOutput::Greedy><<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const WeightTile*>(weight), activation,
+        reinterpret_cast<const uint32_t*>(scales), reinterpret_cast<__nv_bfloat16*>(tiles),
+        m, n, k, alpha);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    reduce_vocab_tiles<<<m, 256, 0, stream>>>(tiles, tokens, grid.y);
     return cudaGetLastError();
 }

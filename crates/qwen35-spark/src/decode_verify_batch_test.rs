@@ -344,6 +344,7 @@ fn check_shared_forks(slots: &[usize]) -> Result<()> {
     for _ in 0..6 {
         times.push(replay(&graph, &model)?);
     }
+    check_greedy_verification_output(&mut model, &layout, &mut packed, None)?;
     model.commit_forks(&layout, &RETAINED[..requests], &COMMITTED_ANCESTORS[..requests], &packed.updates)?;
     for (request, (_, _, want, token)) in expected.iter().enumerate() {
         let slot = slots[request];

@@ -286,8 +286,19 @@ impl Qwen38Decode {
         &mut self,
         layout: &VerificationLayout<'_>,
         scratch: &mut Qwen38VerificationScratch,
+        features: Option<&mut DFlash2Features>,
+        tree: Option<TreeMetadata<'_>>,
+    ) -> Result<()> {
+        self.forward_verifications_to(layout, scratch, features, tree, None)
+    }
+
+    fn forward_verifications_to(
+        &mut self,
+        layout: &VerificationLayout<'_>,
+        scratch: &mut Qwen38VerificationScratch,
         mut features: Option<&mut DFlash2Features>,
         tree: Option<TreeMetadata<'_>>,
+        greedy: Option<(&mut Q35Buf<u32>, &mut Q35Buf<i32>)>,
     ) -> Result<()> {
         ensure!(
             tree.is_none() || self.verification_mode == VerificationMode::Tree,
@@ -349,6 +360,16 @@ impl Qwen38Decode {
             rows,
             stream,
         )?;
+        if let Some((peaks, tokens)) = greedy {
+            return self.head.greedy_head(
+                &scratch.normalized,
+                rows,
+                &mut scratch.head,
+                peaks,
+                tokens,
+                stream,
+            );
+        }
         self.head.prefill(
             &scratch.normalized,
             &mut scratch.logits,

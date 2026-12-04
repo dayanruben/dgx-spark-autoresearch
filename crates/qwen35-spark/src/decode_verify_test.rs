@@ -98,6 +98,51 @@ fn read_logits(buffer: &Q35Buf<u16>, stream: &Q35Stream, count: usize) -> Result
     Ok(host)
 }
 
+fn check_greedy_verification_output(
+    model: &mut Qwen38Decode,
+    layout: &VerificationLayout<'_>,
+    scratch: &mut Qwen38VerificationScratch,
+    tree: Option<crate::attention::TreeMetadata<'_>>,
+) -> Result<()> {
+    use crate::cuda::{check_cuda, ffi};
+    use crate::nvfp4::GREEDY_HEAD_TILE;
+    use ds_config::hw::SM_COUNT;
+
+    let rows = layout.rows;
+    let mut stripes = Q35Buf::<f32>::alloc(rows * SM_COUNT)?;
+    let mut stripe_ids = Q35Buf::<i32>::alloc(rows * SM_COUNT)?;
+    let mut peaks = Q35Buf::alloc(rows * (VOCAB_SIZE / GREEDY_HEAD_TILE))?;
+    let mut dense_ids = Q35Buf::alloc(rows)?;
+    let mut fused_ids = Q35Buf::alloc(rows)?;
+    // SAFETY: Each row has a full vocabulary and disjoint reduction storage.
+    let rc = unsafe {
+        ffi::qwen38_argmax_bf16_rows(
+            scratch.logits.as_ptr(),
+            stripes.as_mut_ptr(),
+            stripe_ids.as_mut_ptr(),
+            dense_ids.as_mut_ptr(),
+            i32::try_from(VOCAB_SIZE)?,
+            i32::try_from(rows)?,
+            model.stream().raw(),
+        )
+    };
+    check_cuda(rc, "sample dense Qwen verifier logits")?;
+    model.forward_verifications_to(
+        layout,
+        scratch,
+        None,
+        tree,
+        Some((&mut peaks, &mut fused_ids)),
+    )?;
+    let mut dense = vec![0; rows];
+    let mut fused = vec![0; rows];
+    dense_ids.copy_to_host(&mut dense, model.stream())?;
+    fused_ids.copy_to_host(&mut fused, model.stream())?;
+    model.stream().sync()?;
+    ensure!(dense == fused, "fused Qwen verifier changed a greedy token");
+    Ok(())
+}
+
 fn compare(actual: &[u16], expected: &[u16], step: &str) -> Result<()> {
     ensure!(
         actual.len() == expected.len(),
@@ -405,6 +450,7 @@ fn real_weight_tree_logits_match_independent_paths() -> Result<()> {
         packed.lengths.copy_from_host(&positions, model.stream())?;
         model.forward_verifications_with_tree(&tree_layout, &mut packed, None, Some(tree))?;
         let actual = read_logits(&packed.logits, model.stream(), TREE_NODES * VOCAB_SIZE)?;
+        check_greedy_verification_output(&mut model, &tree_layout, &mut packed, Some(tree))?;
         let mut saved = model.prefix_state()?;
         model.save_prefix(0, &mut saved)?;
         for (node, path) in paths.iter().enumerate() {

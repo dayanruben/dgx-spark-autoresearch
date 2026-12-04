@@ -70,6 +70,7 @@ pub(crate) struct Qwen38Speculation {
     sampled: Q35Buf<i32>,
     sample_stripe_values: Q35Buf<f32>,
     sample_stripe_ids: Q35Buf<i32>,
+    greedy_head_peaks: Option<Q35Buf<u32>>,
     committed_features: DFlash2Features,
     selected_ancestors: [usize; QWEN38_MAX_SLOTS],
     tree: Option<TreeWorkspace>,
@@ -117,6 +118,10 @@ impl Qwen38Speculation {
             sampled: Q35Buf::alloc(capacity)?,
             sample_stripe_values: Q35Buf::alloc(capacity * SM_COUNT)?,
             sample_stripe_ids: Q35Buf::alloc(capacity * SM_COUNT)?,
+            greedy_head_peaks: std::env::var_os("QWEN38_EXPERIMENT_GREEDY_HEAD")
+                .is_some_and(|value| value == "1")
+                .then(|| Q35Buf::alloc(capacity * (VOCAB_SIZE / crate::nvfp4::GREEDY_HEAD_TILE)))
+                .transpose()?,
             committed_features: DFlash2Features::alloc(WIDTH * slots)?,
             selected_ancestors: [0; QWEN38_MAX_SLOTS],
             tree,
@@ -375,8 +380,7 @@ impl Qwen38Speculation {
             },
             model.stream(),
         )?;
-        model.forward_verifications(layout, &mut self.scratch, Some(&mut self.features))?;
-        self.sample_layout(model, layout)
+        self.verify_and_sample(model, layout, Replay::Draft)
     }
 
     fn forward_tree(
@@ -394,15 +398,40 @@ impl Qwen38Speculation {
             &mut tree.lineage,
             model.stream(),
         )?;
-        let tree = TreeMetadata {
-            parents: &tree.parents,
-            lineage: &tree.lineage,
+        self.verify_and_sample(model, layout, Replay::Tree)
+    }
+
+    fn verify_and_sample(
+        &mut self,
+        model: &mut Qwen38Decode,
+        layout: &VerificationLayout<'_>,
+        replay: Replay,
+    ) -> Result<()> {
+        let tree = if replay == Replay::Tree {
+            let tree = self.tree.as_ref().context("missing tree workspace")?;
+            Some(TreeMetadata {
+                parents: &tree.parents,
+                lineage: &tree.lineage,
+            })
+        } else {
+            None
         };
+        if let Some(peaks) = &mut self.greedy_head_peaks
+            && (17..=64).contains(&layout.rows)
+        {
+            return model.forward_verifications_to(
+                layout,
+                &mut self.scratch,
+                Some(&mut self.features),
+                tree,
+                Some((peaks, &mut self.sampled)),
+            );
+        }
         model.forward_verifications_with_tree(
             layout,
             &mut self.scratch,
             Some(&mut self.features),
-            Some(tree),
+            tree,
         )?;
         self.sample_layout(model, layout)
     }

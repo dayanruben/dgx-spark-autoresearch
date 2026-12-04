@@ -1,5 +1,58 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Fused greedy verifier vocabulary on current main
+
+`QWEN38_EXPERIMENT_GREEDY_HEAD=1` enables reduction of each vocabulary
+tile from the verifier's rounded BF16 scores at 17–64 rows. A second
+kernel chooses the winning token per row, including the lowest token
+ID on ties. At 36 rows, the head writes 279,360 bytes of tile scores
+instead of 17,879,040 bytes of dense scores. These counts describe
+output storage. The ordinary logits path remains available for
+non-greedy sampling and the single-step verifier.
+
+The paired serving test used base `e7d1701` and patch SHA-256 prefix
+`a27b35bd`. Both arms used the same binary, gate/up fusion, tiled
+DFlash2, grouped prefill, and six 262,144-position E4M3 slots with
+NVIDIA Qwen `dbb8f445` and DFlash2 `50307d4c` on the fixed GB10.
+Four clients rotated the 80 ms lead, each with three turns starting
+at 9,122 input tokens, a 96-token cap, temperature zero, and seed 42.
+All 48 native request and completion pairs matched. Pinned vLLM used
+the same request records and arrival protocol and returned different
+completions.
+
+| Mean of four client orders | Dense head | Fused head | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 71.16 | 71.08 | 29.30 |
+| Cold decode tok/s per stream | 33.64 | 33.87 | 34.61 |
+| Warm decode tok/s per stream | 21.76 | 22.09 | 15.33 |
+| Cold TTFT | 3,612 ms | 3,627 ms | 11,605 ms |
+| Warm TTFT | 254 ms | 254 ms | 1,503 ms |
+| Cold p95 SSE gap | 130.28 ms | 130.07 ms | 154.45 ms |
+| Warm p95 SSE gap | 130.81 ms | 130.73 ms | 1,189.33 ms |
+
+Both cold and warm decode improved in all four pairs. Aggregate throughput
+fell in three and cold TTFT increased in two. The path remains opt-in.
+
+Same-binary CUDA traces matched 12 additional completions. In nine complete
+four-request rounds per arm, median projection and selection time fell
+from 3.14 to 3.00 ms, and median elapsed round time fell from 129.37 to
+129.22 ms. The fused projection used 128 registers per thread versus 126
+for the dense projection. Both used 27,648 shared bytes per block and
+reported zero local bytes. Hardware active warps, stalls, and DRAM
+bandwidth were outside the measurement.
+
+The real-weight fixtures matched all 153 greedy token IDs from the dense
+reference across 36- and 54-row forks and 21-node trees at three prefix
+lengths. All 28 unit tests passed. Clippy reported only the existing lint
+diagnostics with warnings capped.
+
+The four-request fixture receipt is `cycle-20261204-023135.json`.
+Serving receipts span `023206` through `023510`, and trace receipts
+span `023536` through `023643`. Unit, lint, six-request, and tree
+receipts are `023644`, `023646`, `023708`, and `023722`.
+The source patch, benchmarks, and traces are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/fused-head-main/`.
+
 ## 2026-12-04 Fused NVFP4 gate/up on current main
 
 `QWEN38_EXPERIMENT_FUSED_GATE=1` enables the fused gate/up epilogue for

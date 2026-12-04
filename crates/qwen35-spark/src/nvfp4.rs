@@ -16,6 +16,7 @@ const K_TILE: usize = 64;
 const OUTPUT_TILE: usize = 16;
 const SCALE_GROUP: usize = 16;
 const MAX_DECODE_ROWS: usize = 16;
+pub(crate) const GREEDY_HEAD_TILE: usize = 128;
 
 fn fused_gate_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -64,6 +65,18 @@ unsafe extern "C" {
         k: i32,
         alpha: f32,
         inverse: f32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_nvfp4_greedy_head(
+        weight: *const u8,
+        activation: *const u8,
+        scales: *const u8,
+        tiles: *mut u32,
+        ids: *mut i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
         stream: Qwen35Stream,
     ) -> i32;
     fn qwen38_nvfp4_gemm(
@@ -483,6 +496,49 @@ impl Nvfp4Linear {
             )
         };
         check_cuda(code, "quantize NVIDIA NVFP4 activations")
+    }
+
+    pub(crate) fn greedy_head(
+        &self,
+        input: &Q35Buf<u16>,
+        rows: usize,
+        scratch: &mut Nvfp4DecodeScratch,
+        peaks: &mut Q35Buf<u32>,
+        tokens: &mut Q35Buf<i32>,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(
+            (17..=64).contains(&rows)
+                && self.n == qwen35::VOCAB_SIZE
+                && self.k == qwen35::HIDDEN_SIZE
+                && peaks.len() >= rows * (qwen35::VOCAB_SIZE / GREEDY_HEAD_TILE)
+                && tokens.len() >= rows
+                && input.len() >= rows * self.k
+                && scratch.activation.len() >= rows * self.k / 2
+                && scratch.scales.len() >= rows * self.k / SCALE_GROUP,
+            "invalid NVFP4 greedy head geometry"
+        );
+        let m = i32::try_from(rows)?;
+        let n = i32::try_from(self.n)?;
+        let k = i32::try_from(self.k)?;
+        self.quantize_rows(input, m, k, scratch, stream)?;
+        // SAFETY: Geometry and buffer sizes were checked above. Both launches
+        // use the packed activation rows produced on this stream.
+        let code = unsafe {
+            qwen38_nvfp4_greedy_head(
+                self.packed.as_ptr(),
+                scratch.activation.as_ptr(),
+                scratch.scales.as_ptr(),
+                peaks.as_mut_ptr(),
+                tokens.as_mut_ptr(),
+                m,
+                n,
+                k,
+                self.alpha,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "select greedy NVIDIA Qwen vocabulary tokens")
     }
 
     fn check_buffers(
