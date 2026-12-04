@@ -534,6 +534,32 @@ fn best_import(slots: &[Slot], index: usize) -> Option<PrefixImport> {
     best
 }
 
+fn first_checkpoint_group_tail(
+    slots: &[Slot],
+    donor: usize,
+    next_prefill: usize,
+) -> Option<(usize, PrefixImport)> {
+    let mut decoders = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(index, slot)| slot.job.as_ref()?.next.map(|_| index));
+    if decoders.next() != Some(donor) || decoders.next().is_some() {
+        return None;
+    }
+    let mut tails = (0..slots.len())
+        .map(|index| (index + next_prefill) % slots.len())
+        .filter_map(|index| {
+            let job = slots[index].job.as_ref()?;
+            let import = best_import(slots, index)?;
+            (import.slot == donor
+                && matches!(import.state, PrefixState::Checkpoint(_))
+                && job.can_group_tail(import.end))
+            .then_some((index, import))
+        });
+    let first = tails.next()?;
+    tails.next().map(|_| first)
+}
+
 struct DecodeGraph {
     graph: Q35Graph,
     batch: AttentionBatch,
@@ -810,7 +836,22 @@ impl Worker {
             slot.checkpoint.record(&prompt[..aligned_end], end);
         }
         if final_chunk {
-            return self.finish_prefill(index, end, metrics);
+            self.finish_prefill(index, end, metrics)?;
+            // Let a fresh checkpoint serve compatible tails in the same
+            // pass before the donor takes its first decode step.
+            if local_snapshot
+                && self.grouped_prompt.is_some()
+                && self.queue.is_empty()
+                && let Some((first, import)) =
+                    first_checkpoint_group_tail(&self.slots, index, self.next_prefill)
+            {
+                self.import_prefix(first, import)?;
+                if self.advance_grouped_prompt(first, metrics)? {
+                    self.next_prefill = (first + 1) % count;
+                    eprintln!("grouped_prefill_before_first_decode donor={index}");
+                }
+            }
+            return Ok(());
         }
         // Save only the last completed chunk before scoring the prompt. Its
         // KV pages stay in this slot and the recurrent state can be restored
@@ -1378,6 +1419,33 @@ mod tests {
                 "first token should leave output capacity"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn first_checkpoint_group_requires_two_compatible_tails_and_a_single_decoder() -> Result<()> {
+        let prefix = CHUNK + 896;
+        let end = CHUNK + 930;
+        let mut slots: [Slot; 4] = std::array::from_fn(|_| Slot::default());
+        for slot in &mut slots[..3] {
+            slot.start(request(1, end));
+            prefill(slot)?;
+        }
+        prefill(&mut slots[0])?;
+        slots[0].checkpoint.record(&vec![1; prefix], end);
+        let (first, import) = first_checkpoint_group_tail(&slots, 0, 2)
+            .context("expected a checkpoint cohort in round-robin order")?;
+        assert_eq!(first, 2);
+        assert_eq!(import.slot, 0);
+        assert_eq!(import.end, prefix);
+
+        let cancel = &slots[2].job.as_ref().context("second tail")?.request.cancelled;
+        cancel.store(true, Ordering::Relaxed);
+        assert!(first_checkpoint_group_tail(&slots, 0, 2).is_none());
+        cancel.store(false, Ordering::Relaxed);
+        slots[3].start(request(2, 33));
+        prefill(&mut slots[3])?;
+        assert!(first_checkpoint_group_tail(&slots, 0, 2).is_none());
         Ok(())
     }
 

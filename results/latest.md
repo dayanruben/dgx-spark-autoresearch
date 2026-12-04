@@ -1,5 +1,141 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Grouped prefill across the coding replay matrix
+
+The same experimental binary ran grouped cached-suffix
+prefill on and off at one, four, and eight clients. Both arms
+enabled guarded graph pre-capture and the NVFP4 gate/up
+and vocabulary fusions. The pinned NVIDIA Qwen `dbb8f445`
+and DFlash2 `50307d4c` snapshots used six 262,144-position
+E4M3 slots on the fixed GB10. Each coding stream used
+three turns, a 96-token response cap, temperature zero,
+and seed 42. The short sweep ran the control first and
+the long sweep ran grouped prefill first. All 78 request
+records and native completions matched.
+
+| Prompt and clients | Aggregate tok/s, serial / grouped | Cold decode tok/s per stream, serial / grouped / vLLM | Warm TTFT, serial / grouped / vLLM |
+| --- | ---: | ---: | ---: |
+| 9,122 and 1 | 24.27 / 24.14 | 46.29 / 46.03 / 44.20 | 126 / 126 / 1,412 ms |
+| 9,122 and 4 | 70.11 / 70.88 | 31.81 / 34.09 / 34.88 | 297 / 241 / 1,514 ms |
+| 9,122 and 8 | 97.06 / 94.50 | 25.10 / 25.50 / 14.78 | 823 / 662 / 4,865 ms |
+| 18,207 and 1 | 16.93 / 16.98 | 45.99 / 46.21 / 43.05 | 149 / 147 / 1,026 ms |
+| 18,207 and 4 | 48.56 / 49.37 | 27.41 / 28.50 / 24.65 | 272 / 271 / 2,468 ms |
+| 18,207 and 8 | 69.23 / 68.50 | 21.78 / 23.08 / 14.40 | 819 / 1,332 / 1,439 ms |
+
+Grouped prefill ran once in the short four-client replay
+(three 34-token tails in 156.46 ms) and twice at eight
+clients (three tails in 155.51 ms and two in 130.18 ms).
+Short eight-client aggregate throughput fell by 2.6% as
+speculative rounds increased from 76 to 85. The long
+sweep ran zero grouped prefill stages. Its results reflect
+variation between runs through the serial path.
+
+The grouped build led pinned vLLM in 41 of 42
+comparisons across aggregate throughput, cold and warm
+decode, cold and warm TTFT, and cold and warm SSE gap p95.
+The remaining cell was short four-client cold decode with
+a 0.79 tok/s per-stream gap. It also led in all 14 archived
+llama.cpp comparisons at short one- and four-client load.
+The archive lacks matched llama.cpp results for the other
+four workloads. Native and pinned providers used matched
+requests and generated different completions.
+
+The four matrix cycles were `cycle-20261204-001919.json`,
+`cycle-20261204-002014.json`, `cycle-20261204-002109.json`,
+and `cycle-20261204-002222.json`.
+
+### Vocabulary projection and initial decode scheduling
+
+A second isolated build compared individual vocabulary
+projections for finished prompt tails with one three-row
+projection. A separate switch grouped the newly compatible
+tails just after the donor prompt emitted its first token,
+before the worker's next decode pass. That switch required
+at least two compatible peers, an empty queue, and no other
+request already decoding.
+
+The batched vocabulary head matched all 12,303,360 BF16
+words across prompt logits, draft features, and the decode
+handoff in the three-tail real-weight test. A direct-output
+variant against `807a96a` matched another 20,505,600 words
+across two- and three-tail test groups. Its median three-tail
+time was 145.63 ms including readback. All 48 request and
+completion comparisons matched in the first serving screen.
+
+| Short four-client metric | Existing grouped prefill | Batched vocabulary head | Batched head and prefill before first decode |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 71.07 | 70.34 | 71.06 |
+| Cold decode tok/s per stream | 34.20 | 33.53 | 34.17 |
+| Warm decode tok/s per stream | 22.18 | 21.81 | 22.22 |
+| Cold TTFT | 3,857 ms | 3,867 ms | 3,747 ms |
+| Warm TTFT | 269 ms | 269 ms | 242 ms |
+
+The batched head reduced the live three-suffix stage from
+155.11–155.55 ms to 149.25–150.25 ms. Cold decode slowed
+in both paired runs. Grouping before the first decode
+improved cold TTFT in both orders and left mean aggregate
+throughput flat. The pinned vLLM cold decode rate was
+34.88 tok/s per stream. These variants remain experimental.
+
+The first screen used cycles `cycle-20261204-002421.json`
+through `cycle-20261204-002754.json`. The direct-output
+real-weight fixture passed in `cycle-20261204-002935.json`.
+
+### Scheduling with the existing vocabulary head
+
+With the original vocabulary head in both arms, grouping
+newly shareable tails before the donor's first decode pass
+raised mean cold decode from 33.13 to 33.77 tok/s per stream
+in two opposite-order pairs. Median cold TTFT averaged
+3,835 ms in the control and 3,758 ms in the trial.
+Aggregate throughput was 71.08 and 70.95 tok/s.
+All 24 native requests and completions matched. Both trials
+used the new path once. Both controls also grouped tails
+during their next ordinary prefill turn. The four replays
+used `cycle-20261204-003024.json` through
+`cycle-20261204-003148.json`.
+
+A CPU affinity experiment restricted the isolated native
+server to logical CPUs 5–9 and 15–19, which reported a
+3.90 GHz maximum frequency. The control could use all 20
+CPUs. Both arms enabled grouped prefill, the graph guard,
+and both verifier fusions. All 24 native completions matched.
+Mean aggregate throughput was 70.65 tok/s with all cores and
+70.89 on the faster cores. Cold four-client decode fell from
+34.35 to 33.43 tok/s per stream and was lower in both orders.
+The engine keeps its existing affinity. The valid runs used
+`cycle-20261204-003224.json` through `cycle-20261204-003348.json`.
+
+### Qualification of the opt-in scheduler
+
+The scheduling change is part of
+`QWEN38_EXPERIMENT_GROUPED_PREFILL=1`. It requires a fresh
+matching checkpoint, at least two usable tails, an empty
+pending queue, and the donor as the only decoding request.
+The worker retains round-robin order for the competing
+prefill tails.
+
+The release built on `807a96a` passed five Rust scheduler
+tests, 25 formal configurations, and all 31 mutation checks.
+The real-weight fixture matched 12,303,360 BF16 words,
+including draft features and the first decode handoff.
+The two loopback smoke checks passed for Responses
+streaming, non-streaming, and tool calls.
+
+The exact release matched all 78 native requests and
+completions in the two prompt-length sweeps. With grouped
+prefill enabled on this release, short four-client cold
+decode was 33.22 tok/s per stream and cold TTFT was
+3,735 ms. It launched one group before the first decode
+pass. It led pinned vLLM in 41 of 42 comparisons. The
+guard and projection fusions were confined to the
+separate experimental builds above.
+
+The final qualification receipts span
+`cycle-20261204-003435.json` through `cycle-20261204-003643.json`.
+Source patches, raw replays, and comparisons are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/`.
+
 ## 2026-12-04 Grouped Qwen cached prompt prefill
 
 DFlash2 serving can opt into grouped projection passes with
