@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use crate::{
     QWEN38_MAX_SLOTS, QWEN38_VERIFICATION_ROWS,
-    attention::{PAGE_TOKENS, VerificationLayout},
+    attention::{PAGE_TOKENS, TREE_NODES, TreeMetadata, VerificationMode, VerificationLayout},
     dflash2::DFlash2Features,
     gdn::{GdnCommitPath, GdnVerification},
 };
@@ -150,14 +150,19 @@ impl Qwen38Decode {
             "insufficient memory for Qwen verification"
         );
         let stream = self.stream();
+        let shadow_rows = if self.verification_mode == VerificationMode::Tree {
+            self.rows.max(TREE_NODES)
+        } else {
+            self.rows
+        };
         Ok(Qwen38VerificationScratch {
             tokens: Q35Buf::alloc(capacity)?,
             lengths: Q35Buf::alloc(capacity)?,
             ancestors: Q35Buf::alloc(QWEN38_MAX_SLOTS)?,
-            shadow: Q35Buf::alloc(self.rows * self.positions.div_ceil(PAGE_TOKENS))?,
+            shadow: Q35Buf::alloc(shadow_rows * self.positions.div_ceil(PAGE_TOKENS))?,
             activations: DecodeActivations::alloc(capacity, stream)?,
             recurrent: GdnBlockScratch::alloc_verification(capacity)?,
-            attention: FullAttentionBlockScratch::alloc_verification(capacity)?,
+            attention: FullAttentionBlockScratch::alloc_verification(capacity, self.verification_mode)?,
             updates: (0..RECURRENT_LAYERS)
                 .map(|_| GdnVerification::alloc(capacity))
                 .collect::<Result<_>>()?,
@@ -272,19 +277,43 @@ impl Qwen38Decode {
         &mut self,
         layout: &VerificationLayout<'_>,
         scratch: &mut Qwen38VerificationScratch,
-        mut features: Option<&mut DFlash2Features>,
+        features: Option<&mut DFlash2Features>,
     ) -> Result<()> {
+        self.forward_verifications_with_tree(layout, scratch, features, None)
+    }
+
+    fn forward_verifications_with_tree(
+        &mut self,
+        layout: &VerificationLayout<'_>,
+        scratch: &mut Qwen38VerificationScratch,
+        mut features: Option<&mut DFlash2Features>,
+        tree: Option<TreeMetadata<'_>>,
+    ) -> Result<()> {
+        ensure!(
+            tree.is_none() || self.verification_mode == VerificationMode::Tree,
+            "Qwen tree workspace was not reserved"
+        );
         let stream = &self.stream;
         let rows = layout.rows;
         if let Some(features) = &features {
             features.require_rows(rows)?;
         }
-        let plan = layout.prepare(
-            &scratch.lengths,
-            &scratch.ancestors,
-            &mut scratch.shadow,
-            stream,
-        )?;
+        let plan = if let Some(tree) = tree {
+            layout.prepare_tree(
+                &scratch.lengths,
+                &scratch.ancestors,
+                &mut scratch.shadow,
+                tree,
+                stream,
+            )?
+        } else {
+            layout.prepare(
+                &scratch.lengths,
+                &scratch.ancestors,
+                &mut scratch.shadow,
+                stream,
+            )?
+        };
         scratch
             .activations
             .begin_tokens(&self.embeddings, &scratch.tokens, rows, stream)?;
@@ -411,6 +440,44 @@ impl Qwen38Decode {
                         cache.commit_fork(layout, index, ancestor, branch, &self.stream)?;
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_tree(
+        &mut self,
+        layout: &VerificationLayout<'_>,
+        path: &[usize],
+        updates: &[GdnVerification],
+    ) -> Result<()> {
+        ensure!(self.verification_mode == VerificationMode::Tree, "Qwen tree workspace was not reserved");
+        if path.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            layout.spans().len() == 1
+                && layout.rows == TREE_NODES
+                && layout.fork_rows == 0
+                && path.first() == Some(&0)
+                && path.windows(2).all(|pair| pair[0] < pair[1])
+                && path.last().is_some_and(|&row| row < TREE_NODES),
+            "invalid accepted Qwen tree path"
+        );
+        let mut nodes = [0; TREE_NODES];
+        for (row, &node) in nodes.iter_mut().zip(path) {
+            *row = i32::try_from(node)?;
+        }
+        let nodes = &nodes[..path.len()];
+        let states = self.layers.iter_mut().filter_map(|layer| match layer {
+            Layer::Recurrent(_, state) => Some(state),
+            Layer::Attention(..) => None,
+        });
+        let slot = layout.spans()[0].slot;
+        GdnVerification::commit_tree(states.zip(updates), slot, nodes, &self.stream)?;
+        for layer in &mut self.layers {
+            if let Layer::Attention(_, cache) = layer {
+                cache.commit_tree(layout, nodes, &self.stream)?;
             }
         }
         Ok(())

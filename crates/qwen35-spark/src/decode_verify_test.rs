@@ -311,3 +311,192 @@ fn verified_suffix_matches_serial_and_overwrites_rejected_kv() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the idle fixed GB10 and the long QWEN38_FULL_PREFILL_REFERENCE_DIR"]
+fn real_weight_tree_logits_match_independent_paths() -> Result<()> {
+    use crate::attention::{TREE_NODES, TreeMetadata, VerificationMode};
+
+    const PARENTS: [i32; TREE_NODES] = [
+        -1, 0, 1, 2, 1, 3, 2, 4, 0, 5, 7, 7, 8, 6, 9, 11, 10, 14, 15, 16, 17,
+    ];
+    const MAX_LINEAGE: usize = 16;
+    let reference = load_reference()?;
+    let fixture = reference
+        .cases
+        .iter()
+        .find(|case| case.chunks == [2048, 2048, 2048, 2048, 65])
+        .context("missing long-prompt test tokens")?;
+    let context = ds_config::qwen35::CONTEXT_LENGTH;
+    let page_count = context.div_ceil(PAGE_TOKENS);
+    let pages: Vec<_> = (1..=page_count).collect();
+    let mut model = Qwen38Decode::load_with_verifier(1, page_count + 1, context, VerificationMode::Tree)?;
+    let batch = AttentionBatch::upload(
+        &[AttentionRow {
+            pages: &pages,
+            shared_prefix_pages: 0,
+            length: 1,
+        }],
+        model.pages,
+        context,
+        model.stream(),
+    )?;
+    let mut prompt = model.prompt_scratch(QWEN38_PREFILL_CHUNK_ROWS)?;
+    let mut packed = model.verification_scratch(TREE_NODES)?;
+    let mut linear = model.verification_scratch(TREE_NODES)?;
+    let mut parents = Q35Buf::alloc(TREE_NODES)?;
+    let mut lineage = Q35Buf::alloc(TREE_NODES * MAX_LINEAGE)?;
+
+    let paths: Vec<Vec<_>> = (0..TREE_NODES)
+        .map(|node| {
+            let mut path = vec![node];
+            let mut parent = PARENTS[node];
+            while parent >= 0 {
+                let row = parent.cast_unsigned() as usize;
+                path.push(row);
+                parent = PARENTS[row];
+            }
+            path.reverse();
+            path
+        })
+        .collect();
+    let mut routes = [0i32; TREE_NODES * MAX_LINEAGE];
+    for (node, path) in paths.iter().enumerate() {
+        let base = node * MAX_LINEAGE;
+        routes[base] = i32::try_from(path.len() - 1)?;
+        for (index, &row) in path[..path.len() - 1].iter().enumerate() {
+            routes[base + index + 1] = i32::try_from(row)?;
+        }
+    }
+    parents.copy_from_host(&PARENTS, model.stream())?;
+    lineage.copy_from_host(&routes, model.stream())?;
+    let tree = TreeMetadata {
+        parents: &parents,
+        lineage: &lineage,
+    };
+
+    for prefix in [9_122, 18_207, 32_767] {
+        model.reset_row(0)?;
+        let context_ids: Vec<_> = fixture
+            .tokens
+            .iter()
+            .copied()
+            .cycle()
+            .take(prefix)
+            .collect();
+        for (index, tokens) in context_ids.chunks(QWEN38_PREFILL_CHUNK_ROWS).enumerate() {
+            append_prompt(
+                &mut model,
+                &batch,
+                &mut prompt,
+                0,
+                index * QWEN38_PREFILL_CHUNK_ROWS,
+                tokens,
+            )?;
+        }
+        let node_tokens = &fixture.tokens[3973..3973 + TREE_NODES];
+        let chunk = [AttentionChunk::new(&batch, 0, prefix, TREE_NODES)?];
+        let tree_layout = VerificationLayout::new_tree(&chunk)?;
+        model.stage_verifications(&tree_layout, &mut packed, node_tokens)?;
+        let positions = paths
+            .iter()
+            .map(|path| i32::try_from(prefix + path.len()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        packed.lengths.copy_from_host(&positions, model.stream())?;
+        model.forward_verifications_with_tree(&tree_layout, &mut packed, None, Some(tree))?;
+        let actual = read_logits(&packed.logits, model.stream(), TREE_NODES * VOCAB_SIZE)?;
+        let mut saved = model.prefix_state()?;
+        model.save_prefix(0, &mut saved)?;
+        for (node, path) in paths.iter().enumerate() {
+            let branch: Vec<_> = path.iter().map(|&row| node_tokens[row]).collect();
+            let one = AttentionChunk::new(&batch, 0, prefix, branch.len())?;
+            let reference = model.verify_suffix(&one, &mut linear, &branch)?;
+            let wanted = read_logits(
+                reference.logits(),
+                reference.stream(),
+                branch.len() * VOCAB_SIZE,
+            )?;
+            compare(
+                &actual[node * VOCAB_SIZE..(node + 1) * VOCAB_SIZE],
+                &wanted[(branch.len() - 1) * VOCAB_SIZE..],
+                &format!("independent target tree node {node} at {prefix}"),
+            )?;
+            reference.commit(branch.len())?;
+            let next = AttentionChunk::new(&batch, 0, prefix + branch.len(), 1)?;
+            let follow = [fixture.tokens[4012 + node]];
+            let continuation = model.verify_suffix(&next, &mut linear, &follow)?;
+            let expected_next =
+                read_logits(continuation.logits(), continuation.stream(), VOCAB_SIZE)?;
+            continuation.commit(0)?;
+            model.restore_prefix(0, &saved)?;
+
+            model.commit_tree(&tree_layout, path, &packed.updates)?;
+            let continuation = model.verify_suffix(&next, &mut linear, &follow)?;
+            let actual_next =
+                read_logits(continuation.logits(), continuation.stream(), VOCAB_SIZE)?;
+            compare(
+                &actual_next,
+                &expected_next,
+                &format!("tree commit continuation {node} at {prefix}"),
+            )?;
+            continuation.commit(0)?;
+            model.restore_prefix(0, &saved)?;
+        }
+        // One nine-row, one-fork graph serves as the timing control.
+        let ordinary = [AttentionChunk::new(&batch, 0, prefix, 9)?];
+        let control_layout = VerificationLayout::new(&ordinary)?.with_forks(7, 2)?;
+        model.stage_verifications(&control_layout, &mut linear, &node_tokens[..9])?;
+        linear.ancestors.copy_from_host(&[3], model.stream())?;
+        let shared = prefix + 3;
+        let lengths = [
+            i32::try_from(prefix + 1)?,
+            i32::try_from(prefix + 2)?,
+            i32::try_from(prefix + 3)?,
+            i32::try_from(prefix + 4)?,
+            i32::try_from(prefix + 5)?,
+            i32::try_from(prefix + 6)?,
+            i32::try_from(prefix + 7)?,
+            i32::try_from(shared + 1)?,
+            i32::try_from(shared + 2)?,
+        ];
+        linear.lengths.copy_from_host(&lengths, model.stream())?;
+        model.stream().sync()?;
+        Q35Graph::begin_capture(model.stream())?;
+        let forward =
+            model.forward_verifications_with_tree(&tree_layout, &mut packed, None, Some(tree));
+        let captured = Q35Graph::end_capture(model.stream());
+        forward?;
+        let tree_graph = captured?;
+        Q35Graph::begin_capture(model.stream())?;
+        let forward = model.forward_verifications(&control_layout, &mut linear, None);
+        let captured = Q35Graph::end_capture(model.stream());
+        forward?;
+        let control = captured?;
+        let mut elapsed = [Vec::new(), Vec::new()];
+        let graphs = [&tree_graph, &control];
+        for round in 0..8 {
+            for visit in 0..2 {
+                let selected = (round + visit) % 2;
+                let graph = graphs[selected];
+                graph.launch(model.stream())?;
+                model.stream().sync()?;
+                let start = Instant::now();
+                graph.launch(model.stream())?;
+                model.stream().sync()?;
+                elapsed[selected].push(start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        for samples in &mut elapsed {
+            samples.sort_by(f64::total_cmp);
+        }
+        let median = |samples: &[f64]| (samples[3] + samples[4]) / 2.;
+        println!(
+            "TREE_VERDICT prefix={prefix} nodes={TREE_NODES} exact_logits={} exact_commit_logits={} tree_ms={:.3} one_fork_ms={:.3}",
+            actual.len(),
+            TREE_NODES * VOCAB_SIZE,
+            median(&elapsed[0]),
+            median(&elapsed[1])
+        );
+    }
+    Ok(())
+}

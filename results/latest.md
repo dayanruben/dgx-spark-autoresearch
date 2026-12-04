@@ -1,5 +1,73 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Opt-in DFlash2 tree serving
+
+`serve --nvfp4 --dflash2 --dflash2-tree` enables a 21-node single-request
+verifier. The extra KV shadow pages and verifier workspace are reserved
+only with the flag. The worker uses the standard fork if requests overlap,
+for two seconds after the overlapping workload goes idle, and above a
+32,768-token prefix. All six test slots retained their 262,144-token
+capacity. The loopback health endpoint reported the new engine mode.
+
+The live fallback check served two overlapping requests and a third
+immediately after them with zero tree rounds. It used three tree rounds
+after 2.2 seconds of idle time and returned to the standard fork for a
+49,071-token input. All five requests returned 24 output tokens each.
+
+The real-weight GPU check matched 15,644,160 verifier logits and
+15,644,160 continuation logits bit for bit against independent paths.
+It used 9,122-, 18,207-, and 32,767-token prefixes. Release build,
+strict Clippy, 27 Qwen unit tests, five serving conformance tests, and
+25 formal specs with 31 mutation checks passed. Bounded cycle receipts
+span `cycle-20261203-213005.json` through `cycle-20261203-213230.json`.
+
+The fork and tree replays used the same binary built from `3687b44` plus the
+serving patch, the NVIDIA Sync NVFP4 target `dbb8f445`, the DFlash2 draft
+`50307d4c`, and E4M3 KV. Each replay ran three fixed-history coding turns
+at temperature zero with seed 42 and up to 96 output tokens per turn.
+The first prompt had 9,122 tokens in the short replay and 18,207 in the
+long replay. Each concurrency sweep measured the initial cold turn and
+two warm turns. The short sweep ran fork first and the long sweep ran
+tree first. The pinned external providers received matched requests
+and could produce different token streams.
+
+| First prompt | Clients | Aggregate tok/s, fork / tree / vLLM | Cold decode tok/s per stream, fork / tree / vLLM | Warm decode tok/s per stream, fork / tree / vLLM |
+| ---: | ---: | ---: | ---: | ---: |
+| 9,122 | 1 | 22.02 / 23.98 / 14.30 | 40.83 / 45.61 / 44.20 | 28.35 / 33.48 / 31.04 |
+| 9,122 | 4 | 67.78 / 68.90 / 27.67 | 32.54 / 30.81 / 34.88 | 22.05 / 21.63 / 15.22 |
+| 9,122 | 8 | 96.91 / 91.29 / 29.78 | 24.55 / 24.47 / 14.78 | 20.07 / 22.46 / 7.14 |
+| 18,207 | 1 | 15.85 / 16.90 / 10.81 | 39.28 / 45.68 / 43.05 | 32.87 / 38.75 / 28.92 |
+| 18,207 | 4 | 48.07 / 48.37 / 19.92 | 26.45 / 27.23 / 24.65 | 24.39 / 24.19 / 15.52 |
+| 18,207 | 8 | 70.46 / 70.85 / 29.72 | 22.28 / 21.75 / 14.40 | 17.49 / 15.37 / 9.56 |
+
+Both sweeps matched all 78 native completions. At one client, verification
+rounds fell from 57 to 47 for the short prompt and 52 to 43 for the long
+prompt. Both four- and eight-client sweeps used zero tree rounds. The
+matched short llama.cpp reference reached 31.24 and 19.31 cold decode
+tok/s per stream and 12.98 and 22.23 aggregate tok/s at one and four
+clients, respectively.
+
+The trial's median single-client time to first token was 3,509 ms cold and
+124 ms warm for the short prompt, and 7,697 ms cold and 149 ms warm for
+the long prompt. Pinned vLLM measured 6,780 / 1,412 ms and 11,989 / 1,026 ms
+on the same respective turns. The native fork retained a shorter p95
+interval between SSE deltas on both single-client prompts. The tree
+emits more tokens per verifier round, with longer gaps between groups.
+
+The short four-client cold decode rate remained below pinned vLLM.
+Concurrent measurements used one pair per prompt length. The variation
+in the eight-client short replay occurred with the tree disabled by
+admission. GPU kernel counters and quality at full context remain
+unmeasured for this serving change.
+
+Short replay receipts are `cycle-20261203-213314.json` and
+`cycle-20261203-213410.json`. Long replay receipts are
+`cycle-20261203-213505.json` and `cycle-20261203-213616.json`.
+The runtime SHA-256 starts with `5471abfb542448c2` and the tested source
+patch SHA-256 starts with `2ab062f89bea3ed9`. Preflight checked the
+GB10 UUID, SM 12.1, idle compute, and OS-visible memory. Postflight found
+no active compute processes.
+
 ## 2026-12-03 Joint planning for nine-row DFlash2 verification
 
 The nine-row control chooses a greedy main path and scores where

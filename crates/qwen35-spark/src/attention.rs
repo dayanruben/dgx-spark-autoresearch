@@ -24,7 +24,32 @@ use crate::{
 pub const PAGE_TOKENS: usize = 16;
 /// E4M3 bytes per page and layer, storing K and V together for each head and token.
 pub const PAGE_BYTES: usize = 2 * NUM_KEY_VALUE_HEADS * PAGE_TOKENS * HEAD_DIM;
+pub(crate) const TREE_NODES: usize = 21;
+pub(crate) const MAX_TREE_LINEAGE: usize = MAX_ROWS;
 pub(crate) const VERIFICATION_SHADOW_PAGES: usize = 2 * QWEN38_MAX_SLOTS;
+const TREE_SHADOW_PAGES: usize = 2 * TREE_NODES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerificationMode {
+    Fork,
+    Tree,
+}
+
+impl VerificationMode {
+    pub(crate) fn shadow_pages(self) -> usize {
+        match self {
+            Self::Fork => VERIFICATION_SHADOW_PAGES,
+            Self::Tree => TREE_SHADOW_PAGES,
+        }
+    }
+
+    fn partial_rows(self) -> usize {
+        match self {
+            Self::Fork => MAX_ROWS,
+            Self::Tree => TREE_NODES.max(MAX_ROWS),
+        }
+    }
+}
 /// BF16 width of the attention result.
 pub const ATTENTION_WIDTH: usize = NUM_ATTENTION_HEADS * HEAD_DIM;
 /// BF16 width of the merged query, output gate, key, and value projection.
@@ -44,6 +69,43 @@ const MIN_PREFILL_SPLIT_PAGES: usize = 128 / PAGE_TOKENS;
 const PREFILL_PARTIAL_ROWS: usize = PREFILL_SPLITS * 64 / QUERY_GROUP;
 
 unsafe extern "C" {
+    fn qwen38_tree_page_table(
+        live: *const i32,
+        tree: *mut i32,
+        lengths: *const i32,
+        first_page: i32,
+        stride: i32,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_tree_attention(
+        input: *const u16,
+        q_weight: *const u16,
+        k_weight: *const u16,
+        rope: *const u16,
+        live_table: *const i32,
+        tree_table: *const i32,
+        stride: i32,
+        lengths: *const i32,
+        parents: *const i32,
+        q: *mut u16,
+        gate: *mut u16,
+        cache: *mut u8,
+        output: *mut u16,
+        partials: *mut f32,
+        rows: i32,
+        splits: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_tree_cache_commit(
+        cache: *mut u8,
+        live: *const i32,
+        first_page: i32,
+        prefix: i32,
+        accepted: i32,
+        nodes: *const i32,
+        stream: Qwen35Stream,
+    ) -> i32;
     fn qwen38_branch_page_table(
         table: *const i32,
         lengths: *const i32,
@@ -184,14 +246,54 @@ impl AttentionCache {
     /// # Errors
     /// Returns an error for an invalid page count or failed CUDA operation.
     pub fn alloc(pages: usize, stream: &Q35Stream) -> Result<Self> {
+        Self::alloc_with_shadow(pages, VERIFICATION_SHADOW_PAGES, stream)
+    }
+
+    pub(crate) fn alloc_with_shadow(
+        pages: usize,
+        shadow_pages: usize,
+        stream: &Q35Stream,
+    ) -> Result<Self> {
         ensure!(
             (1..=MAX_PAGES).contains(&pages),
             "invalid Qwen attention arena size {pages} pages"
         );
         Ok(Self {
-            data: Q35Buf::alloc_zeroed((pages + VERIFICATION_SHADOW_PAGES) * PAGE_BYTES, stream)?,
+            data: Q35Buf::alloc_zeroed((pages + shadow_pages) * PAGE_BYTES, stream)?,
             pages,
         })
+    }
+
+    pub(crate) fn commit_tree(
+        &mut self,
+        layout: &VerificationLayout<'_>,
+        path: &[i32],
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let batch = layout.batch;
+        let span = &layout.spans()[0];
+        ensure!(
+            layout.count == 1
+                && layout.rows == TREE_NODES
+                && layout.fork_rows == 0
+                && batch.arena_pages == self.pages
+                && span.prefix + path.len() <= batch.context,
+            "invalid Qwen KV tree commit"
+        );
+        // SAFETY: The caller validated the accepted tree path. The private
+        // source pages and the destination slot are disjoint.
+        let code = unsafe {
+            qwen38_tree_cache_commit(
+                self.data.as_mut_ptr(),
+                batch.table.as_ptr().wrapping_add(span.slot * batch.stride),
+                i32::try_from(self.pages)?,
+                i32::try_from(span.prefix)?,
+                i32::try_from(path.len())?,
+                path.as_ptr(),
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "commit verified Qwen attention tree")
     }
 
     pub(crate) fn commit_fork(
@@ -536,6 +638,18 @@ pub(crate) struct VerificationLayout<'a> {
 
 impl<'a> VerificationLayout<'a> {
     pub(crate) fn new(chunks: &[AttentionChunk<'a>]) -> Result<Self> {
+        Self::with_span_capacity(chunks, MAX_ROWS)
+    }
+
+    pub(crate) fn new_tree(chunks: &[AttentionChunk<'a>]) -> Result<Self> {
+        ensure!(
+            chunks.len() == 1 && chunks[0].rows == TREE_NODES,
+            "invalid single-request verification tree"
+        );
+        Self::with_span_capacity(chunks, TREE_NODES)
+    }
+
+    fn with_span_capacity(chunks: &[AttentionChunk<'a>], max_span: usize) -> Result<Self> {
         let first = chunks.first().context("missing verification suffix")?;
         ensure!(chunks.len() <= QWEN38_MAX_SLOTS, "too many verification suffixes");
         let mut spans = [VerificationSpan::default(); QWEN38_MAX_SLOTS];
@@ -544,7 +658,7 @@ impl<'a> VerificationLayout<'a> {
         for (span, chunk) in spans.iter_mut().zip(chunks) {
             let slot = chunk.slot;
             ensure!(
-                std::ptr::eq(first.batch, chunk.batch) && !slots[slot] && chunk.rows <= MAX_ROWS,
+                std::ptr::eq(first.batch, chunk.batch) && !slots[slot] && chunk.rows <= max_span,
                 "verification suffixes must have distinct slots in the same arena"
             );
             slots[slot] = true;
@@ -620,6 +734,49 @@ impl<'a> VerificationLayout<'a> {
             lengths,
             shadow,
             ancestors,
+            tree: None,
+        })
+    }
+
+    pub(crate) fn prepare_tree<'b>(
+        &'b self,
+        lengths: &'b Q35Buf<i32>,
+        ancestors: &'b Q35Buf<i32>,
+        shadow: &'b mut Q35Buf<i32>,
+        tree: TreeMetadata<'b>,
+        stream: &Q35Stream,
+    ) -> Result<VerificationPlan<'b, 'a>> {
+        let batch = self.batch;
+        ensure!(
+            self.count == 1
+                && self.fork_rows == 0
+                && self.rows == TREE_NODES
+                && shadow.len() >= self.rows * batch.stride
+                && lengths.len() >= self.rows
+                && tree.parents.len() >= self.rows
+                && tree.lineage.len() >= self.rows * MAX_ROWS,
+            "incompatible Qwen tree workspace"
+        );
+        let slot = self.spans()[0].slot;
+        // SAFETY: Buffers cover the fixed tree and the validated slot's arena.
+        let code = unsafe {
+            qwen38_tree_page_table(
+                batch.table.as_ptr().wrapping_add(slot * batch.stride),
+                shadow.as_mut_ptr(),
+                lengths.as_ptr(),
+                i32::try_from(batch.arena_pages)?,
+                i32::try_from(batch.stride)?,
+                i32::try_from(self.rows)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "stage the speculative tree page table")?;
+        Ok(VerificationPlan {
+            layout: self,
+            lengths,
+            shadow,
+            ancestors,
+            tree: Some(tree),
         })
     }
 
@@ -648,11 +805,18 @@ impl<'a> VerificationLayout<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TreeMetadata<'a> {
+    pub(crate) parents: &'a Q35Buf<i32>,
+    pub(crate) lineage: &'a Q35Buf<i32>,
+}
+
 pub(crate) struct VerificationPlan<'a, 'batch> {
     pub(crate) layout: &'a VerificationLayout<'batch>,
     lengths: &'a Q35Buf<i32>,
     shadow: &'a Q35Buf<i32>,
     pub(crate) ancestors: &'a Q35Buf<i32>,
+    pub(crate) tree: Option<TreeMetadata<'a>>,
 }
 
 struct AttentionQuery {
@@ -747,9 +911,12 @@ impl AttentionScratch {
         Self::alloc_with_partials(rows, rows.max(MAX_SPLITS))
     }
 
-    pub(crate) fn alloc_verification(rows: usize) -> Result<Self> {
-        ensure!((1..=QWEN38_VERIFICATION_ROWS).contains(&rows), "invalid verification attention row count {rows}");
-        Self::alloc_with_partials(rows, rows.min(MAX_ROWS) * MAX_SPLITS)
+    pub(crate) fn alloc_verification(rows: usize, mode: VerificationMode) -> Result<Self> {
+        ensure!(
+            (1..=QWEN38_VERIFICATION_ROWS).contains(&rows),
+            "invalid verification attention row count {rows}"
+        );
+        Self::alloc_with_partials(rows, rows.min(mode.partial_rows()) * MAX_SPLITS)
     }
 
     fn alloc_with_partials(rows: usize, partial_rows: usize) -> Result<Self> {
@@ -835,6 +1002,37 @@ impl PagedAttention {
                 && cache.pages == batch.arena_pages && rope.positions >= batch.context,
             "incompatible Qwen verification attention buffers"
         );
+        if let Some(tree) = plan.tree {
+            let splits = MAX_SPLITS.min(batch.context.div_ceil(SPLIT_TILE));
+            ensure!(
+                scratch.partials.len() >= rows * splits * NUM_ATTENTION_HEADS * (HEAD_DIM + 2),
+                "incompatible Qwen tree attention reductions"
+            );
+            let slot = plan.layout.spans()[0].slot;
+            // SAFETY: prepare_tree checked the fixed topology storage and cache rows.
+            let code = unsafe {
+                qwen38_tree_attention(
+                    qkv.as_ptr(),
+                    self.q_weight.as_ptr(),
+                    self.k_weight.as_ptr(),
+                    rope.table.as_ptr(),
+                    batch.table.as_ptr().wrapping_add(slot * batch.stride),
+                    plan.shadow.as_ptr(),
+                    i32::try_from(batch.stride)?,
+                    plan.lengths.as_ptr(),
+                    tree.parents.as_ptr(),
+                    scratch.q.as_mut_ptr(),
+                    scratch.gate.as_mut_ptr(),
+                    cache.data.as_mut_ptr(),
+                    scratch.output.as_mut_ptr(),
+                    scratch.partials.as_mut_ptr(),
+                    i32::try_from(rows)?,
+                    i32::try_from(splits)?,
+                    stream.raw(),
+                )
+            };
+            return check_cuda(code, "verify Qwen tree attention");
+        }
         // Each suffix is launched independently. Its active KV can fit in
         // L2 even when the arena reserves the model's full context.
         let pipeline_context = if plan.layout.uses_overlap() {

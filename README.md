@@ -12,6 +12,9 @@ model quality, or serving functionality.
 
 ## Measured performance on DGX Spark
 
+The [opt-in DFlash2 tree results](results/latest.md#2026-12-03-opt-in-dflash2-tree-serving)
+test wider speculative verification for single-stream decoding and measure its
+effect on concurrent serving.
 The [six-slot DFlash2 results](results/latest.md#2026-12-03-six-resident-slots-for-nvidia-qwen-dflash2)
 measure admission latency, throughput, and streaming gaps at eight clients.
 The [verifier sampling results](results/latest.md#2026-12-03-batched-qwen-verifier-sampling)
@@ -252,6 +255,16 @@ set the slot count explicitly.
 
 The worker shares completed prompt prefixes and uses the same target arithmetic
 during speculative and one-token decoding. `/health` reports the selected mode.
+
+Add `--dflash2-tree` to try the 21-node verifier for a single greedy request.
+The worker uses the standard fork for concurrent requests, for two seconds after
+an overlapping workload becomes idle, and for prefixes above 32,768 tokens.
+Each slot still reserves 262,144 tokens. The opt-in mode reports
+`qwen38_nvfp4_dflash2_tree` at `/health`.
+
+```bash
+./target/release/qwen35-spark serve --nvfp4 --dflash2 --dflash2-tree --host 127.0.0.1 --port 8002
+```
 
 For a checkout with the historical `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` checkpoint:
 

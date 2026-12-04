@@ -5,14 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use ds_config::qwen35::{CONTEXT_LENGTH, VOCAB_SIZE};
 
-use crate::{QWEN38_MAX_SLOTS, QWEN38_PREFILL_CHUNK_ROWS};
 use crate::attention::{
-    AttentionBatch, AttentionChunk, AttentionRow, PAGE_TOKENS, same_prefill_partition,
+    AttentionBatch, AttentionChunk, AttentionRow, PAGE_TOKENS, VerificationMode, same_prefill_partition,
 };
 use crate::cuda::{Q35Buf, Q35Graph, Q35Stream, check_cuda, ffi};
 use crate::decode::{
@@ -27,6 +26,7 @@ use crate::engine::{
 use crate::gdn::{GdnSlotMap, PREFILL_TILE_ROWS};
 use crate::server::{self, GenerationEvents, ServerConfig, ServingConfig, ServingEngine};
 use crate::tokenizer::Qwen35Tokenizer;
+use crate::{QWEN38_MAX_SLOTS, QWEN38_PREFILL_CHUNK_ROWS};
 
 /// Advertised ID for the fixed NVIDIA checkpoint.
 pub const MODEL_ID: &str = "nvidia/Qwen3.8-27B-NVFP4";
@@ -36,6 +36,10 @@ const CHUNK: usize = QWEN38_PREFILL_CHUNK_ROWS;
 // Keep the packed projection path and the 32-thread RMS reduction of a full tile.
 const MIN_CHECKPOINT_SUFFIX: usize = 17;
 const VERIFICATION_WIDTH: usize = DRAFT_TOKENS + 1;
+// Restrict the wider verifier to the short-context region. Beyond it the
+// normal fork continues to serve the full configured context.
+const TREE_PREFIX_LIMIT: usize = 32_768;
+const TREE_IDLE_COOLDOWN: Duration = Duration::from_secs(2);
 const PAGES_PER_SLOT: usize = CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
 const GPU_TOP_K: i32 = 64;
 
@@ -52,13 +56,21 @@ pub fn run_server(config: ServerConfig, max_slots: usize) -> Result<()> {
 /// # Errors
 /// Returns an error if either checkpoint cannot load or the server cannot start.
 pub fn run_server_with_dflash2(config: ServerConfig, max_slots: usize) -> Result<()> {
-    serve(config, max_slots, DecodeMode::Speculative)
+    serve(config, max_slots, DecodeMode::Speculative { tree: false })
+}
+
+/// Serve with the experimental single-request `DFlash2` verification tree.
+///
+/// # Errors
+/// Returns an error if either checkpoint cannot load or the server cannot start.
+pub fn run_server_with_dflash2_tree(config: ServerConfig, max_slots: usize) -> Result<()> {
+    serve(config, max_slots, DecodeMode::Speculative { tree: true })
 }
 
 #[derive(Clone, Copy)]
 enum DecodeMode {
     Packed,
-    Speculative,
+    Speculative { tree: bool },
 }
 
 fn serve(mut config: ServerConfig, max_slots: usize, mode: DecodeMode) -> Result<()> {
@@ -97,7 +109,7 @@ impl Handle {
     fn load(max_slots: usize, mode: DecodeMode) -> Result<Self> {
         let limit = match mode {
             DecodeMode::Packed => crate::engine::MAX_DECODE_BATCH,
-            DecodeMode::Speculative => QWEN38_MAX_SLOTS,
+            DecodeMode::Speculative { .. } => QWEN38_MAX_SLOTS,
         };
         ensure!(
             (1..=limit).contains(&max_slots),
@@ -148,7 +160,8 @@ impl ServingEngine for Handle {
         ServingConfig {
             mode: match self.mode {
                 DecodeMode::Packed => "qwen38_nvfp4",
-                DecodeMode::Speculative => "qwen38_nvfp4_dflash2",
+                DecodeMode::Speculative { tree: false } => "qwen38_nvfp4_dflash2",
+                DecodeMode::Speculative { tree: true } => "qwen38_nvfp4_dflash2_tree",
             },
             context_length: CONTEXT_LENGTH,
             temperature: 1.0,
@@ -532,12 +545,44 @@ struct Worker {
     sampler: Sampler,
     queue: VecDeque<Request>,
     next_prefill: usize,
+    tree_admission: Option<TreeAdmission>,
+}
+
+#[derive(Default)]
+struct TreeAdmission {
+    overlapped: bool,
+    last_overlap_end: Option<Instant>,
+}
+
+impl TreeAdmission {
+    fn idle(&mut self, now: Instant) {
+        if self.overlapped {
+            self.last_overlap_end = Some(now);
+        }
+        self.overlapped = false;
+    }
+
+    fn observe(&mut self, active_or_queued: usize) {
+        self.overlapped |= active_or_queued > 1;
+    }
+
+    fn allows_tree(&self, now: Instant, ready: usize, active: usize, prefix: usize) -> bool {
+        ready == 1
+            && active == 1
+            && prefix <= TREE_PREFIX_LIMIT
+            && !self.overlapped
+            && self
+                .last_overlap_end
+                .is_none_or(|end| now.saturating_duration_since(end) >= TREE_IDLE_COOLDOWN)
+    }
 }
 
 impl Worker {
     fn load(count: usize, tokenizer: Arc<Qwen35Tokenizer>, mode: DecodeMode) -> Result<Self> {
         let arena_pages = count * PAGES_PER_SLOT + 1;
-        let model = Qwen38Decode::load(count, arena_pages, CONTEXT_LENGTH)?;
+        let tree = matches!(mode, DecodeMode::Speculative { tree: true });
+        let verifier = if tree { VerificationMode::Tree } else { VerificationMode::Fork };
+        let model = Qwen38Decode::load_with_verifier(count, arena_pages, CONTEXT_LENGTH, verifier)?;
         let pages: Vec<Vec<_>> = (0..count)
             .map(|slot| (slot * PAGES_PER_SLOT + 1..=(slot + 1) * PAGES_PER_SLOT).collect())
             .collect();
@@ -555,7 +600,7 @@ impl Worker {
         let sampler = Sampler::new(count)?;
         let mut speculation = match mode {
             DecodeMode::Packed => None,
-            DecodeMode::Speculative => Some(Qwen38Speculation::load(&model, count)?),
+            DecodeMode::Speculative { .. } => Some(Qwen38Speculation::load(&model, count)?),
         };
         let draft_bytes = speculation
             .as_ref()
@@ -582,12 +627,16 @@ impl Worker {
             sampler,
             queue: VecDeque::new(),
             next_prefill: 0,
+            tree_admission: tree.then(TreeAdmission::default),
         })
     }
 
     fn run(&mut self, rx: &Receiver<Command>, metrics: &EngineMetrics) -> Result<()> {
         loop {
             if self.slots.iter().all(|slot| slot.job.is_none()) && self.queue.is_empty() {
+                if let Some(admission) = &mut self.tree_admission {
+                    admission.idle(Instant::now());
+                }
                 match rx.recv() {
                     Ok(Command::Submit(request)) => self.queue.push_back(request),
                     Ok(Command::Shutdown) | Err(_) => return Ok(()),
@@ -609,10 +658,11 @@ impl Worker {
                 }
             }
             self.admit(metrics)?;
-            metrics.active_slots.store(
-                self.slots.iter().filter(|slot| slot.job.is_some()).count(),
-                Ordering::Relaxed,
-            );
+            let active_slots = self.slots.iter().filter(|slot| slot.job.is_some()).count();
+            if let Some(admission) = &mut self.tree_admission {
+                admission.observe(active_slots + self.queue.len());
+            }
+            metrics.active_slots.store(active_slots, Ordering::Relaxed);
             self.advance_prefill(metrics)?;
             self.advance_decode(metrics)?;
         }
@@ -928,9 +978,10 @@ impl Worker {
         // Prefill advances before decode, and queued requests wait for a slot.
         // Only ready slots enter the verifier and commit state.
         ready.iter().all(|&slot| {
-            self.slots[slot].job.as_ref().is_some_and(|job| {
-                job.can_verify_draft() && draft.ready(slot, job.position)
-            })
+            self.slots[slot]
+                .job
+                .as_ref()
+                .is_some_and(|job| job.can_verify_draft() && draft.ready(slot, job.position))
         })
     }
 
@@ -942,12 +993,25 @@ impl Worker {
         metrics: &EngineMetrics,
     ) -> Result<()> {
         let start = Instant::now();
+        let tree = self.tree_admission.as_ref().is_some_and(|admission| {
+            let active = self.slots.iter().filter(|slot| slot.job.is_some()).count();
+            admission.allows_tree(start, indices.len(), active, lengths[0] - 1)
+        });
         let draft = self
             .speculation
             .as_mut()
             .context("missing speculative workspace")?;
-        let chunks = verification_chunks(&self.prefill, indices, lengths, VERIFICATION_WIDTH)?;
-        let scores = draft.score(&mut self.model, &chunks, anchors)?;
+        let width = if tree {
+            crate::attention::TREE_NODES
+        } else {
+            VERIFICATION_WIDTH
+        };
+        let chunks = verification_chunks(&self.prefill, indices, lengths, width)?;
+        let scores = if tree {
+            draft.score_tree(&mut self.model, &chunks, anchors[0])?
+        } else {
+            draft.score(&mut self.model, &chunks, anchors)?
+        };
         let mut committed = [0; QWEN38_MAX_SLOTS];
         let mut produced = 0;
         for ((&index, score), count) in indices.iter().zip(&scores).zip(&mut committed) {
@@ -966,7 +1030,12 @@ impl Worker {
                 slot.job = None;
             }
         }
-        draft.commit(&mut self.model, &chunks, &committed[..chunks.len()])?;
+        if tree {
+            draft.commit_tree(&mut self.model, &chunks, committed[0])?;
+            metrics.dflash2_tree_rounds.fetch_add(1, Ordering::Relaxed);
+        } else {
+            draft.commit(&mut self.model, &chunks, &committed[..chunks.len()])?;
+        }
         metrics.dflash2_batches[chunks.len() - 1].fetch_add(1, Ordering::Relaxed);
         metrics.dflash2_proposed_total.fetch_add(
             u64::try_from(chunks.len() * DRAFT_TOKENS)?,
@@ -1157,6 +1226,23 @@ fn sample_full(logits: &[u16], params: &SamplingParams, mut seed: u64) -> Result
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tree_admission_requires_a_quiet_single_request() {
+        let mut admission = super::TreeAdmission::default();
+        let start = super::Instant::now();
+        let limit = super::TREE_PREFIX_LIMIT;
+        assert!(admission.allows_tree(start, 1, 1, limit));
+        assert!(!admission.allows_tree(start, 1, 1, limit + 1));
+        assert!(!admission.allows_tree(start, 1, 2, limit));
+        admission.observe(2);
+        admission.observe(1);
+        assert!(!admission.allows_tree(start, 1, 1, limit));
+        admission.idle(start);
+        assert!(!admission.allows_tree(start, 1, 1, limit));
+        let recovered = start + super::TREE_IDLE_COOLDOWN;
+        assert!(admission.allows_tree(recovered, 1, 1, limit));
+    }
     use std::io::Write as _;
     use std::path::Path;
     use std::process::Command;

@@ -310,11 +310,15 @@ fn write_sse_event(stream: &mut TcpStream, event: &str, payload: &Value) -> Resu
 }
 
 fn write_dflash2_metrics(body: &mut String, m: &EngineMetrics, mode: &str) {
-    if mode == "qwen38_nvfp4_dflash2" {
+    if matches!(mode, "qwen38_nvfp4_dflash2" | "qwen38_nvfp4_dflash2_tree") {
         for (i, count) in m.dflash2_batches.iter().enumerate() {
             let _ = writeln!(body, "qwen38_dflash2_batches_total{{requests=\"{}\"}} {}", i + 1, count.load(Ordering::Relaxed));
         }
         let _ = writeln!(body, "qwen38_dflash2_proposed_tokens_total {}", m.dflash2_proposed_total.load(Ordering::Relaxed));
+        let _ = writeln!(
+            body, "qwen38_dflash2_tree_rounds_total {}",
+            m.dflash2_tree_rounds.load(Ordering::Relaxed)
+        );
         let _ = writeln!(body, "qwen38_dflash2_matched_tokens_total {}", m.dflash2_matched_total.load(Ordering::Relaxed));
     }
 }

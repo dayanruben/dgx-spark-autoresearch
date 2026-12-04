@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     QWEN38_MAX_SLOTS, QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
+    attention::{TREE_NODES, TreeMetadata, VerificationMode},
     cuda::{Q35Graph, check_cuda, ffi},
     decode::{PrefillCheckpoint, PromptOutput, Qwen38PromptScratch},
     dflash2::{DFlash2Context, DFlash2ContextUpdate, DFlash2Draft, DFlashForkOutput, DRAFT_TOKENS},
@@ -20,11 +21,13 @@ const FORK_ROWS: usize = 2;
 const PRIMARY_ROWS: usize = WIDTH - FORK_ROWS;
 const SPECULATIVE_GRAPH: u16 = 1 << QWEN38_MAX_SLOTS;
 const OVERLAP_GRAPH: u16 = SPECULATIVE_GRAPH << 1;
+const TREE_GRAPH: u16 = OVERLAP_GRAPH << 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Replay {
     TargetStep,
     Draft,
+    Tree,
 }
 
 fn slot_mask(layout: &VerificationLayout<'_>) -> u16 {
@@ -69,6 +72,13 @@ pub(crate) struct Qwen38Speculation {
     sample_stripe_ids: Q35Buf<i32>,
     committed_features: DFlash2Features,
     selected_ancestors: [usize; QWEN38_MAX_SLOTS],
+    tree: Option<TreeWorkspace>,
+}
+
+struct TreeWorkspace {
+    parents: Q35Buf<i32>,
+    lineage: Q35Buf<i32>,
+    path: [usize; WIDTH],
 }
 
 impl Qwen38Speculation {
@@ -83,6 +93,16 @@ impl Qwen38Speculation {
                 .map(|_| draft.context())
                 .collect::<Result<Vec<_>>>()
         };
+        let tree = (model.verification_mode == VerificationMode::Tree)
+            .then(|| -> Result<TreeWorkspace> {
+                Ok(TreeWorkspace {
+                    parents: Q35Buf::alloc(TREE_NODES)?,
+                    lineage: Q35Buf::alloc(TREE_NODES * crate::attention::MAX_TREE_LINEAGE)?,
+                    path: [0; WIDTH],
+                })
+            })
+            .transpose()?;
+        let capacity = (WIDTH * slots).max(if tree.is_some() { TREE_NODES } else { 0 });
         Ok(Self {
             graphs: HashMap::new(),
             warmed_draft_widths: 0,
@@ -91,14 +111,15 @@ impl Qwen38Speculation {
             saved_prompt: Vec::new(),
             draft,
             features: DFlash2Features::alloc(QWEN38_PREFILL_CHUNK_ROWS)?,
-            scratch: model.verification_scratch(WIDTH * slots)?,
+            scratch: model.verification_scratch(capacity)?,
             anchors: Q35Buf::alloc(slots)?,
             positions: Q35Buf::alloc(slots)?,
-            sampled: Q35Buf::alloc(WIDTH * slots)?,
-            sample_stripe_values: Q35Buf::alloc(WIDTH * slots * SM_COUNT)?,
-            sample_stripe_ids: Q35Buf::alloc(WIDTH * slots * SM_COUNT)?,
+            sampled: Q35Buf::alloc(capacity)?,
+            sample_stripe_values: Q35Buf::alloc(capacity * SM_COUNT)?,
+            sample_stripe_ids: Q35Buf::alloc(capacity * SM_COUNT)?,
             committed_features: DFlash2Features::alloc(WIDTH * slots)?,
             selected_ancestors: [0; QWEN38_MAX_SLOTS],
+            tree,
         })
     }
 
@@ -221,14 +242,12 @@ impl Qwen38Speculation {
         layout: &VerificationLayout<'_>,
         replay: Replay,
     ) -> Result<Q35Graph> {
-        let draft_width = if replay == Replay::Draft {
-            1_u16 << layout.spans().len()
-        } else {
+        let draft_width = if replay == Replay::TargetStep {
             0
+        } else {
+            1_u16 << layout.spans().len()
         };
         if draft_width & !self.warmed_draft_widths != 0 {
-            // Masks of the same width use the same draft GEMM dimensions,
-            // cuBLAS workspace, and stream. Warm them once before capture.
             self.propose(model, layout)?;
         }
         model.stream().sync()?;
@@ -236,6 +255,7 @@ impl Qwen38Speculation {
         Q35Graph::begin_capture(model.stream())?;
         let forward = match replay {
             Replay::Draft => self.forward(model, layout),
+            Replay::Tree => self.forward_tree(model, layout),
             Replay::TargetStep => {
                 model.forward_verifications(layout, &mut self.scratch, Some(&mut self.features))
             }
@@ -263,10 +283,12 @@ impl Qwen38Speculation {
             "Qwen replay requires live slots in ascending order"
         );
         let mut key = slot_mask(layout);
-        if replay == Replay::Draft {
-            key |= SPECULATIVE_GRAPH;
+        match replay {
+            Replay::Draft => key |= SPECULATIVE_GRAPH,
+            Replay::Tree => key |= TREE_GRAPH,
+            Replay::TargetStep => (),
         }
-        if layout.uses_overlap() {
+        if replay != Replay::Tree && layout.uses_overlap() {
             key |= OVERLAP_GRAPH;
         }
         if !self.graphs.contains_key(&key) {
@@ -330,6 +352,42 @@ impl Qwen38Speculation {
             model.stream(),
         )?;
         model.forward_verifications(layout, &mut self.scratch, Some(&mut self.features))?;
+        self.sample_layout(model, layout)
+    }
+
+    fn forward_tree(
+        &mut self,
+        model: &mut Qwen38Decode,
+        layout: &VerificationLayout<'_>,
+    ) -> Result<()> {
+        self.propose(model, layout)?;
+        let tree = self.tree.as_mut().context("missing tree workspace")?;
+        self.draft.plan_tree(
+            &self.positions,
+            &mut self.scratch.tokens,
+            &mut self.scratch.lengths,
+            &mut tree.parents,
+            &mut tree.lineage,
+            model.stream(),
+        )?;
+        let tree = TreeMetadata {
+            parents: &tree.parents,
+            lineage: &tree.lineage,
+        };
+        model.forward_verifications_with_tree(
+            layout,
+            &mut self.scratch,
+            Some(&mut self.features),
+            Some(tree),
+        )?;
+        self.sample_layout(model, layout)
+    }
+
+    fn sample_layout(
+        &mut self,
+        model: &Qwen38Decode,
+        layout: &VerificationLayout<'_>,
+    ) -> Result<()> {
         // SAFETY: The validated layout fits the verifier's logits and sampling buffers.
         // Each row has a disjoint output word and scratch for all SMs.
         let code = unsafe {
@@ -344,6 +402,99 @@ impl Qwen38Speculation {
             )
         };
         check_cuda(code, "sample target verification")
+    }
+
+    pub(crate) fn score_tree(
+        &mut self,
+        model: &mut Qwen38Decode,
+        chunks: &[AttentionChunk<'_>],
+        anchor: u32,
+    ) -> Result<[ScoredSuffix; QWEN38_MAX_SLOTS]> {
+        let layout = VerificationLayout::new_tree(chunks)?;
+        layout.validate_arena(model.rows, model.pages, model.positions)?;
+        ensure!(
+            chunks.len() == 1
+                && chunks[0].rows() == TREE_NODES
+                && self.ready(chunks[0].slot(), chunks[0].prefix())
+                && usize::try_from(anchor)? < VOCAB_SIZE,
+            "invalid single-request DFlash2 tree"
+        );
+        let stream = model.stream();
+        self.anchors.copy_from_host(&[anchor], stream)?;
+        self.positions
+            .copy_from_host(&[i32::try_from(chunks[0].prefix())?], stream)?;
+        self.launch(model, &layout, Replay::Tree)?;
+        let mut samples = [0i32; TREE_NODES];
+        let mut tokens = [0u32; TREE_NODES];
+        let mut parents = [0i32; TREE_NODES];
+        let stream = model.stream();
+        self.sampled.copy_to_host(&mut samples, stream)?;
+        self.scratch.tokens.copy_to_host(&mut tokens, stream)?;
+        let tree = self.tree.as_mut().context("missing tree workspace")?;
+        tree.parents.copy_to_host(&mut parents, stream)?;
+        stream.sync()?;
+        ensure!(
+            parents[0] == -1
+                && parents
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .all(|(row, &parent)| usize::try_from(parent).is_ok_and(|parent| parent < row))
+                && samples.iter().all(|&sample| sample >= 0),
+            "invalid verified DFlash2 tree ancestry"
+        );
+        let mut row = 0;
+        let mut out = [ScoredSuffix::default(); QWEN38_MAX_SLOTS];
+        let result = &mut out[0];
+        for step in 0..WIDTH {
+            tree.path[step] = row;
+            let sample = samples[row].cast_unsigned();
+            result.ids[step] = sample;
+            result.count = step + 1;
+            let Some(next) = (row + 1..TREE_NODES).find(|&child| {
+                usize::try_from(parents[child]).ok() == Some(row) && tokens[child] == sample
+            }) else {
+                break;
+            };
+            row = next;
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn commit_tree(
+        &mut self,
+        model: &mut Qwen38Decode,
+        chunks: &[AttentionChunk<'_>],
+        count: usize,
+    ) -> Result<()> {
+        let layout = VerificationLayout::new_tree(chunks)?;
+        let tree = self.tree.as_ref().context("missing tree workspace")?;
+        let path = tree
+            .path
+            .get(..count)
+            .context("invalid accepted tree path")?;
+        model.commit_tree(&layout, path, &self.scratch.updates)?;
+        if count != 0 {
+            for (position, &row) in path.iter().enumerate() {
+                self.committed_features.copy_rows(
+                    &self.features,
+                    row,
+                    1,
+                    position,
+                    model.stream(),
+                )?;
+            }
+            let span = &layout.spans()[0];
+            self.draft.append_context_rows(
+                &mut self.live[span.slot],
+                model,
+                chunks[0].prefix(),
+                self.committed_features.data(),
+                0..count,
+                count,
+            )?;
+        }
+        Ok(())
     }
 
     /// Verify one block per slot using the worker's stable full-context page table.

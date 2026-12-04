@@ -10,7 +10,7 @@ use crate::{
     QWEN38_PREFILL_CHUNK_ROWS,
     attention::{
         AttentionBatch, AttentionCache, AttentionChunk, AttentionRope, MAX_PAGES, PAGE_BYTES,
-        PAGE_TOKENS, VERIFICATION_SHADOW_PAGES,
+        PAGE_TOKENS, VerificationMode,
     },
     block::{
         DecodeActivations, FullAttentionBlock, FullAttentionBlockScratch,
@@ -46,6 +46,7 @@ enum Layer {
 #[derive(Debug)]
 pub struct Qwen38Decode {
     rows: usize,
+    verification_mode: VerificationMode,
     pages: usize,
     positions: usize,
     embeddings: Q35Buf<u16>,
@@ -113,6 +114,15 @@ impl Qwen38Decode {
     /// Returns an error for invalid geometry, unavailable weights, insufficient
     /// unified memory, or a failed device operation.
     pub fn load(rows: usize, pages: usize, positions: usize) -> Result<Self> {
+        Self::load_with_verifier(rows, pages, positions, VerificationMode::Fork)
+    }
+
+    pub(crate) fn load_with_verifier(
+        rows: usize,
+        pages: usize,
+        positions: usize,
+        verification_mode: VerificationMode,
+    ) -> Result<Self> {
         ensure!(
             (1..=MAX_ROWS).contains(&rows)
                 && (rows..=MAX_PAGES).contains(&pages)
@@ -126,7 +136,8 @@ impl Qwen38Decode {
         )?;
         let final_weights =
             checkpoint.bf16_tensor("model.language_model.norm.weight", &[HIDDEN_SIZE])?;
-        let state_bytes = ATTENTION_LAYERS * (pages + VERIFICATION_SHADOW_PAGES) * PAGE_BYTES
+        let shadow_pages = verification_mode.shadow_pages();
+        let state_bytes = ATTENTION_LAYERS * (pages + shadow_pages) * PAGE_BYTES
             + RECURRENT_LAYERS * GdnState::bytes(rows);
         let required = checkpoint
             .text_weight_bytes()?
@@ -151,7 +162,7 @@ impl Qwen38Decode {
                 let weights = FullAttentionBlock::upload(&checkpoint, layer, &stream)?;
                 layers.push(Layer::Attention(
                     weights,
-                    AttentionCache::alloc(pages, &stream)?,
+                    AttentionCache::alloc_with_shadow(pages, shadow_pages, &stream)?,
                 ));
             } else {
                 let weights = GdnBlock::upload(&checkpoint, layer, &stream)?;
@@ -161,6 +172,7 @@ impl Qwen38Decode {
         }
         let decoder = Self {
             rows,
+            verification_mode,
             pages,
             positions,
             embeddings,

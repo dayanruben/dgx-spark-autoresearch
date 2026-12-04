@@ -309,6 +309,125 @@ __global__ void plan_fork(
     lengths[target + primary_rows + 1] = first + 1;
 }
 
+struct Edge {
+    float score;
+    int parent, rank;
+};
+
+__device__ bool better(Edge a, Edge b) {
+    return a.score > b.score
+        || (a.score == b.score && (a.parent < b.parent
+        || (a.parent == b.parent && a.rank < b.rank)));
+}
+
+constexpr int Width = 32;
+constexpr int Nodes = 21;
+constexpr int Levels = Queries - 1;
+constexpr int RouteWidth = 16;
+constexpr int ShortAttentionTokens = 12288;
+
+__global__ void plan_tree(
+    const float* input, const int* candidates, const uint32_t* anchor, const int* position,
+    uint32_t* tokens, int* lengths, int* parents, int* routes) {
+    const int lane = threadIdx.x;
+    const int prefix = *position;
+    const float inverse_temperature = prefix <= ShortAttentionTokens ? 1.f / 1.25f : 1.f / 2.25f;
+    __shared__ int lineage[Nodes];
+    __shared__ unsigned children[Nodes], selected_tokens[Nodes];
+    __shared__ int to_depth_first[Nodes], from_depth_first[Nodes];
+    __shared__ float probability[Levels][Candidates][Candidates + 1];
+    __shared__ float mass[Nodes];
+    __shared__ int chosen[Nodes], depths[Nodes], ranks[Nodes];
+
+    if (lane < Candidates) {
+        for (int step = 0; step < Levels; ++step) {
+            const float* scores = input + (step * Candidates + lane) * Candidates;
+            float largest = scores[0];
+#pragma unroll
+            for (int rank = 1; rank < Candidates; ++rank) largest = fmaxf(largest, scores[rank]);
+            float total = 0.f;
+#pragma unroll
+            for (int rank = 0; rank < Candidates; ++rank) {
+                const float weight = __expf((scores[rank] - largest) * inverse_temperature);
+                probability[step][lane][rank] = weight;
+                total += weight;
+            }
+            const float inverse = 1.f / total;
+#pragma unroll
+            for (int rank = 0; rank < Candidates; ++rank) probability[step][lane][rank] *= inverse;
+        }
+    }
+    if (lane == 0) {
+        selected_tokens[0] = *anchor;
+        children[0] = 0;
+        lineage[0] = -1;
+        mass[0] = 1.f;
+        depths[0] = ranks[0] = chosen[0] = 0;
+    }
+    __syncwarp();
+    for (int node = 1; node < Nodes; ++node) {
+        Edge best{-1.f, Width, Candidates};
+        if (lane < node && depths[lane] < Levels) {
+            const auto* row = probability[depths[lane]][ranks[lane]];
+            const int used = chosen[lane];
+#pragma unroll
+            for (int rank = 0; rank < Candidates; ++rank) {
+                if (used & (1 << rank)) continue;
+                const Edge candidate{mass[lane] * row[rank], lane, rank};
+                if (better(candidate, best)) best = candidate;
+            }
+        }
+        for (int step = Width / 2; step; step /= 2) {
+            const Edge peer{
+                __shfl_down_sync(0xffffffffu, best.score, step),
+                __shfl_down_sync(0xffffffffu, best.parent, step),
+                __shfl_down_sync(0xffffffffu, best.rank, step),
+            };
+            if (better(peer, best)) best = peer;
+        }
+        if (lane == 0) {
+            const int step = depths[best.parent];
+            selected_tokens[node] = candidates[step * Candidates + best.rank];
+            lineage[node] = best.parent;
+            children[best.parent] |= 1u << node;
+            children[node] = 0;
+            chosen[best.parent] |= 1 << best.rank;
+            chosen[node] = 0;
+            depths[node] = step + 1;
+            ranks[node] = best.rank;
+            mass[node] = best.score;
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        unsigned visited = 0;
+        int node = 0;
+        for (int written = 0; written < Nodes; ++written) {
+            to_depth_first[node] = written;
+            from_depth_first[written] = node;
+            visited |= 1u << node;
+            if (written + 1 == Nodes) break;
+            while ((children[node] & ~visited) == 0) node = lineage[node];
+            node = __ffs(children[node] & ~visited) - 1;
+        }
+    }
+    __syncwarp();
+    if (lane < Nodes) {
+        const int node = from_depth_first[lane];
+        int parent = lineage[node];
+        parents[lane] = parent < 0 ? -1 : to_depth_first[parent];
+        tokens[lane] = selected_tokens[node];
+        const int depth = depths[node];
+        lengths[lane] = prefix + depth + 1;
+        int* route = routes + lane * RouteWidth;
+        route[0] = depth;
+        for (int edge = depth; edge > 0; --edge) {
+            route[edge] = to_depth_first[parent];
+            parent = lineage[parent];
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" int qwen38_dflash2_fork(
@@ -399,5 +518,18 @@ extern "C" int qwen38_dflash2_select(const BF* projected, const BF* predecessor,
     int requests, void* stream) {
     select_candidates<<<requests, Candidates * 32, 0, static_cast<cudaStream_t>(stream)>>>(
         projected, predecessor, successor, unary, ids, query_ids, tokens);
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_dflash2_plan_tree(
+    const BF* projected, const BF* predecessor, const BF* successor, const float* unary,
+    const int* ids, const uint32_t* anchor, const int* position, float* edges,
+    uint32_t* tokens, int* lengths, int* parents, int* routes, void* stream) {
+    const auto s = static_cast<cudaStream_t>(stream);
+    fork_candidate_edges<<<dim3(Levels, Candidates, 1), Candidates * 32, 0, s>>>(
+        projected, predecessor, successor, unary, ids, anchor, edges);
+    const auto valid = cudaGetLastError();
+    if (valid != cudaSuccess) return valid;
+    plan_tree<<<1, Width, 0, s>>>(edges, ids, anchor, position, tokens, lengths, parents, routes);
     return cudaGetLastError();
 }

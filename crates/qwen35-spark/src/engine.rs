@@ -214,6 +214,8 @@ pub struct EngineMetrics {
     pub dflash2_proposed_total: AtomicU64,
     /// Total `DFlash2` proposals matched by greedy verification.
     pub dflash2_matched_total: AtomicU64,
+    /// Speculative rounds scored with a tree for one request.
+    pub dflash2_tree_rounds: AtomicU64,
 }
 
 #[derive(Debug)]

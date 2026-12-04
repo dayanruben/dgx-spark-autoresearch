@@ -13,7 +13,7 @@ use qwen35_spark::tokenizer::{
 };
 
 fn usage() -> &'static str {
-    "Usage:\n  qwen35-spark serve [--nvfp4 [--dflash2]] [--host 127.0.0.1] [--port 8002] [--max-slots N]\n    Slots default to 6 with DFlash2 and 4 otherwise.\n  qwen35-spark query [--max-tokens 256] [--temperature 0.0] [--enable-thinking true|false] [--effort low|medium|xhigh] <prompt>\n"
+    "Usage:\n  qwen35-spark serve [--nvfp4 [--dflash2 [--dflash2-tree]]] [--host 127.0.0.1] [--port 8002] [--max-slots N]\n    Slots default to 6 with DFlash2 and 4 otherwise.\n  qwen35-spark query [--max-tokens 256] [--temperature 0.0] [--enable-thinking true|false] [--effort low|medium|xhigh] <prompt>\n"
 }
 
 fn parse_bool(val: &str) -> Result<bool> {
@@ -50,12 +50,14 @@ fn run_serve(args: &[String]) -> Result<()> {
     let mut max_slots = None;
     let mut nvfp4 = false;
     let mut dflash2 = false;
+    let mut dflash2_tree = false;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--nvfp4" => nvfp4 = true,
             "--dflash2" => dflash2 = true,
+            "--dflash2-tree" => dflash2_tree = true,
             "--host" => {
                 i += 1;
                 host.clone_from(args.get(i).context("--host requires a value")?);
@@ -82,13 +84,19 @@ fn run_serve(args: &[String]) -> Result<()> {
         i += 1;
     }
 
+    anyhow::ensure!(
+        !dflash2_tree || (nvfp4 && dflash2),
+        "--dflash2-tree requires --nvfp4 --dflash2"
+    );
     let max_slots = max_slots.unwrap_or(if dflash2 {
         qwen35_spark::nvfp4_server::DEFAULT_DFLASH2_SLOTS
     } else {
         qwen35_spark::engine::MAX_DECODE_BATCH
     });
     if nvfp4 {
-        let run = if dflash2 {
+        let run = if dflash2_tree {
+            qwen35_spark::nvfp4_server::run_server_with_dflash2_tree
+        } else if dflash2 {
             qwen35_spark::nvfp4_server::run_server_with_dflash2
         } else {
             qwen35_spark::nvfp4_server::run_server

@@ -578,6 +578,7 @@ impl GdnBlock {
                     request,
                     ancestors: plan.ancestors,
                 }),
+                lineage: plan.tree.map(|tree| tree.lineage),
             };
             self.recurrent
                 .verify(&input, state, verified, &mut scratch.gdn, source, stream)?;
@@ -947,9 +948,9 @@ impl FullAttentionBlockScratch {
         })
     }
 
-    pub(crate) fn alloc_verification(rows: usize) -> Result<Self> {
+    pub(crate) fn alloc_verification(rows: usize, mode: crate::attention::VerificationMode) -> Result<Self> {
         Ok(Self {
-            attention: AttentionScratch::alloc_verification(rows)?,
+            attention: AttentionScratch::alloc_verification(rows, mode)?,
             projections: ProjectionScratch::alloc(rows, QKV_WIDTH)?,
         })
     }

@@ -98,6 +98,7 @@ unsafe extern "C" {
         rows: i32,
         fork_rows: i32,
         ancestor_rows: *const i32,
+        lineage: *const i32,
         stream: Qwen35Stream,
     ) -> i32;
     fn qwen38_gdn_commit_path(
@@ -108,6 +109,13 @@ unsafe extern "C" {
         accepted: i32,
         shared: i32,
         gap: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_tree_recurrent_commit(
+        layers: *const GdnCommitLayer,
+        slot: i32,
+        accepted: i32,
+        nodes: *const i32,
         stream: Qwen35Stream,
     ) -> i32;
     fn qwen38_gdn_commit_batch(
@@ -311,7 +319,11 @@ impl GdnLayer {
             rows,
             slot,
         } = *input;
-        let GdnVerificationRows { offset, fork } = source;
+        let GdnVerificationRows {
+            offset,
+            fork,
+            lineage,
+        } = source;
         let (fork_rows, ancestor_rows) = if let Some(fork) = fork {
             ensure!(fork.rows > 0 && fork.request < fork.ancestors.len(), "invalid GDN fork");
             (fork.rows, fork.ancestors.as_ptr().wrapping_add(fork.request))
@@ -319,9 +331,23 @@ impl GdnLayer {
             (0, std::ptr::null())
         };
         let end = offset + rows + fork_rows;
+        let capacity = if lineage.is_some() {
+            crate::attention::TREE_NODES
+        } else {
+            MAX_ROWS
+        };
         ensure!(
-            (1..=MAX_ROWS).contains(&(rows + fork_rows)) && end <= scratch.rows && end <= verified.rows
-                && slot < state.rows && qkvz.len() >= end * QKVZ_WIDTH && ba.len() >= end * BA_WIDTH,
+            lineage.is_none_or(|route| fork_rows == 0 && route.len() >= rows * MAX_ROWS),
+            "incompatible Gated DeltaNet tree lineage"
+        );
+        let lineage = lineage.map_or(std::ptr::null(), Q35Buf::as_ptr);
+        ensure!(
+            (1..=capacity).contains(&(rows + fork_rows))
+                && end <= scratch.rows
+                && end <= verified.rows
+                && slot < state.rows
+                && qkvz.len() >= end * QKVZ_WIDTH
+                && ba.len() >= end * BA_WIDTH,
             "incompatible Gated DeltaNet verification inputs"
         );
         // SAFETY: The source slot and chronological updates fit separate
@@ -343,6 +369,7 @@ impl GdnLayer {
                 i32::try_from(rows)?,
                 i32::try_from(fork_rows)?,
                 ancestor_rows,
+                lineage,
                 stream.raw(),
             )
         };
@@ -657,6 +684,7 @@ pub(crate) struct GdnFork<'a> {
 pub(crate) struct GdnVerificationRows<'a> {
     pub(crate) offset: usize,
     pub(crate) fork: Option<GdnFork<'a>>,
+    pub(crate) lineage: Option<&'a Q35Buf<i32>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -753,6 +781,47 @@ impl GdnVerification {
             )
         };
         check_cuda(code, "commit verified NVIDIA Qwen Gated DeltaNet state")
+    }
+
+    pub(crate) fn commit_tree<'a>(
+        mut layers: impl Iterator<Item = (&'a mut GdnState, &'a Self)>,
+        slot: usize,
+        path: &[i32],
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let last = usize::try_from(*path.last().context("missing accepted GDN tree path")?)?;
+        let mut descriptors = [GdnCommitLayer {
+            updates: std::ptr::null(),
+            snapshots: std::ptr::null(),
+            state: null_mut(),
+            history: null_mut(),
+        }; COMMIT_LAYERS];
+        for entry in &mut descriptors {
+            let (state, updates) = layers.next().context("missing verified GDN layer")?;
+            ensure!(
+                slot < state.rows && last < updates.rows,
+                "invalid GDN tree state"
+            );
+            *entry = GdnCommitLayer {
+                updates: updates.updates.as_ptr(),
+                snapshots: updates.history.as_ptr(),
+                state: state.recurrent.as_mut_ptr(),
+                history: state.history.as_mut_ptr(),
+            };
+        }
+        ensure!(layers.next().is_none(), "unexpected recurrent layer");
+        // SAFETY: The complete tree path and all device buffers were
+        // validated. The launcher copies the stack descriptors and path.
+        let code = unsafe {
+            qwen38_tree_recurrent_commit(
+                descriptors.as_ptr(),
+                i32::try_from(slot)?,
+                i32::try_from(path.len())?,
+                path.as_ptr(),
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "commit verified NVIDIA Qwen recurrent tree")
     }
 
     pub(crate) fn commit_batch<'a>(

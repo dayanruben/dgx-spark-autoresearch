@@ -102,6 +102,28 @@ __global__ void convolve_verification(
     }
 }
 
+__global__ void tree_convolve(const __nv_bfloat16* qkvz, const __nv_bfloat16* weights, const __nv_bfloat16* initial,
+                              const int* lineage, __nv_bfloat16* snapshots, __nv_bfloat16* convolved) {
+    const int row = blockIdx.y;
+    const int channel = blockIdx.x * Threads + threadIdx.x;
+    const int* route = lineage + row * MaxRows;
+    const int depth = route[0];
+    __nv_bfloat16 taps[History + 1];
+#pragma unroll
+    for (int i = 0; i < History; ++i) {
+        const int token = depth + i - History;
+        taps[i] = token < 0 ? initial[(token + History) * ConvWidth + channel]
+                            : qkvz[route[token + 1] * QkvzWidth + channel];
+    }
+    taps[History] = qkvz[row * QkvzWidth + channel];
+    convolved[row * ConvWidth + channel] = convolve_channel(
+        weights + channel * (History + 1), taps[0], taps[1], taps[2], taps[3]);
+#pragma unroll
+    for (int i = 0; i < History; ++i) {
+        snapshots[(row * History + i) * ConvWidth + channel] = taps[i + 1];
+    }
+}
+
 __device__ __forceinline__ float4 load_state(const float4* ptr) {
     float4 h;
     asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
@@ -158,7 +180,7 @@ __device__ __forceinline__ float advance_state(
 }
 
 template <bool StreamState, bool Indexed, bool Chronological = false,
-          bool Forked = false, int BlockThreads = Threads>
+          bool Forked = false, int BlockThreads = Threads, bool Tree = false>
 __global__ void __launch_bounds__(BlockThreads) recurrent_update(
     const __nv_bfloat16* __restrict__ convolved,
     const __nv_bfloat16* __restrict__ qkvz,
@@ -188,6 +210,7 @@ __global__ void __launch_bounds__(BlockThreads) recurrent_update(
 
     float4 rolling[Chronological ? Tiles : 1];
     float4 at_fork[Forked ? Tiles : 1];
+    float4 root_state[Tree ? Tiles : 1];
     const int shared_rows = Forked ? *ancestor_rows : 0;
     if constexpr (Chronological) {
         // One CTA keeps this head's FP32 recurrence across the suffix.
@@ -212,6 +235,26 @@ __global__ void __launch_bounds__(BlockThreads) recurrent_update(
             }
         }
         const int row = Chronological ? step : batch_row;
+        if constexpr (Tree) {
+            static_assert(Chronological && !Forked);
+            const int* route = ancestor_rows + row * MaxRows;
+            const int depth = route[0];
+            if (row != 0 && route[depth] != row - 1) {
+#pragma unroll
+                for (int tile = 0; tile < Tiles; ++tile) rolling[tile] = root_state[tile];
+                // Recreate the exact parent state from the root and verified updates.
+                for (int edge = 2; edge <= depth; ++edge) {
+                    const auto& update = updates[route[edge] * ValueHeads + head];
+                    const float4 key = reinterpret_cast<const float4*>(update.key)[lane];
+#pragma unroll
+                    for (int tile = 0; tile < Tiles; ++tile) {
+                        const int col = tid / WarpWidth + tile * ValuesPerBlock;
+                        decay_state(rolling[tile], update.decay);
+                        apply_delta(rolling[tile], key, update.delta[col]);
+                    }
+                }
+            }
+        }
         const auto* q = convolved + row * ConvWidth + key_head * HeadWidth;
         const auto* k = q + KeyWidth;
         const auto* v = convolved + row * ConvWidth + 2 * KeyWidth + head * HeadWidth;
@@ -268,6 +311,9 @@ __global__ void __launch_bounds__(BlockThreads) recurrent_update(
                 float sum;
                 const float delta = advance_state<true>(
                     rolling[tile], k_values, q_values, __bfloat162float(v[col]), d, b, sum);
+                if constexpr (Tree) {
+                    if (row == 0) root_state[tile] = rolling[tile];
+                }
                 if (lane == 0) {
                     update->delta[col] = delta;
                     y[col] = __bfloat162float(__float2bfloat16_rn(sum));
@@ -317,9 +363,11 @@ constexpr int CommitBlocks = CommitStateBlocks + CommitHistoryWords / Threads;
 constexpr int CommitLayers = 48;
 static_assert(CommitHistoryWords % Threads == 0);
 
+template <bool Tree = false>
 __device__ __forceinline__ void commit_recurrence(
     const RecurrentUpdate* __restrict__ updates, const uint4* __restrict__ history_snapshot,
-    float* __restrict__ state, uint4* __restrict__ history, int accepted, int shared, int gap) {
+    float* __restrict__ state, uint4* __restrict__ history, int accepted, int shared, int gap,
+    const int* path = nullptr) {
     if (blockIdx.x >= CommitStateBlocks) {
         const int word = (blockIdx.x - CommitStateBlocks) * Threads + threadIdx.x;
         history[word] = history_snapshot[word];
@@ -337,7 +385,7 @@ __device__ __forceinline__ void commit_recurrence(
 #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile) rolling[tile] = load_state(dst + tile * TileStride);
     for (int step = 0; step < accepted; ++step) {
-        const int row = step + (step >= shared ? gap : 0);
+        const int row = Tree ? path[step] : step + (step >= shared ? gap : 0);
         const auto& update = updates[row * ValueHeads + head];
         const float4 key = reinterpret_cast<const float4*>(update.key)[lane];
 #pragma unroll
@@ -632,7 +680,19 @@ extern "C" int qwen38_gdn_verify_fork(
     const __nv_bfloat16* initial_history, const float* initial_state,
     __nv_bfloat16* history_snapshots, float* updates,
     __nv_bfloat16* convolved, __nv_bfloat16* output, int primary_rows,
-    int fork_rows, const int* ancestor_rows, void* stream) {
+    int fork_rows, const int* ancestor_rows, const int* lineage, void* stream) {
+    if (lineage) {
+        if (primary_rows < 1 || primary_rows > 32 || fork_rows != 0) return cudaErrorInvalidValue;
+        const auto s = static_cast<cudaStream_t>(stream);
+        tree_convolve<<<dim3(ConvWidth / Threads, primary_rows), Threads, 0, s>>>(
+            qkvz, conv_weights, initial_history, lineage, history_snapshots, convolved);
+        if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+        recurrent_update<true, false, true, false, Threads, true><<<ValueHeads, Threads, 0, s>>>(
+            convolved, qkvz, ba, a_log, dt_bias, norm_weight, nullptr, output,
+            nullptr, initial_state, reinterpret_cast<RecurrentUpdate*>(updates), primary_rows,
+            primary_rows, lineage);
+        return cudaGetLastError();
+    }
     if (primary_rows < 1 || primary_rows > MaxRows || fork_rows < 0 || fork_rows > MaxRows - primary_rows
         || (fork_rows != 0 && (!ancestor_rows || primary_rows < 2))) return cudaErrorInvalidValue;
     const int rows = primary_rows + fork_rows;
@@ -667,7 +727,7 @@ extern "C" int qwen38_gdn_verify(
     __nv_bfloat16* convolved, __nv_bfloat16* output, int rows, void* stream) {
     return qwen38_gdn_verify_fork(qkvz, ba, conv_weights, a_log, dt_bias, norm_weight,
         initial_history, initial_state, history_snapshots, updates, convolved, output,
-        rows, 0, nullptr, stream);
+        rows, 0, nullptr, nullptr, stream);
 }
 
 extern "C" int qwen38_gdn_commit_path(
@@ -698,4 +758,39 @@ extern "C" int qwen38_gdn_commit(
     const float* updates, const __nv_bfloat16* history_snapshot,
     float* state, __nv_bfloat16* history, int accepted, void* stream) {
     return qwen38_gdn_commit_path(updates, history_snapshot, state, history, accepted, accepted, 0, stream);
+}
+
+namespace {
+
+struct TreeRecurrentCommit {
+    GdnCommitLayer layers[CommitLayers];
+    int rows[MaxRows];
+    int accepted, slot;
+};
+static_assert(sizeof(TreeRecurrentCommit) <= 4096);
+
+__global__ void __launch_bounds__(Threads) commit_recurrent_tree(
+    const __grid_constant__ TreeRecurrentCommit plan) {
+    const auto& layer = plan.layers[blockIdx.y];
+    const int last = plan.rows[plan.accepted - 1];
+    commit_recurrence<true>(
+        reinterpret_cast<const RecurrentUpdate*>(layer.updates),
+        reinterpret_cast<const uint4*>(layer.snapshots) + last * CommitHistoryWords,
+        layer.state + plan.slot * ValueHeads * HeadWidth * HeadWidth,
+        reinterpret_cast<uint4*>(layer.history) + plan.slot * CommitHistoryWords,
+        plan.accepted, 0, 0, plan.rows);
+}
+
+}  // namespace
+
+extern "C" int qwen38_tree_recurrent_commit(
+    const GdnCommitLayer* layers, int slot, int accepted, const int* nodes, void* stream) {
+    if (slot < 0 || slot >= MaxRows || accepted < 1 || accepted > MaxRows) return cudaErrorInvalidValue;
+    TreeRecurrentCommit plan{};
+    for (int i = 0; i < CommitLayers; ++i) plan.layers[i] = layers[i];
+    for (int i = 0; i < accepted; ++i) plan.rows[i] = nodes[i];
+    plan.accepted = accepted;
+    plan.slot = slot;
+    commit_recurrent_tree<<<dim3(CommitBlocks, CommitLayers), Threads, 0, static_cast<cudaStream_t>(stream)>>>(plan);
+    return cudaGetLastError();
 }

@@ -12,10 +12,10 @@ use ds_weights::{DType, SafetensorsStore};
 use serde_json::{Value, json};
 
 use crate::{
+    QWEN38_MAX_SLOTS,
     block::{BlasHandle, DecodeActivations, PREFILL_BLAS_WORKSPACE},
     cuda::{Q35Buf, Q35Event, Q35Stream, check_cuda, ffi::Qwen35Stream},
     decode::Qwen38Decode,
-    QWEN38_MAX_SLOTS,
     engine::{RUNTIME_HEADROOM_BYTES, SCRATCH_BUDGET_BYTES},
     nvfp4::Nvfp4DecodeScratch,
 };
@@ -136,6 +136,21 @@ unsafe extern "C" {
         query_ids: *const u32,
         tokens: *mut u32,
         requests: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_dflash2_plan_tree(
+        projected: *const u16,
+        predecessor: *const u16,
+        successor: *const u16,
+        unary: *const f32,
+        ids: *const i32,
+        anchor: *const u32,
+        position: *const i32,
+        edges: *mut f32,
+        tokens: *mut u32,
+        lengths: *mut i32,
+        parents: *mut i32,
+        routes: *mut i32,
         stream: Qwen35Stream,
     ) -> i32;
     fn qwen38_dflash2_fork(
@@ -1260,6 +1275,48 @@ impl DFlash2Draft {
             .copy_to_host(&mut output, target.stream())?;
         target.stream().sync()?;
         Ok(output)
+    }
+
+    pub(crate) fn plan_tree(
+        &mut self,
+        positions: &Q35Buf<i32>,
+        tokens: &mut Q35Buf<u32>,
+        lengths: &mut Q35Buf<i32>,
+        parents: &mut Q35Buf<i32>,
+        lineage: &mut Q35Buf<i32>,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        use crate::attention::TREE_NODES;
+
+        ensure!(
+            !positions.is_empty()
+                && tokens.len() >= TREE_NODES
+                && lengths.len() >= TREE_NODES
+                && parents.len() >= TREE_NODES
+                && lineage.len() >= 16 * TREE_NODES,
+            "invalid DFlash2 tree buffers"
+        );
+        let b = &mut self.buffers;
+        // SAFETY: The single draft populated the candidate scores and anchor.
+        // Each output buffer covers the fixed tree and lineage.
+        let code = unsafe {
+            qwen38_dflash2_plan_tree(
+                b.selection.as_ptr(),
+                self.predecessor.as_ptr(),
+                self.successor.as_ptr(),
+                b.unary.as_ptr(),
+                b.candidate_ids.as_ptr(),
+                b.query_ids.as_ptr(),
+                positions.as_ptr(),
+                b.fork_edges.as_mut_ptr(),
+                tokens.as_mut_ptr(),
+                lengths.as_mut_ptr(),
+                parents.as_mut_ptr(),
+                lineage.as_mut_ptr(),
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "plan the DFlash2 verification tree")
     }
 
     pub(crate) fn plan_forks(

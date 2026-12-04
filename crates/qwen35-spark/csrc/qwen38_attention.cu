@@ -74,6 +74,39 @@ __global__ void branch_commit(uint8_t* kv, const int32_t* table, int prefix, int
         reinterpret_cast<const uint4*>(kv + source)[element % vectors];
 }
 
+__global__ void tree_tables(
+    const int32_t* live, int32_t* scratch, const int* lengths, int first_page, int stride) {
+    const int page = blockIdx.x * blockDim.x + threadIdx.x;
+    if (page >= stride) return;
+    const int row = blockIdx.y;
+    const int relative = page - (lengths[0] - 1) / PAGE;
+    scratch[row * stride + page] =
+        relative >= 0 && relative < 2 ? first_page + row * 2 + relative : live[page];
+}
+
+__global__ void tree_ancestry_kv(
+    uint8_t* cache, const int32_t* live, const int32_t* table, const int* lengths, const int* parent, int stride) {
+    constexpr int vectors = 2 * D / sizeof(uint4);
+    const int row = blockIdx.z;
+    const int head = blockIdx.y;
+    const int prefix = lengths[0] - 1;
+    const int token = blockIdx.x * blockDim.x + threadIdx.x;
+    const int position = (prefix / PAGE) * PAGE + token / vectors;
+    if (position >= lengths[row] - 1) return;
+    int source = row;
+    if (position >= prefix) {
+        // Each producer wrote its own node position. Copies never touch it.
+        while (lengths[source] - 1 > position) source = parent[source];
+    }
+
+    const int live_page = position / PAGE;
+    const int from_page = position < prefix ? live[live_page] : table[source * stride + live_page];
+    const size_t from = kv_offset(from_page, head, position % PAGE);
+    const size_t into = kv_offset(table[row * stride + live_page], head, position % PAGE);
+    reinterpret_cast<uint4*>(cache + into)[token % vectors] =
+        reinterpret_cast<const uint4*>(cache + from)[token % vectors];
+}
+
 template <int Width>
 __device__ __forceinline__ float head_square(const BF* values, int thread) {
     float squares[4]{};
@@ -88,7 +121,7 @@ __device__ __forceinline__ float head_square(const BF* values, int thread) {
     return ((squares[0] + squares[1]) + squares[2]) + squares[3];
 }
 
-template <bool Prompt>
+template <bool Prompt, bool Tree = false>
 __global__ void prepare_kernel(const BF* __restrict__ qkv,
                               const BF* __restrict__ q_weight,
                               const BF* __restrict__ k_weight,
@@ -116,7 +149,7 @@ __global__ void prepare_kernel(const BF* __restrict__ qkv,
     // The reference FP32 mean uses four adjacent values per lane.
     // It uses 64 lanes only for the key reduction with fewer than 16 heads.
     // A zero decode stride means chronological queries for one request.
-    const bool wide = !is_query && (gridDim.y * KVH < 16 || (!Prompt && stride == 0));
+    const bool wide = !is_query && (Tree || gridDim.y * KVH < 16 || (!Prompt && stride == 0));
     float sum = 0.0f;
     if (wide) {
         if (d < 64) scales[d] = head_square<64>(values, d);
@@ -311,7 +344,7 @@ __device__ __forceinline__ uint2 load_matrix_pair(const void* ptr, bool transpos
     return r;
 }
 
-template <int Heads, bool Split, bool Overlap, bool Paired = false>
+template <int Heads, bool Split, bool Overlap, bool Paired = false, bool Tree = false>
 __global__ void attention_tile_kernel(const BF* __restrict__ q,
                                      const BF* __restrict__ gate,
                                      const uint8_t* __restrict__ cache,
@@ -331,6 +364,19 @@ __global__ void attention_tile_kernel(const BF* __restrict__ q,
     const int seq = Paired ? max(lengths[first_row], lengths[final_row]) : lengths[first_row];
     const int chunks = (seq + TILE - 1) / TILE;
     const int nb_splits = gridDim.z;
+    if constexpr (Tree) {
+        static_assert(Split);
+        const int pair_first = first_row & ~1;
+        const int pair_last = min(pair_first + 1, rows - 1);
+        const int end = max(lengths[pair_first], lengths[pair_last]);
+        const int first_tree_group = (lengths[0] - 1) / (4 * TILE);
+        const int last_tree_group = (end - 1) / (4 * TILE);
+        // A tree fits within one page height. At most two split groups
+        // can contain tokens from the private per-row page tables.
+        const bool has_tree = blockIdx.z == first_tree_group % nb_splits
+                           || blockIdx.z == last_tree_group % nb_splits;
+        if (has_tree == Paired) return;
+    }
     const int first_tile = 4 * blockIdx.z;
     const size_t qoff = (static_cast<size_t>(first_row) * QH + first_q) * D;
     const BF* q_start = q + qoff;
@@ -1543,4 +1589,89 @@ extern "C" int qwen38_paged_prefill(
     if (auto status = cudaGetLastError(); status != cudaSuccess) return static_cast<int>(status);
     if (splits > 1) merge_prompt_splits<<<dim3(rows, QH), D / 2, 0, s>>>(args);
     return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int qwen38_tree_page_table(
+    const int32_t* live, int32_t* scratch, const int* lengths,
+    int first_page, int stride, int rows, void* stream) {
+    if (stride <= 0 || stride > MAX_CONTEXT / PAGE || rows < 1 || rows > 32) {
+        return cudaErrorInvalidValue;
+    }
+    tree_tables<<<dim3((stride + 255) / 256, rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        live, scratch, lengths, first_page, stride);
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_tree_attention(
+    const BF* qkv, const BF* q_weight, const BF* k_weight, const BF* rope,
+    const int32_t* live_table, const int32_t* tree_table, int stride,
+    const int32_t* lengths, const int32_t* parents,
+    BF* q, BF* gate, uint8_t* cache, BF* output, float* partials,
+    int rows, int splits, void* stream) {
+    if (rows < 1 || rows > 32 || stride < 1 || stride > MAX_CONTEXT / PAGE ||
+        splits < 1 || splits > MAX_SPLITS) return cudaErrorInvalidValue;
+    const auto s = static_cast<cudaStream_t>(stream);
+    prepare_kernel<false, true><<<dim3(QH + KVH, rows), THREADS, 0, s>>>(
+        qkv, q_weight, k_weight, rope, tree_table, stride, lengths, 0, q, gate, cache, nullptr);
+    const auto prepared = cudaGetLastError();
+    if (prepared != cudaSuccess) return prepared;
+
+    constexpr int blocks = 2 * PAGE * (2 * D / sizeof(uint4)) / THREADS;
+    tree_ancestry_kv<<<dim3(blocks, KVH, rows), THREADS, 0, s>>>(
+        cache, live_table, tree_table, lengths, parents, stride);
+    const auto assembled = cudaGetLastError();
+    if (assembled != cudaSuccess) return assembled;
+
+    attention_tile_kernel<GROUP, true, true, true, true>
+        <<<dim3(KVH, (rows + 1) / 2, splits), THREADS, 0, s>>>(
+            q, gate, cache, tree_table, stride, lengths, output, nullptr, partials, rows);
+    const auto shared = cudaGetLastError();
+    if (shared != cudaSuccess) return shared;
+    attention_tile_kernel<GROUP, true, false, false, true>
+        <<<dim3(KVH, rows, splits), THREADS, 0, s>>>(
+            q, gate, cache, tree_table, stride, lengths, output, nullptr, partials, rows);
+    const auto private_tail = cudaGetLastError();
+    if (private_tail != cudaSuccess) return private_tail;
+    join_splits<<<rows * QH, D, 0, s>>>(partials, splits, gate, output, nullptr);
+    return cudaGetLastError();
+}
+
+namespace {
+
+struct TreeCachePath {
+    int rows[MAX_ROWS];
+};
+
+__global__ void commit_tree_cache(
+    uint8_t* cache, const int32_t* live, int first_page, int prefix, int accepted,
+    const __grid_constant__ TreeCachePath path) {
+    constexpr int vectors = 2 * D / sizeof(uint4);
+    const int element = blockIdx.x * blockDim.x + threadIdx.x;
+    const int index = element / vectors;
+    if (index >= accepted) return;
+    const int head = blockIdx.y;
+    const int position = prefix + index;
+    const int page = position / PAGE;
+    const int source = first_page + 2 * path.rows[index] + page - prefix / PAGE;
+    const size_t from = kv_offset(source, head, position % PAGE);
+    const size_t into = kv_offset(live[page], head, position % PAGE);
+    reinterpret_cast<uint4*>(cache + into)[element % vectors] =
+        reinterpret_cast<const uint4*>(cache + from)[element % vectors];
+}
+
+}  // namespace
+
+extern "C" int qwen38_tree_cache_commit(
+    uint8_t* cache, const int32_t* live, int first_page, int prefix, int accepted,
+    const int* nodes, void* stream) {
+    if (accepted < 1 || accepted > MAX_ROWS || prefix < 0 || prefix > MAX_CONTEXT - accepted) {
+        return cudaErrorInvalidValue;
+    }
+    TreeCachePath path{};
+    for (int i = 0; i < accepted; ++i) path.rows[i] = nodes[i];
+    constexpr int vectors = 2 * D / sizeof(uint4);
+    const dim3 blocks((accepted * vectors + THREADS - 1) / THREADS, KVH);
+    commit_tree_cache<<<blocks, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
+        cache, live, first_page, prefix, accepted, path);
+    return cudaGetLastError();
 }
