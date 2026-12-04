@@ -1,5 +1,151 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Fused NVFP4 verifier epilogues
+
+### Greedy vocabulary reduction
+
+The NVFP4 target-head experiment reduced the existing rounded
+BF16 scores inside each 128-column projection tile. A second CUDA
+kernel reduced the per-tile maxima into token IDs. Both variants
+keep the stable lowest-token tie break and ignore NaNs and
+negative infinity the same way as the dense sampler. The register
+variant reduces accumulator fragments before their tile-wide
+write. The shared variant first writes the rounded BF16 values
+to shared memory. Both preserve the projection arithmetic.
+
+The operator screen used the full 248,320 by 5,120 vocabulary
+projection at 18, 21, 27, 36, 45, and 54 rows. It alternated
+variant order after read-only L2 eviction and immediate replay.
+The two fused variants matched all 3,360 token checks including
+signed-zero, infinite, and cross-tile ties.
+
+| Target rows | Cache state | Dense head and argmax | Shared reduction | Register reduction |
+| ---: | --- | ---: | ---: | ---: |
+| 36 | Read-only eviction | 3.200 ms | 3.028 ms | 3.026 ms |
+| 36 | Immediate replay | 3.195 ms | 3.018 ms | 3.022 ms |
+| 54 | Read-only eviction | 3.289 ms | 3.050 ms | 3.046 ms |
+| 54 | Immediate replay | 3.289 ms | 3.043 ms | 3.044 ms |
+
+PTXAS used 128 registers per thread for both fused variants
+versus 126 for the control, with 27,648 shared bytes and zero
+spills for all three. At 36 rows the register variant writes
+279,360 bytes of partial scores. The dense path writes 17,879,040.
+Both counts follow from the global buffer geometry. Physical
+DRAM traffic was outside the measurement. The serving trial
+uses the register variant for the fixed nine-row
+fork batches above 16 rows. The operator build and timing
+receipts are `cycle-20261203-222845.json` and
+`cycle-20261203-222849.json`.
+
+The real-weight test matched all 90 sampled IDs across four-
+and six-request verifier shapes. For each shape it timed the
+full target graph, including the final selection, in 16
+opposite-order pairs. The 36-row median moved from 100.175
+to 100.048 ms, with the fused graph faster in 10 pairs.
+The 54-row median moved from 112.485 to 112.202 ms, with
+the fused graph faster in 13 pairs. The dense fixtures also
+matched independent-path logits and post-commit continuations.
+Real-weight receipts are `cycle-20261203-223135.json` and
+`cycle-20261203-223152.json`.
+
+Two opposite-order HTTP pairs matched all 30 native completions
+on the 9,122-token, three-turn coding workload. Both arms used
+NVIDIA Qwen `dbb8f445`, DFlash2 `50307d4c`, E4M3 KV, six
+262,144-token slots, temperature zero, seed 42, and a 96-token cap.
+The one-client run uses the dense path in both arms.
+
+| Clients | Aggregate tok/s, control / trial | Cold decode tok/s per stream, control / trial / vLLM | Warm decode tok/s per stream, control / trial |
+| ---: | ---: | ---: | ---: |
+| 1 | 22.11 / 22.10 | 40.99 / 41.01 / 44.20 | 28.45 / 28.45 |
+| 4 | 68.66 / 68.96 | 31.55 / 31.84 / 34.88 | 21.76 / 21.48 |
+
+The four-client cold result improved in one replay order and
+regressed in the other. Warm median TTFT averaged 297 ms in
+the trial and 266 ms in the control. The fused head stayed
+experimental. Pinned vLLM received matched requests and returned
+different completions. Replay receipts span
+`cycle-20261203-223229.json` through `cycle-20261203-223422.json`.
+
+### Fused gate/up projection and SwiGLU quantization
+
+The feed-forward trial pairs 64 gate columns and the corresponding
+64 up columns inside each CUDA block. It retains the same packed
+weights and rounds the projected values, SiLU result, and multiply
+to BF16 at the original boundaries. The epilogue emits the packed
+input values and scales for the down projection. Its destination
+is separate from the gate/up activation input.
+
+The operator matched 11,809,152 packed values and scale bytes
+across six row counts, read-only L2 eviction and immediate
+replay, and positive, negative, and zero projection scales.
+
+| Target rows | Cache state | Separate projection and quantization | Fused |
+| ---: | --- | ---: | ---: |
+| 36 | Read-only eviction | 450.38 µs | 434.02 µs |
+| 36 | Immediate replay | 458.66 µs | 436.50 µs |
+| 54 | Read-only eviction | 457.57 µs | 437.09 µs |
+| 54 | Immediate replay | 466.93 µs | 437.06 µs |
+
+The fused projection compiled with 124 registers per thread
+versus 126, zero spills, and 27,648 shared bytes in both builds.
+The verifier-only trial uses it for packed shapes above 16 rows.
+At 36 rows the intermediate accounts for 5,013,504 logical buffer
+bytes per layer across the write and subsequent read. The fused
+epilogue uses shared memory for that intermediate. Physical DRAM
+traffic was outside the measurement.
+Operator receipts are `cycle-20261203-223511.json` and
+`cycle-20261203-223515.json`.
+
+The real-weight fixtures matched 22,348,800 BF16 verifier logits
+and 2,483,200 continuation logits across 36- and 54-row batches.
+Median target graph time moved from 99.955 to 99.479 ms at
+36 rows and from 112.449 to 111.300 ms at 54 rows. The fused
+path was faster in 12 of 16 and 16 of 16 opposite-order pairs,
+respectively. The real-weight receipts are
+`cycle-20261203-225014.json` and `cycle-20261203-225032.json`.
+
+Two opposite-order short serving pairs matched all 30 native
+completions. The 9,122-token workload used the same target and
+draft checkpoint, six E4M3 slots, three turns, and 96-token caps
+as in the vocabulary experiment. The one-client ordinary fork
+kept its existing feed-forward projection and quantization.
+
+| Clients | Aggregate tok/s, control / trial | Cold decode tok/s per stream, control / trial / vLLM | Warm decode tok/s per stream, control / trial |
+| ---: | ---: | ---: | ---: |
+| 1 | 22.11 / 22.11 | 41.02 / 41.00 / 44.20 | 28.48 / 28.45 |
+| 4 | 69.25 / 68.43 | 31.22 / 32.36 / 34.88 | 21.79 / 22.05 |
+
+Four-client cold decode improved in both pairs and aggregate
+throughput fell in both. The controls used 61 verifier rounds
+in each replay. The trials used 64 and 62. Median warm TTFT
+averaged 324 ms for the control and 245 ms for the fusion. The short serving
+receipts span `cycle-20261203-225107.json` through
+`cycle-20261203-225300.json`.
+
+The eight-client short pair and the one-, four-, and eight-client
+long sweep matched another 63 native completions. The long
+workload started at 18,207 tokens. The short eight-client pair ran
+control first, and the long sweep ran the fused arm first.
+
+| First prompt / clients | Aggregate tok/s, control / trial / vLLM | Cold decode tok/s per stream, control / trial / vLLM | Warm decode tok/s per stream, control / trial |
+| --- | ---: | ---: | ---: |
+| 9,122 / 8 | 96.41 / 94.84 / 29.78 | 24.39 / 24.20 / 14.78 | 19.40 / 20.03 |
+| 18,207 / 1 | 15.94 / 15.95 / 10.81 | 39.36 / 39.52 / 43.05 | 32.96 / 33.08 |
+| 18,207 / 4 | 48.58 / 48.73 / 19.92 | 27.76 / 27.71 / 24.65 | 25.01 / 24.21 |
+| 18,207 / 8 | 70.43 / 70.20 / 29.72 | 21.77 / 22.21 / 14.40 | 15.07 / 15.49 |
+
+The short eight-client warm SSE-gap p95 rose from 151.96 to
+202.77 ms. The short cold decode gain at four clients came with
+lower aggregate throughput, and the long results were mixed.
+The feed-forward fusion stayed experimental. Wider receipts
+span `cycle-20261203-225349.json` through
+`cycle-20261203-225607.json`. GPU stall, active-warp, and bandwidth
+counters were outside both epilogue experiments. Postflight found
+no GPU compute processes. The trial source, timings, receipts, and
+binary fingerprints are under
+`shortlist-study/packed-verifier-stack/vocab-epilogue/` in the
+resident-admission experiment.
+
 ## 2026-12-03 Cold decode scheduling and finishing peers
 
 The isolated build traced client SSE emissions and host worker stages
