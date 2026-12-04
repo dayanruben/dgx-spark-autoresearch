@@ -1,5 +1,51 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Explicit upload of pre-captured verifier graphs
+
+The trial added `cudaGraphUpload` for the 15 prepared DFlash2
+graphs on the same CUDA stream that replays them. Both arms
+used base `435b787`, the signed pre-capture source from
+`22b4635`, and upload patch SHA-256 prefix `e3b98d89`.
+They shared the same binary, grouped prefill, the tiled DFlash2
+projection, fused NVFP4 gate/up and greedy vocabulary, and six
+262,144-position E4M3 slots. The fixed GB10 ran NVIDIA Qwen
+`dbb8f445` and DFlash2 `50307d4c`. Four client orders each used
+an 80 ms lead, starting at 9,122 tokens with three turns, a
+96-token cap, temperature zero, and seed 42. All 48 paired
+native completion records matched. Matched requests to the
+pinned vLLM baseline produced different completions.
+
+| Mean of four client orders | Implicit upload | Explicit upload | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 71.65 | 71.68 | 29.30 |
+| Cold decode tok/s per stream | 34.04 | 34.52 | 34.61 |
+| Warm decode tok/s per stream | 21.98 | 22.03 | 15.33 |
+| Cold TTFT | 3,626 ms | 3,631 ms | 11,605 ms |
+| Warm TTFT | 257 ms | 243 ms | 1,503 ms |
+| Cold p95 SSE gap | 129.79 ms | 129.79 ms | 154.45 ms |
+| Warm p95 SSE gap | 130.73 ms | 130.68 ms | 1,189.33 ms |
+
+Cold decode improved in all four pairs. Aggregate throughput
+fell in three, and mean worker boot time increased from
+9.52 to 9.76 seconds. The same-binary CUDA profile matched
+12 more native completions and observed all 15 uploads before
+the first graph launch. The CUDA API time for the first
+four-request launch fell from 3.61 to 2.66 ms. Median API time
+over 22 observed four-request launches rose from 2.67 to
+3.49 ms. These are host API intervals. GPU stall, active-warp,
+and DRAM counters were outside this trial. Explicit upload
+stays in the experimental checkout.
+
+The real-weight fork fixture matched 8,939,520 verifier logits
+and 993,280 continuation logits. All 28 Rust unit tests, 25
+formal checks, and 31 expected mutations passed. The fixture
+receipt is `cycle-20261204-025506.json`, the unprofiled runs
+span `025538` through `025843`, and the profile runs span
+`025909` through `030009`. Unit and formal receipts are
+`030010` and `030012`. The source patch, benchmark data, and
+trace exports are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/preupload-trial/`.
+
 ## 2026-12-04 Guarded DFlash2 graph pre-capture on current main
 
 `QWEN38_EXPERIMENT_PRECAPTURE=1` prepares the 15 nonempty masks of
