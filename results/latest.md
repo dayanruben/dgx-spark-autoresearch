@@ -1,5 +1,130 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Rank-aware nine-row DFlash2 tree
+
+The offline replay used 1,217 recorded draft frames from 15 native
+greedy trajectories. One held-out prompt duplicated a matched
+benchmark input and was removed. Eight nonbenchmark trajectories
+provided leave-one-prompt-out predictions and model selection.
+The four short and three long benchmark trajectories were replayed
+with coefficients fitted on the eight nonbenchmark trajectories.
+
+The fitted tree combines the transition score, candidate's
+unconditional vocabulary rank, and mean transition score across
+the predecessor shortlist. It retains 16 candidate IDs per position
+and nine target rows per request, including the anchor. On short
+prompts, conditional log loss for included targets fell from 0.712
+to 0.682. The table counts per-request verifier rounds before GPU
+execution cost and serving interleaving.
+
+| Nine-row policy | Nonbenchmark | Short | Long |
+| --- | ---: | ---: | ---: |
+| Standard fork | 170 | 87 | 53 |
+| Fixed joint fork | 172 | 83 | 50 |
+| Fixed tree | 162 | 86 | 49 |
+| Fitted rank-aware tree | 159 | 83 | 50 |
+| Rank-aware tree with online verification feedback | 157 | 83 | 48 |
+| Rank-aware tree with exact prompt lookup | 157 | 83 | 50 |
+| Rank-aware tree reusing preceding draft predictions | 156 | 83 | 50 |
+| Shortest-path oracle with known target continuation | 103 | 56 | 31 |
+
+The oracle uses the same shortlist and row budget and has access to
+the target continuation. It gives a lower bound on this fixed
+capture. In the four short cases, the correct next token was
+outside the shortlist at four of 380 candidate anchor positions.
+
+The shared-row simulation held the total at nine rows per active
+request while assigning variable sizes. It selected a minimum of
+eight rows and allocated extras by predicted marginal probability.
+Across 15 overlapping four-request nonbenchmark groups, the mean
+median finish moved from 22.33 to 22.17 rounds against the fitted
+fixed-size tree. Mean last finish rose from 28.40 to 28.93. The
+short matched group stayed at 20.5 median rounds and 24 last-finish
+rounds. This offline simulation starts the requests together and
+omits GPU time, admission, and prefill.
+
+The four bounded offline receipts are `cycle-20261203-215333.json`,
+`cycle-20261203-215516.json`, `cycle-20261203-215616.json`, and
+`cycle-20261203-215711.json`.
+
+The Spark trial applied the fitted nine-row tree only when exactly
+four ready requests occupied the worker. It compared a CUDA build
+from `3687b44` plus the trial patch against the standard fork in
+the same binary. In the real-weight fixture at 9,122 tokens, every
+one of 8,939,520 verifier logits and 993,280 continuation logits
+matched independent paths. Across six opposite-order pairs, the
+target graph median was 103.41 ms for the tree and 100.50 ms for
+the fork. The four exact coding trajectories also matched through
+18 tree rounds, ending when the first reached its output cap.
+The fixture receipts are `cycle-20261203-220021.json` and
+`cycle-20261203-220039.json`.
+
+Two opposite-order four-client HTTP pairs matched all 24 native
+completions. The target was NVIDIA Qwen `dbb8f445` with DFlash2
+`50307d4c`, E4M3 KV, and six 262,144-token slots. The short coding
+replay started at 9,122 tokens and used three turns, a 96-token cap,
+temperature zero, and seed 42. Median active GPU clocks were
+2,405–2,411 MHz. Each trial used 59 verifier rounds, including
+43–44 tree rounds, versus 61–62 standard fork rounds.
+
+| Four-client build | Aggregate tok/s | Cold / warm decode tok/s per stream | Cold / warm SSE-gap p95 |
+| --- | ---: | ---: | ---: |
+| Standard fork | 68.96 | 31.32 / 21.42 | 132.91 / 132.32 ms |
+| Rank-aware tree | 69.99 | 29.76 / 23.87 | 136.05 / 136.17 ms |
+| Pinned vLLM | 27.67 | 34.88 / 15.22 | 158.40 / 1,209.37 ms |
+
+The trial improved aggregate and warm decode throughput in both
+replay orders. Cold decode and event gaps regressed in both.
+Pinned vLLM used matched requests and returned different
+completions. The serving receipts span
+`cycle-20261203-220122.json` through `cycle-20261203-220245.json`.
+
+### Local prefix at admission
+
+The guarded build enabled the tree only when all four requests
+already had at least one locally reusable 2,048-token prefill chunk
+when admitted. A later prefix import could improve cache reuse
+without enabling the tree for that request. The unit test exercised
+both paths. With the guard enabled, a fresh single-turn four-client
+replay emitted 96 tokens per client, used 15 four-request verifier
+rounds, and recorded zero tree rounds. The unit, build, and cold-only
+receipts are `cycle-20261203-220531.json`,
+`cycle-20261203-220615.json`, and `cycle-20261203-220722.json`.
+The initial cold-harness run failed to import its helper. The retry
+used the same verified binary and the correct module path.
+
+Two further opposite-order pairs matched all 24 native completions.
+The guarded trial used 22–23 tree rounds and 58 total verifier
+rounds per replay. Active GPU clock medians matched within each pair.
+Values below are the means of the two runs per arm.
+
+| Four-client build | Aggregate tok/s | Cold / warm decode tok/s per stream | Cold / warm TTFT | Cold / warm SSE-gap p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Standard fork | 68.82 | 31.62 / 21.05 | 3,914 / 246 ms | 133.04 / 133.26 ms |
+| Tree with local-prefix guard | 70.92 | 31.36 / 22.85 | 3,915 / 246 ms | 132.55 / 135.90 ms |
+| Pinned vLLM | 27.67 | 34.88 / 15.22 | 13,248 / 1,514 ms | 158.40 / 1,209.37 ms |
+
+The guarded tree improved aggregate and warm decode throughput in
+both orders. Cold decode remained below the control and pinned
+vLLM. Warm SSE-gap p95 rose in both orders, so the guarded tree
+stayed experimental. Register, spill, stall, and achieved bandwidth
+counters were outside the trial. Guarded replay receipts span
+`cycle-20261203-220745.json` through `cycle-20261203-220910.json`.
+Postflight found zero GPU compute processes.
+
+A separate offline simulation skipped a complete draft phase only
+when every active request had sufficient probability mass in its
+previous draft. The threshold selected from the 15 overlapping
+nonbenchmark groups skipped no rounds across the four short
+benchmark requests. The normalized model credited 20 ms of every
+123 ms round to the draft and omitted admission and prefill.
+Its receipt is `cycle-20261203-220939.json`.
+
+The screen code, trial source patches, validation results, clock
+samples, and binary fingerprints are in
+`shortlist-study/packed-verifier-stack/rank-conditioned-planner/`
+under the resident-admission experiment.
+
 ## 2026-12-03 Projection operand lifetimes
 
 The operator screen moved either weight or activation fragment loads into
