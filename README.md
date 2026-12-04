@@ -78,17 +78,24 @@ checkpoint serves with an optional DFlash2 draft and `262,144` positions per
 slot. This remains experimental under the `500,000`-token generative-provider
 qualification floor in [AGENTS.md](AGENTS.md).
 
-The workspace also contains `d1-decision` (`LiquidAI/d1-3B`, `32,768`-token
-decision exception), `qwen3-embed` (`Qwen3-Embedding-8B`), and the upstream
-`ds-*` / `ds` crates (`DeepSeek-V4.1-Flash-1017`, whose `475.24 GiB` checkpoint
-exceeds GB10 unified memory capacity; shared protocol crates `ds-config`,
-`ds-frontend`, `ds-server`, `ds-cli`, `ds-bench` are actively reused across
-providers).
+The workspace includes two optional services built for GB10. Each real-model
+service requires its own checkpoint.
 
-Production serving and qualification floors are documented in [AGENTS.md](AGENTS.md);
-targets are not a claim that every path has been validated. See
-[results/](results/) for recorded experiments, including their mode and
-limitations.
+- `ds-d1` (`d1-decision`) implements `/v1/decisions` for `LiquidAI/d1-3B`.
+  Its 32,768-token limit is the project exception for decisions that generate
+  zero output tokens. [Decision contract](AGENTS.md#checkpoints-context-and-quality).
+- `ds-embed` (`qwen3-embed`) implements `/v1/embeddings` for
+  `Qwen3-Embedding-8B`. [Embedding server](crates/qwen3-embed/src/main.rs).
+
+The inherited `ds-engine` contains the upstream DeepSeek-V4.1-Flash-1017
+engine. The official checkpoint index lists 475.24 GiB of tensor data across
+48 shards, which exceeds this Spark's roughly 121.7 GiB of OS-visible unified
+memory. [Checkpoint index](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/main/model.safetensors.index.json).
+
+The native Qwen server uses `ds-config`, `ds-frontend`, and `ds-server`.
+The workspace also provides the `ds` CLI in `ds-cli` and a benchmark runner
+in `ds-bench`. The measured Qwen replays above use the Python HTTP harness.
+[Workspace crates](#workspace) · [Benchmark methodology](docs/knowledge/benchmarking-and-receipts.md#matched-nvidia-qwen-inference-results).
 
 ## Hardware and prerequisites
 
@@ -138,7 +145,7 @@ and checkpoint metadata. Do not copy weights into the repository.
 | --- | --- | --- |
 | NVIDIA Qwen3.8 27B NVFP4 (experimental) | `models/qwen38-nvfp4` | Indexed safetensors, model config, tokenizer, and chat template |
 | NVIDIA Sync DFlash2 draft | `models/qwen38-dflash2` | `z-lab/Qwen3.8-27B-DFlash2` BF16 safetensors and config |
-| DeepSeek-V4.1-Flash-1017 | `models/deepseek-4.1-flash-1017` | 475.24 GiB checkpoint; exceeds GB10's 121.7 GiB unified memory (retained for schema/mock tests) |
+| DeepSeek-V4.1-Flash-1017 | `models/deepseek-4.1-flash-1017` | 475.24 GiB of tensor data; full weights exceed GB10 unified memory |
 | LiquidAI/d1-3B | `models/d1-3b` | `32,768`-token decision sidecar checkpoint |
 | Qwen3-Embedding-8B | `models/qwen3-embedding-8b` | Embedding checkpoint |
 
@@ -313,8 +320,8 @@ full-model inference results. Missing measurements are not passes or zeroes.
 | Path | Purpose |
 | --- | --- |
 | `crates/qwen35-spark` | Native SM121 Qwen NVFP4 and DFlash2 serving |
-| `crates/d1-decision` | Native `LiquidAI/d1-3B` `/v1/decisions` sidecar engine (`32,768`-token decision exception) |
-| `crates/qwen3-embed` | Native `Qwen3-Embedding-8B` `/v1/embeddings` engine |
+| `crates/d1-decision` | Optional GB10 `LiquidAI/d1-3B` decision service (32,768-token exception) |
+| `crates/qwen3-embed` | Optional GB10 `Qwen3-Embedding-8B` embeddings service |
 | `crates/ds-arena` | Allocation arenas and reusable buffers |
 | `crates/ds-config` | Fixed DGX Spark GB10 hardware constants and model configurations |
 | `crates/ds-weights` | Safetensors loading and tiered weight residency |
@@ -324,7 +331,7 @@ full-model inference results. Missing measurements are not passes or zeroes.
 | `crates/ds-frontend` | Tokenization, prompt formatting, and streaming output parsing |
 | `crates/ds-server` | Shared OpenAI `/v1/responses` & `/v1/chat/completions` SSE FSM and server infrastructure |
 | `crates/ds-cli` | `ds` serve, query, chat, exec, and Pi commands |
-| `crates/ds-bench` | Benchmark and verification runner |
+| `crates/ds-bench` | Rust benchmark and verification runner |
 | `models/{name}` | Required symlinks to local model checkpoints |
 | `specs/` | Executable TLA+ models with 19 modules, 26 configurations, and 33 mutation checks |
 | `scripts/` | Bounded `<=300s` test, formal verification, SASS audit, and benchmark entry points |
