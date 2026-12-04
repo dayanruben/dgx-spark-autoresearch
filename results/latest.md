@@ -1,5 +1,92 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Guarded graph startup and cached-suffix projection batching
+
+A guarded pre-capture trial used prepared short-context fork
+graphs only in bursts whose peak active-plus-queued demand
+was four. The peak resets when the worker becomes idle.
+Other bursts used the lazy graph cache and retained normal
+first-use warm-up. The trial and control shared a release
+binary and used the same gate/up and vocabulary fusions,
+NVIDIA Qwen `dbb8f445`, DFlash2 `50307d4c`, and six
+262,144-position E4M3 slots.
+
+Two opposite-order standalone runs used four 9,122-token
+coding prompts, three turns, a 96-token cap, and temperature
+zero. The guarded runs used nine and ten prepared graph
+masks. All 24 native request and completion records matched.
+
+| Short four-client metric | Lazy capture | Guarded | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 70.39 | 69.25 | 27.67 |
+| Cold decode tok/s per stream | 31.61 | 32.50 | 34.88 |
+| Warm decode tok/s per stream | 21.45 | 22.47 | 15.22 |
+| Cold TTFT | 3,917 ms | 3,906 ms | 13,248 ms |
+| Warm TTFT | 265 ms | 264 ms | 1,514 ms |
+| Cold SSE-gap p95 | 131.76 ms | 132.22 ms | 158.40 ms |
+| Warm SSE-gap p95 | 131.90 ms | 131.85 ms | 1,209.37 ms |
+
+A wider sweep matched another 78 completions and covered one,
+four, and eight streams at both prompt lengths. Guarded
+short four-client cold decode reached 32.96 tok/s per stream
+versus 31.80 for the control. The guarded build led pinned
+vLLM in 41 of 42 comparisons. The remaining comparison
+was short four-client cold decode. Long eight-client warm
+TTFT was 1,145 ms versus 1,064 for the control and 1,439
+for vLLM. The long runs had zero prepared graph hits.
+Guarded startup stays experimental. Standalone short
+four-client aggregate throughput declined in both orders.
+
+The standalone runs recorded 12 short cached prompt tails
+starting at position 9,088 and ending at 9,122. Their median
+time was 101.48 ms, with a range of 100.17–102.32 ms. The
+timer covers the final target and draft prefill plus
+first-token sampling after prefix import.
+
+The real-weight projection probe grouped three independent
+suffixes into one row batch for FP8 attention input, FP8
+attention output, and the NVFP4 FFN. It reused the existing
+quantization and projection APIs, with separate per-stream
+inputs and a concatenated copy of those same inputs. Layer
+0 and 60 are DeltaNet blocks. Layers 3 and 63 are full
+attention blocks. Three synthetic BF16 inputs per shape
+produced 150,220,800 identical BF16 output words across the
+36 cases. These are isolated projection results.
+
+| Three suffixes in tokens | Sum of operator medians, separate | Sum of operator medians, grouped |
+| --- | ---: | ---: |
+| 34, 34, 34 | 3.498 ms | 1.220 ms |
+| 33, 34, 35 | 3.494 ms | 1.232 ms |
+| 95, 95, 95 | 3.697 ms | 1.548 ms |
+
+The table sums the three operator times after averaging
+across the four sampled layers. Each median came from seven
+opposite-order pairs of warm 14-launch CUDA graph batches,
+timed through stream completion. At 102 packed rows, forcing
+the wider FP8 and NVFP4 tiles matched another 62,668,800 BF16
+words and left the timed sum at 1.248 ms for 34-token
+suffixes. The default tiles were faster for that shape.
+
+Scaling the short-suffix projection measurements to 64
+layers estimates 146 ms of savings for three suffixes.
+Recurrent state updates, attention, prefix imports, draft
+context, staging copies and HTTP interleaving remain outside
+this estimate. The operator result supports grouping shared
+projections while preserving each request's attention and
+recurrent-state execution shape. Grouped serving remains
+unmeasured.
+
+The guarded build and serving receipts span
+`cycle-20261203-235317.json` through `cycle-20261203-235847.json`.
+The initial projection test ran from the crate directory and
+could not resolve the fixed model symlink
+(`cycle-20261204-000047.json`). The harness now enters the
+repository root before loading weights. The corrected build
+and GPU cycles passed in `cycle-20261204-000114.json` and
+`cycle-20261204-000119.json`. The staged patches, test
+source, raw comparisons and receipts are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/startup-graphs/guarded/`.
+
 ## 2026-12-03 Pre-capturing short-context DFlash2 verifier graphs
 
 Two archived four-client traces spent a combined 74.7 and
