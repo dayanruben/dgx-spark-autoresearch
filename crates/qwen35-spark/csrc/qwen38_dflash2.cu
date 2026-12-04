@@ -33,7 +33,8 @@ constexpr float Epsilon = 1e-6f;
 // Reuse the BF16 context-in weights across four small requests.
 // Each warp accumulates each dot product in input-column order and shares
 // its weight fragment between the two 16-row slices.
-__global__ __launch_bounds__(128) void packed_context_in(
+template<bool Tiled, int Warps>
+__global__ __launch_bounds__(32 * Warps) void packed_context_in(
     const BF* __restrict__ weight, const BF* __restrict__ input,
     BF* __restrict__ output, int rows) {
     using namespace nvcuda::wmma;
@@ -41,15 +42,19 @@ __global__ __launch_bounds__(128) void packed_context_in(
     constexpr int Features = Layers * Hidden;
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
-    const int column = (blockIdx.x * 4 + warp) * Tile;
-    __shared__ __align__(32) float scores[4][Tile * Tile];
+    const int column = (blockIdx.x * Warps + warp) * Tile;
+    __shared__ __align__(32) float scores[Warps][Tile * Tile];
     fragment<accumulator, Tile, Tile, Tile, float> low, high;
     fill_fragment(low, 0.0f);
     fill_fragment(high, 0.0f);
     for (int k = 0; k < Features; k += Tile) {
         fragment<matrix_a, Tile, Tile, Tile, BF, row_major> w;
         fragment<matrix_b, Tile, Tile, Tile, BF, col_major> x;
-        load_matrix_sync(w, weight + column * Features + k, Features);
+        if constexpr (Tiled) {
+            load_matrix_sync(w, weight + column * Features + k * Tile, Tile);
+        } else {
+            load_matrix_sync(w, weight + column * Features + k, Features);
+        }
         load_matrix_sync(x, input + k, Features);
         mma_sync(low, w, x, low);
         if (rows > Tile) {
@@ -68,6 +73,22 @@ __global__ __launch_bounds__(128) void packed_context_in(
         }
         __syncwarp();
     }
+}
+
+// Store each 16 x 16 WMMA weight tile as one contiguous BF16 region.
+__global__ void tile_context_in_weights(
+    const uint4* __restrict__ weight, uint4* __restrict__ packed) {
+    constexpr int Tile = 16;
+    constexpr int Features = Layers * Hidden;
+    constexpr int ValuesPerCopy = sizeof(uint4) / sizeof(BF);
+    constexpr int CopiesPerTile = Tile * Tile / ValuesPerCopy;
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= Hidden * Features / ValuesPerCopy) return;
+    const int tile = index / CopiesPerTile;
+    const int copy = index % CopiesPerTile;
+    const int column = tile / (Features / Tile) * Tile + copy / (Tile / ValuesPerCopy);
+    const int k = tile % (Features / Tile) * Tile + (copy % (Tile / ValuesPerCopy)) * ValuesPerCopy;
+    packed[index] = weight[(column * Features + k) / ValuesPerCopy];
 }
 
 static_assert(Ring >= Window + Queries && (Ring & (Ring - 1)) == 0);
@@ -490,7 +511,22 @@ extern "C" int qwen38_dflash2_fork(
 extern "C" int qwen38_dflash2_packed_context_in(const BF* weight, const BF* input,
     BF* output, int rows, void* stream) {
     if (rows < 1 || rows > 32) return cudaErrorInvalidValue;
-    packed_context_in<<<Hidden / 64, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+    packed_context_in<false, 4><<<Hidden / 64, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        weight, input, output, rows);
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_dflash2_tile_context_in(const BF* weight, BF* packed, void* stream) {
+    constexpr int Copies = Hidden * Layers * Hidden * sizeof(BF) / sizeof(uint4);
+    tile_context_in_weights<<<(Copies + 127) / 128, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const uint4*>(weight), reinterpret_cast<uint4*>(packed));
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_dflash2_tiled_context_in(const BF* weight, const BF* input,
+    BF* output, int rows, void* stream) {
+    if (rows < 1 || rows > 32) return cudaErrorInvalidValue;
+    packed_context_in<true, 1><<<Hidden / 16, 32, 0, static_cast<cudaStream_t>(stream)>>>(
         weight, input, output, rows);
     return cudaGetLastError();
 }

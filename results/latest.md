@@ -1,5 +1,56 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Tiling DFlash2 context projection weights
+
+`QWEN38_EXPERIMENT_TILED_CONTEXT_IN=1` selects a one-warp kernel for
+the same four-request, at-most-32-row projection. It stages one 250 MiB
+device-side copy of the BF16 weights in contiguous 16-by-16 tiles. The
+existing weight allocation also serves the normal projection shapes.
+The fixed GB10 headroom check includes the extra allocation. The observed
+one-time repack took 2.55 ms in the operator probe.
+
+The fixed-input screen compared one, two, four, and eight warps per
+block across four width sets and three seeds. Each configuration matched
+1,628,160 BF16 words from cuBLAS. At four seven-row requests, the row-major
+weight path took 2.54 ms and the tiled variants took 1.26, 1.65, 1.66,
+and 1.66 ms respectively. The selected kernel also took 1.26–1.27 ms
+across the other three widths. The integrated cache regression matched
+461,373,440 E4M3 bytes.
+
+The serving build used base `5ef0909` and patch `74fb23ea` (SHA-256 prefix).
+Both arms ran the same binary with NVIDIA Qwen `dbb8f445`, DFlash2
+`50307d4c`, six 262,144-position E4M3 slots, and grouped prefill. Four
+clients replayed three turns beginning at 9,122 tokens, with a 96-token
+cap, temperature zero, and seed 42. In each pair the selected client
+started about 80 ms ahead. All 48 request and completion pairs matched.
+The pinned vLLM results use the same request records and arrival protocol.
+
+| Mean of four client orders | Row-major packed | Tiled packed | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 70.53 | 70.25 | 29.30 |
+| Cold decode tok/s per stream | 33.07 | 33.34 | 34.61 |
+| Warm decode tok/s per stream | 21.63 | 21.91 | 15.33 |
+| Cold TTFT | 3,634 ms | 3,656 ms | 11,605 ms |
+| Warm TTFT | 268 ms | 255 ms | 1,503 ms |
+| Cold p95 SSE gap | 132.04 ms | 130.85 ms | 154.45 ms |
+| Warm p95 SSE gap | 133.65 ms | 132.54 ms | 1,189.33 ms |
+
+Cold decode and both p95 gaps improved in all four serving pairs. Aggregate
+throughput fell in three, and cold TTFT rose in three. The tiled path
+stays opt-in. Separate traces of the client-2 cohort matched 12 more
+native completions. Across 25 four-request rounds per trace, median
+projection duration fell from 2.90 to 1.26 ms and median round time
+fell from 131.66 to 129.83 ms. The kernel used 78 registers per thread
+and 1,024 shared bytes per block, with zero reported local bytes.
+Active warps, hardware stalls, and physical DRAM bandwidth were unmeasured.
+
+The operator and cache receipts are `cycle-20261204-015918.json` and
+`cycle-20261204-020142.json`. The four pairs span `020207` through
+`020513`, and the trace cycles are `020539` and `020607`. All 28
+unit tests passed in `020620`. Clippy finished in `020621` with only
+existing lint diagnostics. The patches, replays and trace exports are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/tiled-context-in/`.
+
 ## 2026-12-04 Reusing DFlash2 context projection weights
 
 `QWEN38_EXPERIMENT_PACKED_CONTEXT_IN=1` enables a CUDA projection for four

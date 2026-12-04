@@ -64,6 +64,18 @@ unsafe extern "C" {
         rows: i32,
         stream: Qwen35Stream,
     ) -> i32;
+    fn qwen38_dflash2_tile_context_in(
+        weight: *const u16,
+        packed: *mut u16,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_dflash2_tiled_context_in(
+        weight: *const u16,
+        input: *const u16,
+        output: *mut u16,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
     fn qwen38_dflash2_norm(
         input: *const u16,
         residual: *mut u16,
@@ -381,26 +393,35 @@ struct ContextBatch {
     ready: Q35Event,
     lanes: Vec<ContextLane>,
     packed_input: Option<Q35Buf<u16>>,
+    tiled_weights: Option<Q35Buf<u16>>,
 }
 
 impl ContextBatch {
-    fn load(requests: usize, stream: &Q35Stream) -> Result<Option<Self>> {
+    fn load(requests: usize, context_in: &Linear, stream: &Q35Stream) -> Result<Option<Self>> {
         if requests == 1 || !BlasHandle::supports_validated_reductions() {
             return Ok(None);
         }
         let extras = requests.min(CONTEXT_BATCH_REQUESTS) - 1;
-        let packed = requests >= CONTEXT_BATCH_REQUESTS
-            && std::env::var_os("QWEN38_EXPERIMENT_PACKED_CONTEXT_IN").is_some_and(|v| v == "1");
+        let tiled = requests >= CONTEXT_BATCH_REQUESTS
+            && std::env::var_os("QWEN38_EXPERIMENT_TILED_CONTEXT_IN").is_some_and(|v| v == "1");
+        let packed = tiled
+            || (requests >= CONTEXT_BATCH_REQUESTS
+                && std::env::var_os("QWEN38_EXPERIMENT_PACKED_CONTEXT_IN").is_some_and(|v| v == "1"));
         let packed_words = if packed {
             PACKED_CONTEXT_ROWS * TARGET_FEATURE_WIDTH
         } else {
             0
         };
-        if require_memory(extras * PREFILL_BLAS_WORKSPACE + packed_words * size_of::<u16>())
-            .is_err()
-        {
+        let scratch_bytes = extras * PREFILL_BLAS_WORKSPACE + packed_words * size_of::<u16>();
+        if require_memory(scratch_bytes).is_err() {
             return Ok(None);
         }
+        let tiled_weights = if tiled {
+            require_memory(scratch_bytes + context_in.weight.len() * size_of::<u16>())?;
+            Some(tile_context_in(&context_in.weight, stream)?)
+        } else {
+            None
+        };
         let lanes = (0..extras)
             .map(|_| {
                 Ok(ContextLane {
@@ -421,8 +442,23 @@ impl ContextBatch {
             } else {
                 None
             },
+            tiled_weights,
         }))
     }
+}
+
+fn tile_context_in(weight: &Q35Buf<u16>, stream: &Q35Stream) -> Result<Q35Buf<u16>> {
+    ensure!(
+        weight.len() == HIDDEN_SIZE * TARGET_FEATURE_WIDTH,
+        "invalid DFlash2 context-in weight shape"
+    );
+    let mut tiled = Q35Buf::alloc(weight.len())?;
+    // SAFETY: Both buffers are aligned and contain every BF16 value in the fixed matrix.
+    let code = unsafe {
+        qwen38_dflash2_tile_context_in(weight.as_ptr(), tiled.as_mut_ptr(), stream.raw())
+    };
+    check_cuda(code, "tile DFlash2 context-in weights")?;
+    Ok(tiled)
 }
 
 #[derive(Debug)]
@@ -881,22 +917,22 @@ impl DFlash2Draft {
             &[MASK; QUERIES * QWEN38_MAX_SLOTS][..requests * QUERIES],
             stream,
         )?;
+        let context_in = Linear::load(
+            &store,
+            &[("fc.weight", HIDDEN_SIZE)],
+            TARGET_FEATURE_WIDTH,
+            stream,
+        )?;
         let result = Self {
             layers,
             rope: rotary_table(stream)?,
-            context_in: Linear::load(
-                &store,
-                &[("fc.weight", HIDDEN_SIZE)],
-                TARGET_FEATURE_WIDTH,
-                stream,
-            )?,
             context_norm: upload(&store, "hidden_norm.weight", &[HIDDEN_SIZE], stream)?,
             context_kv: Linear::load(&store, &kv_parts, HIDDEN_SIZE, stream)?,
             context_rows,
             context_hidden: Q35Buf::alloc(context_rows * HIDDEN_SIZE)?,
             context_projected: Q35Buf::alloc(context_rows * HIDDEN_SIZE)?,
             context_packed: Q35Buf::alloc(context_rows * LAYERS * 2 * KV_WIDTH)?,
-            context_batch: ContextBatch::load(requests, stream)?,
+            context_batch: ContextBatch::load(requests, &context_in, stream)?,
             final_norm: upload(&store, "norm.weight", &[HIDDEN_SIZE], stream)?,
             selector: Linear::load(
                 &store,
@@ -921,6 +957,7 @@ impl DFlash2Draft {
                 workspace: Q35Buf::alloc(PREFILL_BLAS_WORKSPACE)?,
             },
             buffers,
+            context_in,
         };
         stream.sync()?;
         Ok(result)
@@ -1099,11 +1136,17 @@ impl DFlash2Draft {
                 rows * TARGET_FEATURE_WIDTH,
                 stream,
             )?;
+            let project = if batch.tiled_weights.is_some() {
+                qwen38_dflash2_tiled_context_in
+            } else {
+                qwen38_dflash2_packed_context_in
+            };
+            let weight = batch.tiled_weights.as_ref().unwrap_or(&self.context_in.weight);
             // SAFETY: The input always holds two full row tiles. The checked
             // output geometry covers every valid row written by the kernel.
             let code = unsafe {
-                qwen38_dflash2_packed_context_in(
-                    self.context_in.weight.as_ptr(),
+                project(
+                    weight.as_ptr(),
                     input.as_ptr(),
                     self.context_hidden.as_mut_ptr(),
                     i32::try_from(rows)?,
