@@ -1,5 +1,47 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Grouped prefill copy and padding trial
+
+On the fixed GB10, the trial reused DeltaNet BA zero padding and passed packed
+attention inputs and outputs directly to the per-request kernels. The reference
+BA GEMM shape, E4M3 KV format, and per-request operation order were preserved.
+Three opposite-order real-weight parity pairs matched 2,234,880 prompt words,
+7,833,600 draft-feature words, and 2,234,880 decode-handoff words bit for bit.
+
+The two paired replays each matched 12 native completions and executed 60
+speculative batches per arm. The release control was `181c0b1` and the trial was
+the same revision plus the copy and padding patch (`81116d7d`, SHA-256 prefix).
+Both enabled grouped prefill with six 262,144-position E4M3 slots on NVIDIA
+Qwen `dbb8f445` and DFlash2 `50307d4c`. Each replay began with four concurrent
+9,122-token cold coding prompts and included two warm follow-up turns per
+client. The output cap was 96 tokens with temperature zero and seed 42.
+
+| Metric | Control first, control / trial | Trial first, control / trial | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Grouped prefill (three 34-token tails) | 153.79 / 147.57 ms | 154.23 / 147.12 ms | — |
+| Aggregate tok/s | 70.64 / 70.60 | 70.62 / 70.47 | 27.67 |
+| Cold decode tok/s per stream | 33.21 / 33.40 | 33.76 / 33.40 | 34.88 |
+| Warm decode tok/s per stream | 21.29 / 21.61 | 21.68 / 21.59 | 15.22 |
+| Cold TTFT | 3,741 / 3,740 ms | 3,738 / 3,753 ms | 13,248 ms |
+| Warm TTFT | 257 / 305 ms | 261 / 307 ms | 1,514 ms |
+| Cold p95 SSE gap | 132.6 / 132.5 ms | 133.0 / 132.4 ms | 158.4 ms |
+| Warm p95 SSE gap | 132.3 / 132.9 ms | 132.6 / 133.3 ms | 1,209.4 ms |
+
+Separate Nsight Systems CUDA traces bounded the grouped GPU phase from the
+102-row embedding gather to the first single-row output normalization on the
+same stream. That span fell from 140.06 to 133.64 ms. The trace removed 384
+device copies totaling 287,440,896 bytes and 144 padding clears totaling
+1,321,205,760 bytes. These totals describe CUDA operations. DRAM traffic,
+registers, spills, occupancy, and warp stalls were not measured in this cycle.
+Warm TTFT rose in both paired orders, so the trial was rejected for serving.
+The combined experiment leaves the contribution of each edit unresolved.
+
+Patch, replay data, trace exports, and bounded cycle receipts are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/copy-free/`.
+The GPU parity receipt is `cycle-20261204-004329.json`, the paired replays span
+`004358` through `004518`, and the traced controls and trials are `003958`
+and `010434` respectively.
+
 ## 2026-12-04 Grouped prefill across the coding replay matrix
 
 The same experimental binary ran grouped cached-suffix
