@@ -266,6 +266,11 @@ Each slot still reserves 262,144 tokens. The opt-in mode reports
 ./target/release/qwen35-spark serve --nvfp4 --dflash2 --dflash2-tree --host 127.0.0.1 --port 8002
 ```
 
+Set `QWEN38_EXPERIMENT_GROUPED_PREFILL=1` with DFlash2 to try grouping
+two or three eligible cached prompt suffixes in the same projection pass.
+The worker keeps separate attention, DeltaNet state, and draft context for
+each request. See the [grouped prefill benchmark](results/latest.md#2026-12-04-grouped-qwen-cached-prompt-prefill).
+
 For a checkout with the historical `Qwen3.8-3.6-27B-blend-Q5_K_M.gguf` checkpoint:
 
 ```bash

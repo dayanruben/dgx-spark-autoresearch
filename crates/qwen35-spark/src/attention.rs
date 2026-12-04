@@ -571,6 +571,10 @@ impl<'batch> AttentionChunk<'batch> {
         Ok(self)
     }
 
+    pub(crate) fn shares_batch(&self, other: &Self) -> bool {
+        std::ptr::eq(self.batch, other.batch)
+    }
+
     pub(crate) const fn reference_rows(&self) -> usize {
         self.reference_rows
     }

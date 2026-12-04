@@ -12,7 +12,7 @@ use crate::{
     QWEN38_MAX_SLOTS, QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     attention::{TREE_NODES, TreeMetadata, VerificationMode},
     cuda::{Q35Graph, check_cuda, ffi},
-    decode::{PrefillCheckpoint, PromptOutput, Qwen38PromptScratch},
+    decode::{GroupedPromptScratch, PrefillCheckpoint, PromptOutput, Qwen38PromptScratch},
     dflash2::{DFlash2Context, DFlash2ContextUpdate, DFlash2Draft, DFlashForkOutput, DRAFT_TOKENS},
 };
 
@@ -195,6 +195,30 @@ impl Qwen38Speculation {
                 .get_mut(slot)
                 .context("draft checkpoint cache is disabled")?
                 .copy_prefix_from(&self.live[slot], end, model.stream())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prefill_group(
+        &mut self,
+        model: &mut Qwen38Decode,
+        chunks: &[AttentionChunk<'_>],
+        tokens: &[u32],
+        single: &mut Qwen38PromptScratch,
+        group: &mut GroupedPromptScratch,
+    ) -> Result<()> {
+        model.prefill_group(chunks, tokens, single, group, Some(&mut self.features))?;
+        let mut start = 0;
+        for chunk in chunks {
+            let end = start + chunk.rows();
+            self.append(
+                model,
+                chunk.slot(),
+                chunk.prefix(),
+                start..end,
+                chunk.rows(),
+            )?;
+            start = end;
         }
         Ok(())
     }

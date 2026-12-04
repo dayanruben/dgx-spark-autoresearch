@@ -15,7 +15,8 @@ use crate::attention::{
 };
 use crate::cuda::{Q35Buf, Q35Graph, Q35Stream, check_cuda, ffi};
 use crate::decode::{
-    DraftPrefix, PrefillCheckpoint, PromptOutput, Qwen38Decode, Qwen38PrefixState,
+    DraftPrefix, GroupedPromptScratch, MAX_GROUPED_TAIL_ROWS, MAX_GROUPED_TAILS,
+    MIN_GROUPED_TAIL_ROWS, PrefillCheckpoint, PromptOutput, Qwen38Decode, Qwen38PrefixState,
     Qwen38PromptScratch, Qwen38Speculation,
 };
 use crate::dflash2::DRAFT_TOKENS;
@@ -245,6 +246,16 @@ enum SnapshotAction {
 }
 
 impl Job {
+    fn can_group_tail(&self, position: usize) -> bool {
+        let end = self.request.prompt.len();
+        self.next.is_none()
+            && !self.request.cancelled.load(Ordering::Relaxed)
+            && position > 0
+            && end / PREFILL_TILE_ROWS * PREFILL_TILE_ROWS <= position
+            && (MIN_GROUPED_TAIL_ROWS..=MAX_GROUPED_TAIL_ROWS)
+                .contains(&end.saturating_sub(position))
+    }
+
     fn can_verify_draft(&self) -> bool {
         self.position <= CONTEXT_LENGTH - VERIFICATION_WIDTH
             && self.request.sampling.temperature == 0.0
@@ -536,6 +547,7 @@ struct Worker {
     model: Qwen38Decode,
     prefill: AttentionBatch,
     scratch: Qwen38PromptScratch,
+    grouped_prompt: Option<GroupedPromptScratch>,
     snapshots: Qwen38PrefixState,
     prompt_snapshots: Option<Qwen38PrefixState>,
     slots: Vec<Slot>,
@@ -596,6 +608,11 @@ impl Worker {
             model.stream(),
         )?;
         let scratch = model.prompt_scratch(CHUNK)?;
+        let grouped_prompt = (count > 1
+            && matches!(mode, DecodeMode::Speculative { .. })
+            && std::env::var("QWEN38_EXPERIMENT_GROUPED_PREFILL").is_ok_and(|value| value == "1"))
+        .then(|| model.grouped_prompt_scratch())
+        .transpose()?;
         let snapshots = model.prefix_state()?;
         let sampler = Sampler::new(count)?;
         let mut speculation = match mode {
@@ -618,6 +635,7 @@ impl Worker {
             model,
             prefill,
             scratch,
+            grouped_prompt,
             snapshots,
             prompt_snapshots,
             slots: (0..count).map(|_| Slot::default()).collect(),
@@ -736,6 +754,9 @@ impl Worker {
                 return Ok(());
             }
         }
+        if self.grouped_prompt.is_some() && self.advance_grouped_prompt(index, metrics)? {
+            return Ok(());
+        }
         let shared_checkpoint = self
             .prompt_snapshots
             .as_ref()
@@ -804,6 +825,90 @@ impl Worker {
         self.model.stream().sync()?;
         slot.commit_chunk(end, snapshot)?;
         Ok(())
+    }
+
+    fn advance_grouped_prompt(&mut self, first: usize, metrics: &EngineMetrics) -> Result<bool> {
+        if !self.slots[first]
+            .job
+            .as_ref()
+            .is_some_and(|job| job.can_group_tail(job.position))
+        {
+            return Ok(false);
+        }
+        let count = self.slots.len();
+        let mut group = vec![first];
+        for offset in 1..count {
+            let slot = (first + offset) % count;
+            let Some(job) = self.slots[slot].job.as_ref() else {
+                continue;
+            };
+            if let Some(import) = best_import(&self.slots, slot) {
+                if matches!(import.state, PrefixState::Checkpoint(_))
+                    && job.can_group_tail(import.end)
+                {
+                    self.import_prefix(slot, import)?;
+                } else {
+                    continue;
+                }
+            } else if !job.can_group_tail(job.position) {
+                continue;
+            }
+            group.push(slot);
+            if group.len() == MAX_GROUPED_TAILS {
+                break;
+            }
+        }
+        if group.len() < 2 {
+            return Ok(false);
+        }
+
+        let mut chunks = Vec::with_capacity(group.len());
+        let mut tokens = Vec::new();
+        for &slot in &group {
+            let job = self.slots[slot]
+                .job
+                .as_ref()
+                .context("selected grouped prompt")?;
+            let begin = job.position;
+            let end = job.request.prompt.len();
+            let mut chunk = AttentionChunk::new(&self.prefill, slot, begin, end - begin)?;
+            if !begin.is_multiple_of(CHUNK) {
+                chunk = chunk.use_unsplit_prompt_shape(begin / CHUNK * CHUNK, end)?;
+            }
+            chunks.push(chunk);
+            tokens.extend_from_slice(&job.request.prompt[begin..end]);
+        }
+        let scratch = self
+            .grouped_prompt
+            .as_mut()
+            .context("grouped prompt scratch")?;
+        let draft = self.speculation.as_mut().context("grouped prompt draft")?;
+        let start = Instant::now();
+        draft.prefill_group(
+            &mut self.model,
+            &chunks,
+            &tokens,
+            &mut self.scratch,
+            scratch,
+        )?;
+        let ends = chunks
+            .iter()
+            .map(|chunk| chunk.prefix() + chunk.rows())
+            .collect::<Vec<_>>();
+        for (row, (&slot, end)) in group.iter().zip(ends).enumerate() {
+            self.grouped_prompt
+                .as_ref()
+                .context("grouped prompt scratch")?
+                .select_logits(row, &mut self.scratch, self.model.stream())?;
+            self.finish_prefill(slot, end, metrics)?;
+        }
+        eprintln!(
+            "grouped_prefill requests={} tokens={} duration_us={}",
+            group.len(),
+            tokens.len(),
+            start.elapsed().as_micros()
+        );
+        Ok(true)
     }
 
     fn finish_prefill(&mut self, index: usize, end: usize, metrics: &EngineMetrics) -> Result<()> {

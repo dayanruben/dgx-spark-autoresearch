@@ -15,7 +15,7 @@ use crate::{
     block::{
         DecodeActivations, FullAttentionBlock, FullAttentionBlockScratch,
         FullAttentionPrefillBlockScratch, GdnBlock, GdnBlockScratch, GdnPrefillBlockScratch,
-        MAX_ROWS, PrefillChunk,
+        MAX_ROWS, PrefillChunk, PromptProjectionGroup,
     },
     cuda::{Q35Buf, Q35Device, Q35Stream},
     dflash2::DFlash2Features,
@@ -84,6 +84,35 @@ pub struct Qwen38PromptScratch {
     attention: FullAttentionPrefillBlockScratch,
     normalized: Q35Buf<u16>,
     logits: Q35Buf<u16>,
+}
+
+pub(crate) const MAX_GROUPED_TAILS: usize = 3;
+// The ordinary GEMM and Gemma norm dispatch share their prompt arithmetic
+// for these row counts. Up to 16 rows, FP8 uses a different projection path.
+pub(crate) const MIN_GROUPED_TAIL_ROWS: usize = 17;
+pub(crate) const MAX_GROUPED_TAIL_ROWS: usize = 128;
+
+pub(crate) struct GroupedPromptScratch {
+    projections: PromptProjectionGroup,
+    tokens: Q35Buf<u32>,
+    logits: Q35Buf<u16>,
+}
+
+impl GroupedPromptScratch {
+    pub(crate) fn select_logits(
+        &self,
+        index: usize,
+        single: &mut Qwen38PromptScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        single.logits.copy_range_from_device(
+            0,
+            &self.logits,
+            index * VOCAB_SIZE,
+            VOCAB_SIZE,
+            stream,
+        )
+    }
 }
 
 impl Qwen38PromptScratch {
@@ -219,6 +248,116 @@ impl Qwen38Decode {
             normalized: Q35Buf::alloc(HIDDEN_SIZE)?,
             logits: Q35Buf::alloc(VOCAB_SIZE)?,
         })
+    }
+
+    pub(crate) fn grouped_prompt_scratch(&self) -> Result<GroupedPromptScratch> {
+        let required = RUNTIME_HEADROOM_BYTES + SCRATCH_BUDGET_BYTES;
+        let (available, _) =
+            read_proc_meminfo_bytes().context("read GB10 unified memory from /proc/meminfo")?;
+        ensure!(
+            available >= u64::try_from(required)?,
+            "insufficient Qwen grouped prompt memory"
+        );
+        let rows = MAX_GROUPED_TAILS * MAX_GROUPED_TAIL_ROWS;
+        Ok(GroupedPromptScratch {
+            projections: PromptProjectionGroup::alloc(rows, &self.stream)?,
+            tokens: Q35Buf::alloc(rows)?,
+            logits: Q35Buf::alloc(MAX_GROUPED_TAILS * VOCAB_SIZE)?,
+        })
+    }
+
+    pub(crate) fn prefill_group(
+        &mut self,
+        chunks: &[AttentionChunk<'_>],
+        tokens: &[u32],
+        single: &mut Qwen38PromptScratch,
+        group: &mut GroupedPromptScratch,
+        mut features: Option<&mut DFlash2Features>,
+    ) -> Result<()> {
+        ensure!(
+            (2..=MAX_GROUPED_TAILS).contains(&chunks.len()),
+            "invalid Qwen prompt group size"
+        );
+        let mut rows = 0;
+        let mut seen = [false; MAX_ROWS];
+        for chunk in chunks {
+            chunk.validate_arena(self.rows, self.pages, self.positions)?;
+            ensure!(
+                chunk.shares_batch(&chunks[0])
+                    && chunk.prefix() > 0
+                    && (MIN_GROUPED_TAIL_ROWS..=MAX_GROUPED_TAIL_ROWS).contains(&chunk.rows())
+                    && chunk.reference_rows() <= single.tokens.len()
+                    && !seen[chunk.slot()],
+                "invalid grouped Qwen cached tail"
+            );
+            seen[chunk.slot()] = true;
+            rows += chunk.rows();
+        }
+        let vocab = u32::try_from(VOCAB_SIZE)?;
+        ensure!(
+            rows == tokens.len() && tokens.iter().all(|&id| id < vocab),
+            "invalid grouped Qwen prompt tokens"
+        );
+        if let Some(features) = features.as_ref() {
+            features.require_rows(rows)?;
+        }
+        let stream = &self.stream;
+        group.tokens.copy_from_host(tokens, stream)?;
+        group.projections.activations.begin_tokens(
+            &self.embeddings,
+            &group.tokens,
+            rows,
+            stream,
+        )?;
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            match layer {
+                Layer::Recurrent(block, state) => block.prefill_group(
+                    &mut group.projections,
+                    state,
+                    &mut single.recurrent,
+                    chunks,
+                    rows,
+                    stream,
+                )?,
+                Layer::Attention(block, cache) => block.prefill_group(
+                    &mut group.projections,
+                    chunks,
+                    &self.rope,
+                    cache,
+                    &mut single.attention,
+                    stream,
+                )?,
+            }
+            if let Some(features) = features.as_deref_mut() {
+                features.capture(index, &group.projections.activations, rows, stream)?;
+            }
+        }
+        let mut start = 0;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let end = start + chunk.rows();
+            group.projections.activations.normalize_last_at(
+                &self.final_norm,
+                &mut single.normalized,
+                start..end,
+                stream,
+            )?;
+            start = end;
+            self.head.decode(
+                &single.normalized,
+                &mut single.logits,
+                1,
+                &mut self.head_scratch,
+                stream,
+            )?;
+            group.logits.copy_range_from_device(
+                i * VOCAB_SIZE,
+                &single.logits,
+                0,
+                VOCAB_SIZE,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     /// Upload chronological prompt IDs before running or capturing a chunk.

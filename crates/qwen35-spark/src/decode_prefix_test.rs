@@ -371,3 +371,166 @@ fn prepare_copies(
 
     Ok(())
 }
+
+#[test]
+#[ignore = "requires idle GB10 and retained short coding prompts"]
+fn grouped_real_cached_prompt_tails_match_serial() -> Result<()> {
+    std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
+    let fixture =
+        std::env::var_os("QWEN_GROUPED_CODING_PROMPTS").context("coding prompt fixture")?;
+    let tokens: Vec<Vec<u32>> = serde_json::from_reader(std::fs::File::open(fixture)?)?;
+    const START: usize = 8192;
+    const PREFIX_END: usize = 9088;
+    const END: usize = 9122;
+    ensure!(
+        tokens.len() == 4
+            && tokens
+                .iter()
+                .all(|p| p.len() == END && p[..PREFIX_END] == tokens[0][..PREFIX_END])
+    );
+    let positions = 9216_usize;
+    let stride = positions.div_ceil(PAGE_TOKENS);
+    let page_count = 4 * stride + 1;
+    let pages: Vec<Vec<_>> = (0..4)
+        .map(|i| (i * stride + 1..=(i + 1) * stride).collect())
+        .collect();
+    let row = |i: usize| AttentionRow {
+        pages: &pages[i],
+        shared_prefix_pages: 0,
+        length: 1,
+    };
+    let mut model = Qwen38Decode::load(4, page_count, positions)?;
+    let batch = AttentionBatch::upload(
+        &[row(0), row(1), row(2), row(3)],
+        page_count,
+        positions,
+        model.stream(),
+    )?;
+    let mut single = model.prompt_scratch(QWEN38_PREFILL_CHUNK_ROWS)?;
+    let mut group = model.grouped_prompt_scratch()?;
+    let mut saved = model.prefix_state()?;
+    for begin in (0..START).step_by(QWEN38_PREFILL_CHUNK_ROWS) {
+        prompt_chunk(
+            &mut model,
+            &mut single,
+            &batch,
+            0,
+            begin,
+            &tokens[0][begin..begin + QWEN38_PREFILL_CHUNK_ROWS],
+            PromptOutput::CacheOnly,
+        )?;
+    }
+    let original = AttentionChunk::new(&batch, 0, START, END - START)?;
+    model.set_prompt_tokens(&mut single, &tokens[0][START..])?;
+    model.prefill_chunk(
+        &original,
+        &mut single,
+        PromptOutput::CacheOnly,
+        None,
+        Some(PrefillCheckpoint {
+            state: &mut saved,
+            rows: PREFIX_END - START,
+        }),
+    )?;
+    let chunks = (1..=3)
+        .map(|slot| {
+            AttentionChunk::new(&batch, slot, PREFIX_END, END - PREFIX_END)?
+                .use_unsplit_prompt_shape(START, END)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let combined: Vec<u32> = tokens[1..]
+        .iter()
+        .flat_map(|p| p[PREFIX_END..].iter().copied())
+        .collect();
+    let mut features_single = DFlash2Features::alloc(END - PREFIX_END)?;
+    let mut features_group = DFlash2Features::alloc(combined.len())?;
+    let width = features_single.data().len();
+    let mut logits = [vec![0_u16; 3 * VOCAB_SIZE], vec![0_u16; 3 * VOCAB_SIZE]];
+    let mut taps = [vec![0_u16; width * 3], vec![0_u16; width * 3]];
+    let mut handoff = [vec![0_u16; 3 * VOCAB_SIZE], vec![0_u16; 3 * VOCAB_SIZE]];
+    let mut timings = [Vec::<f64>::new(), Vec::new()];
+    for pair in 0..3 {
+        for order in 0..2 {
+            let mode = (pair + order) % 2;
+            for slot in 1..=3 {
+                model.copy_prompt_prefix(0, slot, 0..PREFIX_END, Some(&saved))?;
+            }
+            model.stream().sync()?;
+            let began = std::time::Instant::now();
+            if mode == 0 {
+                for (i, chunk) in chunks.iter().enumerate() {
+                    model.set_prompt_tokens(&mut single, &tokens[i + 1][PREFIX_END..])?;
+                    model.prefill_with_draft_features(
+                        chunk,
+                        &mut single,
+                        PromptOutput::LastTokenLogits,
+                        &mut features_single,
+                    )?;
+                    single.logits().copy_to_host(
+                        &mut logits[mode][i * VOCAB_SIZE..(i + 1) * VOCAB_SIZE],
+                        model.stream(),
+                    )?;
+                    features_single.data().copy_to_host(
+                        &mut taps[mode][i * width..(i + 1) * width],
+                        model.stream(),
+                    )?;
+                    model.stream().sync()?;
+                }
+            } else {
+                model.prefill_group(
+                    &chunks,
+                    &combined,
+                    &mut single,
+                    &mut group,
+                    Some(&mut features_group),
+                )?;
+                features_group
+                    .data()
+                    .copy_to_host(&mut taps[mode], model.stream())?;
+                for i in 0..3 {
+                    group.select_logits(i, &mut single, model.stream())?;
+                    single.logits().copy_to_host(
+                        &mut logits[mode][i * VOCAB_SIZE..(i + 1) * VOCAB_SIZE],
+                        model.stream(),
+                    )?;
+                }
+                model.stream().sync()?;
+            }
+            timings[mode].push(began.elapsed().as_secs_f64() * 1000.0);
+            for (i, slot) in (1..=3).enumerate() {
+                let mut step =
+                    AttentionBatch::upload(&[row(slot)], page_count, positions, model.stream())?;
+                let slot_map = GdnSlotMap::upload(&[slot], 4, model.stream())?;
+                decode_step(
+                    &mut model,
+                    &mut step,
+                    &slot_map,
+                    47,
+                    END + 1,
+                    &mut handoff[mode][i * VOCAB_SIZE..(i + 1) * VOCAB_SIZE],
+                )?;
+            }
+        }
+        for (label, pair) in [
+            ("prompt logits", &logits),
+            ("draft features", &taps),
+            ("decode handoff logits", &handoff),
+        ] {
+            let mismatches = pair[0].iter().zip(&pair[1]).filter(|(a, b)| a != b).count();
+            ensure!(
+                mismatches == 0,
+                "{label} changed {mismatches}/{} words",
+                pair[0].len()
+            );
+        }
+    }
+    eprintln!(
+        "GROUPED_REAL prompts={} handoff={} draft={} serial_ms={:?} packed_ms={:?}",
+        3 * logits[0].len(),
+        3 * handoff[0].len(),
+        3 * taps[0].len(),
+        timings[0],
+        timings[1]
+    );
+    Ok(())
+}

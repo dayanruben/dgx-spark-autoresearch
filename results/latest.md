@@ -1,5 +1,75 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Grouped Qwen cached prompt prefill
+
+DFlash2 serving can opt into grouped projection passes with
+`QWEN38_EXPERIMENT_GROUPED_PREFILL=1`. On each prefill step,
+the worker can include up to three compatible final prompt
+suffixes. It uses the existing prefix import rules and keeps
+separate attention page tables, DeltaNet state and reference
+BA shapes, draft context, and vocabulary scoring for each
+request. A suffix that would create a new prompt checkpoint
+uses the serial path.
+
+The real-weight parity fixture used four captured 9,122-token
+coding prompts. Three slots restored the same 9,088-token prompt
+checkpoint and then evaluated their different 34-token suffixes.
+All 2,234,880 prompt logits, 7,833,600 draft feature words,
+and 2,234,880 next-step decode logits matched serial execution
+bit for bit across three opposite-order pairs. Median time
+for the three suffixes, including fixture readback but excluding
+prefix restoration and the decode handoff, fell from 300.16
+to 151.08 ms in the second test run.
+
+The standalone and combined serving experiments each used
+two opposite-order pairs on loopback. Each pair ran four
+coding streams with three turns, temperature zero, seed 42,
+and a 96-token output cap. The fixed GB10 used NVIDIA Qwen
+`dbb8f445`, DFlash2 `50307d4c`, and six 262,144-position
+E4M3 slots. All 48 native requests and completions matched.
+Each grouped run exercised one group of three 34-token tails.
+The live grouped stages took 155.16–156.07 ms, including
+DFlash2 context refresh and first-token sampling.
+
+| Short four-client metric | Serial | Grouped | Serial with guard and fusions | Grouped with guard and fusions | Pinned vLLM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Aggregate tok/s | 69.07 | 70.35 | 70.27 | 71.19 | 27.67 |
+| Cold decode tok/s per stream | 31.65 | 32.50 | 32.44 | 33.47 | 34.88 |
+| Warm decode tok/s per stream | 21.60 | 21.48 | 21.64 | 21.92 | 15.22 |
+| Cold TTFT | 3,913 ms | 3,848 ms | 3,911 ms | 3,836 ms | 13,248 ms |
+| Warm TTFT | 245 ms | 259 ms | 241 ms | 242 ms | 1,514 ms |
+| Cold SSE-gap p95 | 132.35 ms | 132.84 ms | 131.54 ms | 131.68 ms | 158.40 ms |
+| Warm SSE-gap p95 | 132.70 ms | 132.63 ms | 132.39 ms | 131.93 ms | 1,209.37 ms |
+
+The columns with guard and fusions use the earlier isolated
+startup capture and NVFP4 gate/up and vocabulary trials,
+enabled in both arms. Pinned vLLM ran matched inputs and
+produced different completions. The short four-client cold
+decode gap is 1.42 tok/s per stream with all three experiments.
+The paired serving measurements here cover the short
+four-client workload.
+
+The final source was built against `2b1e39c`. All four Rust
+scheduler tests passed, with the existing scheduler trace
+conformance checker enabled. The bounded formal suite passed
+25 specifications and detected all 31 expected mutations.
+The final real-weight parity test matched the same BF16 words
+and timed 301.03 ms serial and 151.82 ms grouped. The final
+release passed the loopback Responses and tool-call smoke
+and matched 12 additional native completions. That replay
+exercised one three-suffix group in 154.92 ms and measured
+33.45 cold tokens/s per stream without the experimental guard
+and verifier fusions. This release check was a single run.
+
+The initial parity and standalone A/B receipts span
+`cycle-20261204-000705.json` through `cycle-20261204-001140.json`.
+The combined receipts span `cycle-20261204-001226.json`
+through `cycle-20261204-001425.json`. The final source
+qualification receipts span `cycle-20261204-001554.json`
+through `cycle-20261204-001711.json`. Source patches, receipts,
+and raw comparisons are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/`.
+
 ## 2026-12-04 Guarded graph startup and cached-suffix projection batching
 
 A guarded pre-capture trial used prepared short-context fork

@@ -2,6 +2,7 @@
 
 use std::{
     ffi::c_void,
+    ops::Range,
     ptr::{NonNull, null_mut},
 };
 
@@ -11,8 +12,8 @@ use ds_config::qwen35::{HIDDEN_SIZE, SSM_INNER_SIZE, SSM_TIME_STEP_RANK, VOCAB_S
 use crate::{
     QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
     attention::{
-        AttentionBatch, AttentionCache, AttentionChunk, AttentionPrefillScratch, AttentionRope,
-        AttentionScratch, PagedAttention, QKV_WIDTH, VerificationPlan,
+        ATTENTION_WIDTH, AttentionBatch, AttentionCache, AttentionChunk, AttentionPrefillScratch,
+        AttentionRope, AttentionScratch, PagedAttention, QKV_WIDTH, VerificationPlan,
     },
     cuda::{Q35Buf, Q35Stream, check_cuda, ffi::Qwen35Stream},
     fp8::Fp8Linear,
@@ -261,22 +262,33 @@ impl DecodeActivations {
         rows: usize,
         stream: &Q35Stream,
     ) -> Result<()> {
+        self.normalize_last_at(weights, output, 0..rows, stream)
+    }
+
+    pub(crate) fn normalize_last_at(
+        &mut self,
+        weights: &Q35Buf<u16>,
+        output: &mut Q35Buf<u16>,
+        rows: Range<usize>,
+        stream: &Q35Stream,
+    ) -> Result<()> {
         ensure!(
-            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows)
-                && self.hidden.len() >= rows * HIDDEN_SIZE
-                && self.residual.len() >= rows * HIDDEN_SIZE
+            (1..=QWEN38_PREFILL_CHUNK_ROWS).contains(&rows.len())
+                && self.hidden.len() / HIDDEN_SIZE >= rows.end
+                && self.residual.len() / HIDDEN_SIZE >= rows.end
                 && output.len() >= HIDDEN_SIZE
                 && weights.len() == HIDDEN_SIZE,
             "invalid Qwen prompt output normalization geometry"
         );
-        // SAFETY: The selected last row and output fit their allocations.
+        let start = rows.start * HIDDEN_SIZE;
+        // SAFETY: This span and the normalized output fit their allocations.
         let code = unsafe {
             qwen38_gemma_norm_last(
-                self.hidden.as_ptr(),
-                self.residual.as_mut_ptr(),
+                self.hidden.as_ptr().wrapping_add(start),
+                self.residual.as_mut_ptr().wrapping_add(start),
                 weights.as_ptr(),
                 output.as_mut_ptr(),
-                i32::try_from(rows)?,
+                i32::try_from(rows.len())?,
                 stream.raw(),
             )
         };
@@ -469,6 +481,55 @@ impl ProjectionScratch {
     }
 }
 
+/// Packed activations and projections shared by independent cached prompt tails.
+pub(crate) struct PromptProjectionGroup {
+    pub(crate) activations: DecodeActivations,
+    projections: ProjectionScratch,
+    attended: Q35Buf<u16>,
+}
+
+impl PromptProjectionGroup {
+    pub(crate) fn alloc(rows: usize, stream: &Q35Stream) -> Result<Self> {
+        Ok(Self {
+            activations: DecodeActivations::alloc(rows, stream)?,
+            projections: ProjectionScratch::alloc(rows, QKVZ_WIDTH.max(QKV_WIDTH))?,
+            attended: Q35Buf::alloc(rows * SSM_INNER_SIZE.max(ATTENTION_WIDTH))?,
+        })
+    }
+
+    fn stage_attention(
+        &self,
+        rows: &Range<usize>,
+        qkv_width: usize,
+        scratch: &mut ProjectionScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        scratch.qkv.copy_range_from_device(
+            0,
+            &self.projections.qkv,
+            rows.start * qkv_width,
+            rows.len() * qkv_width,
+            stream,
+        )
+    }
+
+    fn collect_attention(
+        &mut self,
+        rows: Range<usize>,
+        width: usize,
+        source: &Q35Buf<u16>,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        self.attended.copy_range_from_device(
+            rows.start * width,
+            source,
+            0,
+            rows.len() * width,
+            stream,
+        )
+    }
+}
+
 /// FP8 attention projections, recurrent weights, and NVFP4 feed-forward weights for one block.
 #[derive(Debug)]
 pub struct GdnBlock {
@@ -633,6 +694,31 @@ impl GdnBlock {
         let shape = BlockRows::Standard(rows);
         self.projections
             .prepare(activations, &mut scratch.input.projections, shape, stream)?;
+        self.prefill_attention(
+            state,
+            scratch,
+            (PrefillChunk { rows, slot }, ba_rows),
+            checkpoint,
+            stream,
+        )?;
+        self.projections.finish(
+            scratch.gdn.output(),
+            activations,
+            &mut scratch.input.projections,
+            shape,
+            stream,
+        )
+    }
+
+    fn prefill_attention(
+        &self,
+        state: &mut GdnState,
+        scratch: &mut GdnPrefillBlockScratch,
+        shape: (PrefillChunk, usize),
+        checkpoint: Option<(&mut GdnState, usize)>,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let (PrefillChunk { rows, slot }, ba_rows) = shape;
         ensure!(
             (rows..=scratch.input.projections.rows).contains(&ba_rows),
             "invalid reference BA projection shape"
@@ -657,17 +743,50 @@ impl GdnBlock {
             rows,
             slot,
         };
-        self.recurrent.prefill_with_checkpoint(
-            &input,
-            state,
-            &mut scratch.gdn,
-            checkpoint,
+        self.recurrent
+            .prefill_with_checkpoint(&input, state, &mut scratch.gdn, checkpoint, stream)
+    }
+
+    pub(crate) fn prefill_group(
+        &self,
+        group: &mut PromptProjectionGroup,
+        state: &mut GdnState,
+        scratch: &mut GdnPrefillBlockScratch,
+        chunks: &[AttentionChunk<'_>],
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let shape = BlockRows::Standard(rows);
+        self.projections.prepare(
+            &mut group.activations,
+            &mut group.projections,
+            shape,
             stream,
         )?;
+        let mut offset = 0;
+        for chunk in chunks {
+            let count = chunk.rows();
+            let span = offset..offset + count;
+            group.stage_attention(&span, QKVZ_WIDTH, &mut scratch.input.projections, stream)?;
+            scratch.input.projections.normed.copy_range_from_device(
+                0,
+                &group.projections.normed,
+                offset * HIDDEN_SIZE,
+                count * HIDDEN_SIZE,
+                stream,
+            )?;
+            let step = PrefillChunk {
+                rows: count,
+                slot: chunk.slot(),
+            };
+            self.prefill_attention(state, scratch, (step, chunk.reference_rows()), None, stream)?;
+            group.collect_attention(span, SSM_INNER_SIZE, scratch.gdn.output(), stream)?;
+            offset += count;
+        }
         self.projections.finish(
-            scratch.gdn.output(),
-            activations,
-            &mut scratch.input.projections,
+            &group.attended,
+            &mut group.activations,
+            &mut group.projections,
             shape,
             stream,
         )
@@ -903,6 +1022,47 @@ impl FullAttentionBlock {
             scratch.attention.output(),
             activations,
             &mut scratch.projections,
+            shape,
+            stream,
+        )
+    }
+
+    pub(crate) fn prefill_group(
+        &self,
+        group: &mut PromptProjectionGroup,
+        chunks: &[AttentionChunk<'_>],
+        rope: &AttentionRope,
+        cache: &mut AttentionCache,
+        scratch: &mut FullAttentionPrefillBlockScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let shape = BlockRows::Standard(chunks.iter().map(AttentionChunk::rows).sum());
+        self.projections.prepare(
+            &mut group.activations,
+            &mut group.projections,
+            shape,
+            stream,
+        )?;
+        let mut offset = 0;
+        for chunk in chunks {
+            let count = chunk.rows();
+            let span = offset..offset + count;
+            group.stage_attention(&span, QKV_WIDTH, &mut scratch.projections, stream)?;
+            self.attention.prefill(
+                &scratch.projections.qkv,
+                chunk,
+                rope,
+                cache,
+                &mut scratch.attention,
+                stream,
+            )?;
+            group.collect_attention(span, ATTENTION_WIDTH, scratch.attention.output(), stream)?;
+            offset += count;
+        }
+        self.projections.finish(
+            &group.attended,
+            &mut group.activations,
+            &mut group.projections,
             shape,
             stream,
         )
