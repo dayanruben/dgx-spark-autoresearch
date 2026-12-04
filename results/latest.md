@@ -1,5 +1,160 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Joint planning for nine-row DFlash2 verification
+
+The nine-row control chooses a greedy main path and scores where
+to attach its alternate. The trial jointly scores both branches
+using the conditional probabilities from the same 16-token
+shortlist. It maximizes expected accepted prefix length by
+working backwards over candidate predecessors. The fixed
+geometry uses an anchor, five main tokens, and three alternate
+tokens. Every emitted token still passes the native verifier.
+
+The offline screen covered four branch splits, ten temperatures
+and three depth discounts on 1,312 recorded greedy transitions
+from 16 trajectories. Eight small exhaustive cases agreed
+with the planner's expected-length objective. The five-plus-three
+layout at temperature 1.25 reduced the short four-request
+trajectories from 87 to 83 verifier rounds and the three long
+trajectories from 53 to 50. The three tuning trajectories
+went from 57 to 58 and the six held-out trajectories stayed at
+137. One held-out prompt duplicated a short request. Excluding
+it, the held-out count moved from 113 to 114. The short replay
+selected the configuration, so the short offline gain is a
+selection result. The strongest fitted
+confidence calibration on the tuning set reached 56 rounds
+but needed 89 on the four matched short trajectories. It was
+excluded from serving.
+
+The GPU planner matched the CPU model on all 1,312 captured
+frames for each of the six-plus-two and five-plus-three layouts.
+The checks compared 49,856 token, length and ancestor words.
+The five-plus-three planner itself took 8.00 µs at four requests
+in a warm CUDA graph. It used 39 registers per thread and 2,352
+bytes of shared memory with zero spills. Build and GPU receipts span
+`cycle-20261203-210758.json` through `cycle-20261203-210802.json`.
+
+The four- and six-request real-weight fixtures compared the
+three-row alternate against independent causal verification.
+They matched 22,348,800 verifier logits and 2,483,200 continuation
+logits after mixed primary and alternate commits. A pinned
+9,122-token coding fixture also matched all 96 native greedy
+tokens with the joint planner enabled. The receipts span
+`cycle-20261203-210847.json` through `cycle-20261203-210916.json`.
+
+Two opposite-order short Responses pairs used one binary based
+on `3687b44`. Both arms used NVIDIA Qwen `dbb8f445`, DFlash2
+`50307d4c`, E4M3 KV, and six 262,144-token slots. Each request
+had three turns and a 96-token cap at temperature zero and seed 42.
+All 30 native completions matched. The trial reduced four-client
+speculative rounds from 63 in both controls to 61 and 60.
+
+| Clients | Aggregate tok/s, control / trial | Cold decode tok/s per stream, control / trial / vLLM | Warm median TTFT, control / trial |
+| ---: | ---: | ---: | ---: |
+| 1 | 22.11 / 22.10 | 40.99 / 40.92 / 44.20 | 124 / 124 ms |
+| 4 | 68.12 / 69.43 | 32.02 / 30.96 / 34.88 | 291 / 247 ms |
+
+The pinned vLLM replays matched requests and produced different
+continuations. Build receipt `cycle-20261203-210450.json` and the
+short replay receipts from `cycle-20261203-210525.json` through
+`cycle-20261203-210719.json` record the setup and workload.
+
+The combined trial uses the previously measured 21-node
+tree during a single-client busy period and the new nine-row
+joint fork once requests overlap. On the 9,122-token prompt,
+the combined trial matched all 39 native completions. It
+executed 47 tree rounds at one client and zero at four or eight
+clients. The single-client comparison reproduces the
+previously measured tree benefit.
+
+| Clients | Aggregate tok/s, control / combined | Cold decode tok/s per stream, control / combined / vLLM | Warm decode tok/s per stream, control / combined |
+| ---: | ---: | ---: | ---: |
+| 1 | 22.01 / 23.98 | 40.84 / 45.66 / 44.20 | 28.34 / 33.43 |
+| 4 | 67.88 / 68.02 | 31.50 / 29.93 / 34.88 | 22.39 / 20.83 |
+| 8 | 93.11 / 96.38 | 24.68 / 25.27 / 14.78 | 22.80 / 20.56 |
+
+The short combined receipts are `cycle-20261203-210944.json`
+and `cycle-20261203-211041.json`.
+
+The 18,207-token combined replay matched another 39 completions.
+It executed 43 tree rounds at one client and zero at four or
+eight clients. The combined and control native processes used
+the same model, draft, and slot configuration as the short runs.
+
+| Clients | Aggregate tok/s, control / combined | Cold decode tok/s per stream, control / combined / vLLM | Warm decode tok/s per stream, control / combined |
+| ---: | ---: | ---: | ---: |
+| 1 | 15.82 / 16.86 | 39.22 / 45.59 / 43.05 | 32.84 / 38.60 |
+| 4 | 48.55 / 47.81 | 28.45 / 26.94 / 24.65 | 24.53 / 25.17 |
+| 8 | 68.13 / 68.73 | 22.77 / 20.48 / 14.40 | 17.24 / 17.39 |
+
+The short and long combined comparisons each used one pair.
+The long pair's receipts are `cycle-20261203-211136.json` and
+`cycle-20261203-211249.json`.
+
+The four-client Nsight Systems comparison isolated the new fork
+with the tree disabled. It matched all 12 completions and
+captured 22 complete control graphs and 21 trial graphs with
+36 rows. Median whole-graph time rose from 123.18 to 123.68 ms.
+The planner kernel fell from 11.06 to 7.81 µs. The target
+attention kernels and branch page operations increased from
+11.33 to 11.88 ms per graph. Target projections changed from
+79.25 to 78.95 ms and recurrent kernels from 8.45 to 8.40 ms.
+The trace does not cover hardware stall or bandwidth counters.
+The profile and export receipts span `cycle-20261203-211403.json`
+through `cycle-20261203-211505.json`.
+
+### Isolating the single-client tree
+
+A reversed-order comparison kept the original nine-row fork in
+all concurrent batches and enabled the 21-node tree for eligible
+single-request batches. All 78 completions matched. Single-client
+cold decode reached 45.65 tok/s at 9,122 initial tokens and 45.48
+tok/s at 18,207. The respective native controls reached 40.77 and
+39.31 tok/s, and the pinned vLLM controls reached 44.20 and
+43.05 tok/s. The corresponding tree-only warm decode was 33.49
+and 38.56 tok/s. The tree-only binary had nine tree rounds in
+the short eight-client workload after transient idle periods.
+It had zero tree rounds in both four-client runs and the long
+eight-client run. The matched replay receipts span
+`cycle-20261203-211507.json` through `cycle-20261203-211811.json`.
+
+### Keeping the tree out of brief gaps between concurrent turns
+
+The next trial keeps using the original fork for two seconds
+after the worker becomes idle following an overlapped busy
+period. This compares the same tree-capable binary with the
+cooldown enabled and disabled. In the short replay, all 39
+completions matched, and both arms used 47 tree rounds at one
+client. Single-client cold decode was 45.76 tok/s without the
+cooldown and 45.70 with it. Both arms used zero tree rounds
+at four and eight clients, so the eight-client throughput
+variation in this pair cannot establish a cooldown effect.
+The build receipt is `cycle-20261203-211939.json`. The short
+receipts are `cycle-20261203-212015.json` and
+`cycle-20261203-212109.json`.
+
+All 36 long four- and eight-client completions matched. Both
+arms again used zero tree rounds. A separate loopback Responses
+check created three two-request speculative batches. An immediate
+single request used four original-fork batches and zero tree
+rounds. After 2.2 seconds of quiet, another single request used
+three tree rounds. All four requests completed their 24-token
+allowance. The long replay receipts are `cycle-20261203-212205.json`
+and `cycle-20261203-212303.json`. The idle recovery receipt is
+`cycle-20261203-212401.json`.
+
+Across the trials, all 273 paired native completions matched.
+The isolated tree retains the single-client lead over pinned
+vLLM at both prompt lengths. Keep the joint concurrent fork
+experimental because its short four-client cold decode regressed.
+The cooldown has functional validation. Its serving pairs
+did not isolate a throughput benefit. The source patches,
+offline screens, traces and receipts are under
+`shortlist-study/packed-verifier-stack/joint-fork-planner/`
+in the resident-admission results directory. The final hardware
+check found no GPU compute processes and 122,700,476 KiB of
+available unified memory.
+
 ## 2026-12-03 Streaming loads for verifier projection weights
 
 In a prior four-request trace, FP8 and NVFP4 projections accounted
