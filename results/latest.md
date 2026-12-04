@@ -1,5 +1,64 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Shared-KV verifier repeat on the signed source
+
+Executable `87c72e3d` was built from the source in signed commit
+`0ce93eb`. Before the repeat, a SHA-256 manifest verified the
+benchmark checkout's Rust, CUDA, and formal source files against
+the signed checkout. The repeat used the same checkpoint, workload,
+and enabled flags as the preceding matrix. All 78 native completions
+matched its original control.
+
+The repeat led pinned vLLM on 41 of 42 comparisons and pinned
+llama.cpp on all 14. The four-client short cold decode rate was
+34.75 tok/s per stream, compared with 35.17 in the previous
+sweep and 34.88 for pinned vLLM. The two-sweep mean was
+34.96 tok/s per stream. Averaging each metric across the two
+native sweeps put the shared-KV configuration ahead in all 42
+vLLM comparisons. The short four-client cold decode margin
+was 0.07 tok/s per stream.
+
+Different clients built the first prefix in the two short four-client
+runs. The signed repeat used 47 interleaved rounds in short
+four-client serving and 41 in long four-client serving. The
+one- and eight-client cases used none. Long eight-client warm
+p95 SSE gap was 173.14 ms in the repeat and 292.47 ms in
+the first candidate sweep.
+
+The exact-source receipts are `cycle-20261204-032115.json` and
+`cycle-20261204-032208.json`. Their data and the two-sweep
+comparison are in the shared-verifier experiment directory.
+
+## 2026-12-04 Graph upload combined with shared-KV verification
+
+Two opposite-order short sweeps tested explicit upload of the
+prepared private and interleaved graphs in one binary from
+`0ce93eb` with patch SHA-256 prefix `919e1c10`. Both arms
+enabled shared-KV verification and otherwise matched the signed
+matrix configuration and workload. All 78 paired native request
+and completion records matched.
+
+| Four clients, mean of two sweeps | Implicit upload | Explicit upload | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 72.09 | 71.96 | 27.67 |
+| Cold decode tok/s per stream | 34.40 | 34.04 | 34.88 |
+| Warm decode tok/s per stream | 22.16 | 22.11 | 15.22 |
+| Cold p95 SSE gap | 127.44 ms | 127.87 ms | 158.40 ms |
+| Warm p95 SSE gap | 128.29 ms | 128.75 ms | 1,209.37 ms |
+
+Explicit upload lowered cold decode in both pairs. The implicit
+upload arm also crossed the vLLM threshold in only one of these
+two short runs. The shared-KV runtime on main retains implicit
+upload. The real-weight interleaved fork fixture matched 8,939,520
+verifier logits and 993,280 continuation logits. Clippy reported
+the existing warnings with warnings capped.
+
+The lint, build, and fixture receipts are
+`cycle-20261204-032325.json`, `032347`, and `032422`.
+Serving receipts span `032501` through `032741`. The patch
+and raw data are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/shared-upload-final/`.
+
 ## 2026-12-04 Interleaved verification over shared Qwen KV pages
 
 `QWEN38_TRIAL_SHARED_VERIFIER=1` interleaves the attention blocks
