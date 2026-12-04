@@ -319,6 +319,10 @@ fn write_dflash2_metrics(body: &mut String, m: &EngineMetrics, mode: &str) {
             body, "qwen38_dflash2_tree_rounds_total {}",
             m.dflash2_tree_rounds.load(Ordering::Relaxed)
         );
+        let _ = writeln!(
+            body, "qwen38_dflash2_precaptured_rounds_total {}",
+            m.dflash2_precaptured_rounds.load(Ordering::Relaxed)
+        );
         let _ = writeln!(body, "qwen38_dflash2_matched_tokens_total {}", m.dflash2_matched_total.load(Ordering::Relaxed));
     }
 }

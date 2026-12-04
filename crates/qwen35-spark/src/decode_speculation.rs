@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     QWEN38_MAX_SLOTS, QWEN38_PREFILL_CHUNK_ROWS, QWEN38_VERIFICATION_ROWS,
-    attention::{TREE_NODES, TreeMetadata, VerificationMode},
+    attention::{AttentionBatch, TREE_NODES, TreeMetadata, VerificationMode},
     cuda::{Q35Graph, check_cuda, ffi},
     decode::{GroupedPromptScratch, PrefillCheckpoint, PromptOutput, Qwen38PromptScratch},
     dflash2::{DFlash2Context, DFlash2ContextUpdate, DFlash2Draft, DFlashForkOutput, DRAFT_TOKENS},
@@ -22,6 +22,7 @@ const PRIMARY_ROWS: usize = WIDTH - FORK_ROWS;
 const SPECULATIVE_GRAPH: u16 = 1 << QWEN38_MAX_SLOTS;
 const OVERLAP_GRAPH: u16 = SPECULATIVE_GRAPH << 1;
 const TREE_GRAPH: u16 = OVERLAP_GRAPH << 1;
+const STARTUP_GRAPH_SLOTS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Replay {
@@ -58,6 +59,9 @@ impl ScoredSuffix {
 
 pub(crate) struct Qwen38Speculation {
     graphs: HashMap<u16, Q35Graph>,
+    startup_graphs: HashMap<u16, Q35Graph>,
+    peak_demand: usize,
+    pub(crate) startup_replays: u64,
     warmed_draft_widths: u16,
     draft: DFlash2Draft,
     live: Vec<DFlash2Context>,
@@ -106,6 +110,9 @@ impl Qwen38Speculation {
         let capacity = (WIDTH * slots).max(if tree.is_some() { TREE_NODES } else { 0 });
         Ok(Self {
             graphs: HashMap::new(),
+            startup_graphs: HashMap::new(),
+            peak_demand: 0,
+            startup_replays: 0,
             warmed_draft_widths: 0,
             live: contexts()?,
             saved: contexts()?,
@@ -265,6 +272,40 @@ impl Qwen38Speculation {
             .is_some_and(|context| context.ready(position))
     }
 
+    pub(crate) fn observe_demand(&mut self, demand: usize) {
+        self.peak_demand = if demand == 0 { 0 } else { self.peak_demand.max(demand) };
+    }
+
+    pub(crate) fn prepare_startup_graphs(
+        &mut self,
+        model: &mut Qwen38Decode,
+        batch: &AttentionBatch,
+    ) -> Result<()> {
+        if self.live.len() < STARTUP_GRAPH_SLOTS {
+            return Ok(());
+        }
+        for mask in 1_u16..(1_u16 << STARTUP_GRAPH_SLOTS) {
+            let chunks = (0..STARTUP_GRAPH_SLOTS)
+                .filter(|&slot| mask & (1 << slot) != 0)
+                .map(|slot| AttentionChunk::new(batch, slot, 0, WIDTH))
+                .collect::<Result<Vec<_>>>()?;
+            let layout = VerificationLayout::new(&chunks)?.with_forks(PRIMARY_ROWS, FORK_ROWS)?;
+            ensure!(layout.uses_overlap(), "startup forks require short-context verification");
+            let count = chunks.len();
+            let stream = model.stream();
+            // Warm the draft GEMM with empty contexts. Capture records the
+            // state-changing target nodes without executing them.
+            self.anchors.copy_from_host(&[0; STARTUP_GRAPH_SLOTS][..count], stream)?;
+            self.positions.copy_from_host(&[0; STARTUP_GRAPH_SLOTS][..count], stream)?;
+            layout.stage(&mut self.scratch.lengths, stream)?;
+            let graph = self.record(model, &layout, Replay::Draft)?;
+            self.startup_graphs.insert(mask | SPECULATIVE_GRAPH | OVERLAP_GRAPH, graph);
+        }
+        // Retain first-use warm-up for bursts that use lazy capture.
+        self.warmed_draft_widths = 0;
+        Ok(())
+    }
+
     fn record(
         &mut self,
         model: &mut Qwen38Decode,
@@ -319,6 +360,15 @@ impl Qwen38Speculation {
         }
         if replay != Replay::Tree && layout.uses_overlap() {
             key |= OVERLAP_GRAPH;
+        }
+        if self.peak_demand == STARTUP_GRAPH_SLOTS
+            && !self.graphs.contains_key(&key)
+            && let Some(graph) = self.startup_graphs.get(&key)
+        {
+            graph.launch(model.stream())?;
+            self.warmed_draft_widths |= 1_u16 << layout.spans().len();
+            self.startup_replays += 1;
+            return Ok(());
         }
         if !self.graphs.contains_key(&key) {
             let graph = self.record(model, layout, replay)?;

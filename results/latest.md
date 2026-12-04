@@ -1,5 +1,88 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Guarded DFlash2 graph pre-capture on current main
+
+`QWEN38_EXPERIMENT_PRECAPTURE=1` prepares the 15 nonempty masks of
+the first four request slots for short-context fork verification.
+The worker can replay a prepared graph after demand reaches four in
+a busy period. Other demand levels and longer prefixes use lazy
+capture. The peak resets when the worker returns to idle. Tree
+and target-only verification retain their existing paths.
+
+Both arms ran the same binary from base `435b787` and patch SHA-256
+prefix `05cc9ad7`. They used grouped prefill, the tiled DFlash2
+projection, fused NVFP4 gate/up and greedy vocabulary, NVIDIA Qwen
+`dbb8f445`, and DFlash2 `50307d4c` on the fixed GB10. Each process
+reserved six 262,144-position E4M3 slots. The paired replays rotated
+an 80 ms lead among four clients. Each stream started at 9,122
+tokens and ran three turns with a 96-token cap, temperature zero,
+and seed 42. All 48 matched native request and completion records
+were identical. The pinned vLLM runs matched requests and produced
+different completions.
+
+| Mean of four client orders | Lazy capture | Guarded pre-capture | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 71.23 | 71.92 | 29.30 |
+| Cold decode tok/s per stream | 33.76 | 34.39 | 34.61 |
+| Warm decode tok/s per stream | 21.79 | 21.74 | 15.33 |
+| Cold TTFT | 3,622 ms | 3,612 ms | 11,605 ms |
+| Warm TTFT | 253 ms | 243 ms | 1,503 ms |
+| Cold p95 SSE gap | 129.80 ms | 129.65 ms | 154.45 ms |
+| Warm p95 SSE gap | 131.07 ms | 130.98 ms | 1,189.33 ms |
+
+Cold decode and aggregate throughput improved in all four pairs.
+The trial surpassed vLLM in two of the four cold-decode comparisons.
+It replayed 60 prepared rounds in each timed workload. Mean worker
+boot time increased from 9.19 to 9.61 seconds. The real-weight fork
+fixture matched 8,939,520 verifier logits and 993,280 continuation
+logits. All 28 Rust unit tests, 25 formal checks, and 31 expected
+mutation checks passed. The live smoke checks covered the Responses
+SSE lifecycle and function calls.
+
+The real-weight receipt is `cycle-20261204-024227.json`. The
+controlled serving receipts span `024259` through `024602`.
+The Rust and formal receipts are `024628` and `024630`.
+
+The simultaneous-start sweep matched another 78 completions across
+one, four, and eight clients at 9,122 and 18,207 initial tokens.
+The trial led pinned vLLM on 41 of 42 comparisons and pinned
+llama.cpp on all 14 matched short-workload comparisons. Both
+providers returned different completions from the native arms. Short
+four-client cold decode remained behind vLLM at 34.37 versus
+34.88 tok/s per stream. The short four-client sweep ran 62
+prepared rounds. The other five cases ran zero. Short eight-client
+aggregate throughput moved from 98.02 to 94.31 tok/s with different
+prefix-building clients and seven more verification rounds. The
+long sweep used zero prepared graphs and measured lower aggregate
+throughput at all three concurrencies. The path remains opt-in.
+
+The sweep receipts are `cycle-20261204-024634.json`, `024727`,
+`024821`, and `024932`.
+
+The profiled pair matched 12 more completions. Nsight Systems
+captured all 15 startup graphs before the first launch. Their
+capture-through-instantiation intervals summed to 99.23 ms and
+spanned 169.08 ms. Nsight warned of incomplete CUDA events and the
+trace samples cover different numbers of inference rounds. Hardware
+active warps, stalls, and DRAM bandwidth
+were outside the measurement. Profile receipts span `025042`
+through `025142`.
+
+Two fresh eight-client pairs controlled which client started 80 ms
+early. All 48 completions matched and both arms replayed zero
+prepared graphs. Aggregate throughput was 93.92 and 94.72 tok/s
+with the option off and 98.58 and 98.68 with it on. Cold decode
+moved in opposite directions across the two pairs. Warm decode
+fell in both. The enabled arm took 77 verifier rounds in each
+replay. The disabled arm took 86 and 85. These runs show the
+spread from different batch compositions without prepared replay.
+Their receipts span `025143` through `025318`.
+
+Clippy reported the existing warning set with warnings capped in
+`cycle-20261204-025350.json`. The source patch, raw replay metrics,
+trace exports, and comparison scripts are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/precapture-main/`.
+
 ## 2026-12-04 Fused greedy verifier vocabulary on current main
 
 `QWEN38_EXPERIMENT_GREEDY_HEAD=1` enables reduction of each vocabulary

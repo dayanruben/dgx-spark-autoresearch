@@ -620,7 +620,7 @@ impl Worker {
         let arena_pages = count * PAGES_PER_SLOT + 1;
         let tree = matches!(mode, DecodeMode::Speculative { tree: true });
         let verifier = if tree { VerificationMode::Tree } else { VerificationMode::Fork };
-        let model = Qwen38Decode::load_with_verifier(count, arena_pages, CONTEXT_LENGTH, verifier)?;
+        let mut model = Qwen38Decode::load_with_verifier(count, arena_pages, CONTEXT_LENGTH, verifier)?;
         let pages: Vec<Vec<_>> = (0..count)
             .map(|slot| (slot * PAGES_PER_SLOT + 1..=(slot + 1) * PAGES_PER_SLOT).collect())
             .collect();
@@ -645,6 +645,11 @@ impl Worker {
             DecodeMode::Packed => None,
             DecodeMode::Speculative { .. } => Some(Qwen38Speculation::load(&model, count)?),
         };
+        if std::env::var_os("QWEN38_EXPERIMENT_PRECAPTURE").is_some_and(|value| value == "1")
+            && let Some(draft) = &mut speculation
+        {
+            draft.prepare_startup_graphs(&mut model, &prefill)?;
+        }
         let draft_bytes = speculation
             .as_ref()
             .map_or(0, Qwen38Speculation::prompt_checkpoint_bytes);
@@ -681,6 +686,9 @@ impl Worker {
                 if let Some(admission) = &mut self.tree_admission {
                     admission.idle(Instant::now());
                 }
+                if let Some(draft) = &mut self.speculation {
+                    draft.observe_demand(0);
+                }
                 match rx.recv() {
                     Ok(Command::Submit(request)) => self.queue.push_back(request),
                     Ok(Command::Shutdown) | Err(_) => return Ok(()),
@@ -703,8 +711,12 @@ impl Worker {
             }
             self.admit(metrics)?;
             let active_slots = self.slots.iter().filter(|slot| slot.job.is_some()).count();
+            let demand = active_slots + self.queue.len();
             if let Some(admission) = &mut self.tree_admission {
-                admission.observe(active_slots + self.queue.len());
+                admission.observe(demand);
+            }
+            if let Some(draft) = &mut self.speculation {
+                draft.observe_demand(demand);
             }
             metrics.active_slots.store(active_slots, Ordering::Relaxed);
             self.advance_prefill(metrics)?;
@@ -1182,6 +1194,7 @@ impl Worker {
         } else {
             draft.commit(&mut self.model, &chunks, &committed[..chunks.len()])?;
         }
+        metrics.dflash2_precaptured_rounds.store(draft.startup_replays, Ordering::Relaxed);
         metrics.dflash2_batches[chunks.len() - 1].fetch_add(1, Ordering::Relaxed);
         metrics.dflash2_proposed_total.fetch_add(
             u64::try_from(chunks.len() * DRAFT_TOKENS)?,

@@ -216,6 +216,8 @@ pub struct EngineMetrics {
     pub dflash2_matched_total: AtomicU64,
     /// Speculative rounds scored with a tree for one request.
     pub dflash2_tree_rounds: AtomicU64,
+    /// Speculative rounds served by a graph captured during worker startup.
+    pub dflash2_precaptured_rounds: AtomicU64,
 }
 
 #[derive(Debug)]
