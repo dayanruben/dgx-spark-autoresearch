@@ -111,7 +111,7 @@ v3 labels. `source_schema_version` identifies the original wrapper format.
 ## Historical research
 
 The earlier Q5_K_M blend comparison used the native GGUF engine and llama.cpp
-with MTP. [Historical blend comparison](../../README.md#historical-blend-comparison).
+with MTP. [Historical blend comparison](../../results/latest.md#milestone-2e).
 
 The upstream GB300 DeepSeek campaign used SM103 kernels, HBM3e and Grace C2C.
 Its prefill and decode results belong to that checkpoint, hardware, and
