@@ -397,6 +397,101 @@ fn capture_draft(target: &Qwen38Decode, run: impl FnOnce() -> Result<()>) -> Res
 }
 
 #[test]
+#[ignore = "operator probe needs the idle GB10 and the pinned target and draft weights"]
+fn packed_context_in_weight_reuse_probe() -> Result<()> {
+    std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
+    let target = Qwen38Decode::load(1, 2, 16)?;
+    let mut draft = DFlash2Draft::load_with_requests(&target, 32, 4)?;
+    let stream = target.stream();
+    let mut input = Q35Buf::alloc_zeroed(32 * TARGET_FEATURE_WIDTH, stream)?;
+    let mut reference = Q35Buf::alloc(32 * HIDDEN_SIZE)?;
+    let mut trial = Q35Buf::alloc(32 * HIDDEN_SIZE)?;
+    let mut cases = Vec::new();
+    for widths in [[7, 7, 7, 7], [2, 9, 4, 7], [3, 5, 7, 9], [8, 8, 8, 8]] {
+        let rows = widths.iter().sum::<usize>();
+        let mut batch = draft
+            .context_batch
+            .take()
+            .context("pinned cuBLAS context batch")?;
+        let reference_graph = capture_draft(&target, || {
+            batch.ready.record(stream)?;
+            let mut start = widths[0];
+            for (rows, lane) in widths[1..].iter().copied().zip(&mut batch.lanes) {
+                batch.ready.wait(&lane.stream)?;
+                draft.context_in.run_rows_into(
+                    &mut lane.blas,
+                    &input,
+                    start..start + rows,
+                    &mut reference,
+                    start,
+                    &lane.stream,
+                )?;
+                lane.done.record(&lane.stream)?;
+                start += rows;
+            }
+            draft
+                .context_in
+                .run(&mut draft.blas, &input, &mut reference, widths[0], stream)?;
+            for lane in &batch.lanes {
+                lane.done.wait(stream)?;
+            }
+            Ok(())
+        })?;
+        let packed_graph = capture_draft(&target, || {
+            // SAFETY: Each BF16 source row is aligned, the complete input
+            // tile is allocated, and the checked output covers all valid rows.
+            let code = unsafe {
+                qwen38_dflash2_packed_context_in(
+                    draft.context_in.weight.as_ptr(),
+                    input.as_ptr(),
+                    trial.as_mut_ptr(),
+                    i32::try_from(rows)?,
+                    stream.raw(),
+                )
+            };
+            check_cuda(code, "project packed DFlash2 context input probe")
+        })?;
+        let mut expected = vec![0; rows * HIDDEN_SIZE];
+        let mut actual = vec![0; expected.len()];
+        let mut mismatched = vec![0; rows];
+        for seed in [0x2fa3_4d71_u32, 0xc2b2_ae35, 0x19e3_779b] {
+            let mut bits = seed;
+            let values = (0..input.len())
+                .map(|word| {
+                    bits ^= bits << 13;
+                    bits ^= bits >> 17;
+                    bits ^= bits << 5;
+                    if word < rows * TARGET_FEATURE_WIDTH {
+                        let sign = u16::try_from(bits >> 31).unwrap() << 15;
+                        (0x3b80 + u16::try_from(bits % 1280).unwrap()) | sign
+                    } else {
+                        0
+                    }
+                })
+                .collect::<Vec<_>>();
+            input.copy_from_host(&values, stream)?;
+            reference_graph.launch(stream)?;
+            packed_graph.launch(stream)?;
+            reference.copy_to_host(&mut expected, stream)?;
+            trial.copy_to_host(&mut actual, stream)?;
+            stream.sync()?;
+            for (row, (reference, trial)) in expected.iter().zip(&actual).enumerate() {
+                mismatched[row / HIDDEN_SIZE] += usize::from(reference != trial);
+            }
+        }
+        let (reference_ms, trial_ms) = measure_drafts(stream, &reference_graph, &packed_graph)?;
+        cases.push(json!({
+            "widths": widths, "compared_words": 3 * rows * HIDDEN_SIZE,
+            "mismatched_words": mismatched.iter().sum::<usize>(), "mismatched_by_row": mismatched,
+            "reference_ms": reference_ms, "trial_ms": trial_ms,
+        }));
+        draft.context_batch = Some(batch);
+    }
+    println!("CONTEXT_IN_PACKED {}", serde_json::to_string(&cases)?);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires idle GB10 and the pinned DFlash2 weights and cuBLAS builds"]
 fn packed_context_commit_matches_independent_rings() -> Result<()> {
     std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;

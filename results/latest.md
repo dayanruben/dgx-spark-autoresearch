@@ -1,5 +1,65 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Reusing DFlash2 context projection weights
+
+`QWEN38_EXPERIMENT_PACKED_CONTEXT_IN=1` enables a CUDA projection for four
+compatible draft-cache updates with up to 32 total rows. Each warp reuses
+its BF16 weight fragment for both slices of input rows and accumulates in
+FP32. The padded staging buffer reserves 1.56 MiB. Other shapes keep the
+existing cuBLAS path. The packed kernel does not change the context-KV
+projection, accepted positions, or E4M3 cache writes.
+
+With the pinned draft's 262 MB context-in matrix, the isolated projection
+matched all 1,628,160 BF16 words from the concurrent cuBLAS reference
+across three seeded inputs per shape. Six opposite-order graph samples
+per shape measured the projection alone.
+
+| Rows per request | cuBLAS median | Packed median |
+| --- | ---: | ---: |
+| 7, 7, 7, 7 | 3.83 ms | 2.54 ms |
+| 2, 9, 4, 7 | 3.82 ms | 2.50 ms |
+| 3, 5, 7, 9 | 3.76 ms | 2.51 ms |
+| 8, 8, 8, 8 | 3.76 ms | 2.50 ms |
+
+The integrated cache fixtures matched all 461,373,440 checked E4M3 bytes
+across mixed accept lengths, reordered slots, and ring wrap. All 48 native
+request and completion pairs matched in serving. Both arms used the
+same binary built from `294ab5a` plus patch `b0589c54` (SHA-256 prefix),
+with fixed GB10, Qwen `dbb8f445`, DFlash2 `50307d4c`, and six
+262,144-position E4M3 slots. Four clients each ran three turns beginning
+at 9,122 tokens, with a 96-token cap, temperature zero, and seed 42.
+The 80 ms configured lead rotated through all four clients. The matched
+vLLM runs used the same request bodies and produced different completions.
+
+| Mean of four client orders | cuBLAS | Packed | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 70.46 | 70.72 | 29.30 |
+| Cold decode tok/s per stream | 32.93 | 33.34 | 34.61 |
+| Warm decode tok/s per stream | 21.63 | 21.69 | 15.33 |
+| Cold TTFT | 3,616 ms | 3,612 ms | 11,605 ms |
+| Warm TTFT | 269 ms | 255 ms | 1,503 ms |
+| Cold p95 SSE gap | 133.50 ms | 131.76 ms | 154.45 ms |
+| Warm p95 SSE gap | 133.68 ms | 132.10 ms | 1,189.33 ms |
+
+The packed path improved both p95 event gaps in all four pairs. Aggregate
+throughput and cold decode improved in three of four pairs, with different
+orders regressing on the two metrics. The change remains opt-in pending
+wider serving coverage and repeat validation. The independent packed trace
+matched another 12 native completions. It measured 2.90 ms across 25
+four-request draft projection intervals, against 3.48 ms in 23 intervals
+from the earlier unpaired cuBLAS trace. The packed kernel used 40 registers
+per thread, 4,096 shared bytes per block, and zero reported local bytes.
+Active warps, hardware stalls, and measured DRAM traffic were outside the
+trace's coverage.
+
+The operator and ring fixtures ran in `cycle-20261204-014845.json` and
+`cycle-20261204-015131.json`. Serving receipts span `015155` through
+`015500`, and trace receipts span `015526` through `015556`. The unit
+suite passed 28 tests in `015606`. Strict Clippy in `015608` flagged
+existing diagnostics in the server and verifier tests. Scripts, replay
+data, and CUDA trace exports are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/packed-context-in/`.
+
 ## 2026-12-04 Pinned vLLM with the same four-client arrival order
 
 The fixed GB10 ran vLLM `0.30.1rc1.dev565+g8e58ac22a.d20261002` from

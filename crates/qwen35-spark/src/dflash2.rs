@@ -57,6 +57,13 @@ unsafe extern "C" {
         workspace_bytes: usize,
         stream: Qwen35Stream,
     ) -> i32;
+    fn qwen38_dflash2_packed_context_in(
+        weight: *const u16,
+        input: *const u16,
+        output: *mut u16,
+        rows: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
     fn qwen38_dflash2_norm(
         input: *const u16,
         residual: *mut u16,
@@ -367,20 +374,31 @@ struct ContextLane {
 }
 
 const CONTEXT_BATCH_REQUESTS: usize = 4;
+const PACKED_CONTEXT_ROWS: usize = 32;
 
 #[derive(Debug)]
 struct ContextBatch {
     ready: Q35Event,
     lanes: Vec<ContextLane>,
+    packed_input: Option<Q35Buf<u16>>,
 }
 
 impl ContextBatch {
-    fn load(requests: usize) -> Result<Option<Self>> {
+    fn load(requests: usize, stream: &Q35Stream) -> Result<Option<Self>> {
         if requests == 1 || !BlasHandle::supports_validated_reductions() {
             return Ok(None);
         }
         let extras = requests.min(CONTEXT_BATCH_REQUESTS) - 1;
-        if require_memory(extras * PREFILL_BLAS_WORKSPACE).is_err() {
+        let packed = requests >= CONTEXT_BATCH_REQUESTS
+            && std::env::var_os("QWEN38_EXPERIMENT_PACKED_CONTEXT_IN").is_some_and(|v| v == "1");
+        let packed_words = if packed {
+            PACKED_CONTEXT_ROWS * TARGET_FEATURE_WIDTH
+        } else {
+            0
+        };
+        if require_memory(extras * PREFILL_BLAS_WORKSPACE + packed_words * size_of::<u16>())
+            .is_err()
+        {
             return Ok(None);
         }
         let lanes = (0..extras)
@@ -398,6 +416,11 @@ impl ContextBatch {
         Ok(Some(Self {
             ready: Q35Event::new()?,
             lanes,
+            packed_input: if packed {
+                Some(Q35Buf::alloc_zeroed(packed_words, stream)?)
+            } else {
+                None
+            },
         }))
     }
 }
@@ -873,7 +896,7 @@ impl DFlash2Draft {
             context_hidden: Q35Buf::alloc(context_rows * HIDDEN_SIZE)?,
             context_projected: Q35Buf::alloc(context_rows * HIDDEN_SIZE)?,
             context_packed: Q35Buf::alloc(context_rows * LAYERS * 2 * KV_WIDTH)?,
-            context_batch: ContextBatch::load(requests)?,
+            context_batch: ContextBatch::load(requests, stream)?,
             final_norm: upload(&store, "norm.weight", &[HIDDEN_SIZE], stream)?,
             selector: Linear::load(
                 &store,
@@ -1033,7 +1056,62 @@ impl DFlash2Draft {
         rows: usize,
         stream: &Q35Stream,
     ) -> Result<()> {
-        let batch = self.context_batch.as_mut().context("DFlash2 context batching is disabled")?;
+        self.project_context_in_group(features, updates, input_row, rows, stream)?;
+
+        // All validated 2..=9-row context-KV calls have the same FP32
+        // reduction as the combined shape. Single-row updates use the serial path.
+        self.project_context_kv(rows, stream)?;
+        let mut offset = 0;
+        for update in updates {
+            self.store_context(
+                &mut contexts[update.slot],
+                update.position,
+                offset,
+                update.accepted,
+                stream,
+            )?;
+            offset += update.rows;
+        }
+        Ok(())
+    }
+
+    fn project_context_in_group(
+        &mut self,
+        features: &Q35Buf<u16>,
+        updates: &[DFlash2ContextUpdate],
+        input_row: usize,
+        rows: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let batch = self
+            .context_batch
+            .as_mut()
+            .context("DFlash2 context batching is disabled")?;
+        if let Some(input) = batch
+            .packed_input
+            .as_mut()
+            .filter(|_| updates.len() == CONTEXT_BATCH_REQUESTS && rows <= PACKED_CONTEXT_ROWS)
+        {
+            input.copy_range_from_device(
+                0,
+                features,
+                input_row * TARGET_FEATURE_WIDTH,
+                rows * TARGET_FEATURE_WIDTH,
+                stream,
+            )?;
+            // SAFETY: The input always holds two full row tiles. The checked
+            // output geometry covers every valid row written by the kernel.
+            let code = unsafe {
+                qwen38_dflash2_packed_context_in(
+                    self.context_in.weight.as_ptr(),
+                    input.as_ptr(),
+                    self.context_hidden.as_mut_ptr(),
+                    i32::try_from(rows)?,
+                    stream.raw(),
+                )
+            };
+            return check_cuda(code, "project packed DFlash2 context input");
+        }
         // Keep each context-in GEMM's row count and workspace while the CUDA
         // streams run the independent projections concurrently.
         batch.ready.record(stream)?;
@@ -1063,20 +1141,6 @@ impl DFlash2Draft {
             lane.done.wait(stream)?;
         }
 
-        // All validated 2..=9-row context-KV calls have the same FP32
-        // reduction as the combined shape. Single-row updates use the serial path.
-        self.project_context_kv(rows, stream)?;
-        let mut offset = 0;
-        for update in updates {
-            self.store_context(
-                &mut contexts[update.slot],
-                update.position,
-                offset,
-                update.accepted,
-                stream,
-            )?;
-            offset += update.rows;
-        }
         Ok(())
     }
 

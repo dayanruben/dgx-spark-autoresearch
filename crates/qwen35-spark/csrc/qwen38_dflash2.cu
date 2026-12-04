@@ -3,6 +3,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
+#include <mma.h>
 
 extern "C" int qwen38_dflash2_attend(const void* query, const uint8_t* cache, const int* position,
     void* output, float* partials, void* stream);
@@ -28,6 +29,46 @@ constexpr int GroupSize = 16;
 constexpr int Groups = Hidden / GroupSize;
 constexpr int Threads = 128;
 constexpr float Epsilon = 1e-6f;
+
+// Reuse the BF16 context-in weights across four small requests.
+// Each warp accumulates each dot product in input-column order and shares
+// its weight fragment between the two 16-row slices.
+__global__ __launch_bounds__(128) void packed_context_in(
+    const BF* __restrict__ weight, const BF* __restrict__ input,
+    BF* __restrict__ output, int rows) {
+    using namespace nvcuda::wmma;
+    constexpr int Tile = 16;
+    constexpr int Features = Layers * Hidden;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int column = (blockIdx.x * 4 + warp) * Tile;
+    __shared__ __align__(32) float scores[4][Tile * Tile];
+    fragment<accumulator, Tile, Tile, Tile, float> low, high;
+    fill_fragment(low, 0.0f);
+    fill_fragment(high, 0.0f);
+    for (int k = 0; k < Features; k += Tile) {
+        fragment<matrix_a, Tile, Tile, Tile, BF, row_major> w;
+        fragment<matrix_b, Tile, Tile, Tile, BF, col_major> x;
+        load_matrix_sync(w, weight + column * Features + k, Features);
+        load_matrix_sync(x, input + k, Features);
+        mma_sync(low, w, x, low);
+        if (rows > Tile) {
+            load_matrix_sync(x, input + Tile * Features + k, Features);
+            mma_sync(high, w, x, high);
+        }
+    }
+    for (int first = 0; first < rows; first += Tile) {
+        const auto& acc = first == 0 ? low : high;
+        store_matrix_sync(scores[warp], acc, Tile, mem_col_major);
+        __syncwarp();
+        for (int i = lane; i < Tile * Tile; i += 32) {
+            const int row = first + i / Tile;
+            if (row < rows) output[row * Hidden + column + i % Tile] =
+                __float2bfloat16_rn(scores[warp][i]);
+        }
+        __syncwarp();
+    }
+}
 
 static_assert(Ring >= Window + Queries && (Ring & (Ring - 1)) == 0);
 
@@ -443,6 +484,14 @@ extern "C" int qwen38_dflash2_fork(
     if (status != cudaSuccess) return status;
     plan_fork<<<requests, 1, 0, s>>>(edges, ids, anchors, greedy, positions, primary_rows,
         tokens, lengths, ancestor_rows);
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_dflash2_packed_context_in(const BF* weight, const BF* input,
+    BF* output, int rows, void* stream) {
+    if (rows < 1 || rows > 32) return cudaErrorInvalidValue;
+    packed_context_in<<<Hidden / 64, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        weight, input, output, rows);
     return cudaGetLastError();
 }
 
