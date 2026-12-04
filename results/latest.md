@@ -1,5 +1,55 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Narrow FP8 projection pipeline
+
+The trial waited for the current tile's asynchronous copies and synchronized
+the block before staging the next tile. This let one synchronization per
+128-input stage make current data visible and retire the previous buffer's
+readers. The narrow 64-column, 32-row kernel kept its tiles, FP8 inputs, FP32
+accumulation order, and BF16 writes. The real-weight four-slot test matched
+8,939,520 verifier and 993,280 continuation logits bit for bit.
+
+The base was `8caf67e`, with release source identical to `181c0b1`. The trial
+patch SHA-256 starts with `de661402`. Both arms used grouped prefill on fixed
+GB10, NVIDIA Sync Qwen `dbb8f445` and DFlash2 `50307d4c`, and six
+262,144-position E4M3 slots. Four clients started with 9,122-token prompts
+and ran three turns with a 96-token cap, temperature zero, and seed 42.
+All 24 unprofiled and 12 profiled native completion pairs matched.
+
+| Metric | Control first, control / trial | Trial first, control / trial | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 70.57 / 70.45 | 70.52 / 70.10 | 27.67 |
+| Cold decode tok/s per stream | 32.25 / 33.43 | 33.13 / 32.28 | 34.88 |
+| Warm decode tok/s per stream | 21.64 / 21.60 | 21.22 / 22.35 | 15.22 |
+| Cold TTFT | 3,742 / 3,761 ms | 3,739 / 3,748 ms | 13,248 ms |
+| Warm TTFT | 253 / 307 ms | 258 / 252 ms | 1,514 ms |
+| Cold p95 SSE gap | 132.46 / 132.67 ms | 132.99 / 132.63 ms | 158.40 ms |
+| Warm p95 SSE gap | 132.84 / 132.56 ms | 132.96 / 132.28 ms | 1,209.37 ms |
+
+For the first uninterrupted cold cohort, the control trace captured 17
+complete four-request rounds and the trial captured 18. Each sample covered
+128 FP8 projections and a full verifier graph. Median summed FP8 time fell
+from 32.99 to 32.61 ms. The median interval between argmax completions fell
+from 131.68 to 131.53 ms. Both kernels used 104 registers per thread,
+24,576 shared bytes per block, and zero reported local bytes per thread.
+Active warps, stalls, and DRAM bandwidth were unmeasured.
+
+The sole request with zero cached tokens identifies the one that built the
+shared prefix. Its client index was 2 for control A, 3 for trial A, 2 for trial B,
+and 0 for control B. The two runs sharing client 2 were 32.25 and 32.28 tok/s
+per stream. Across six unprofiled controls using the same binary from this
+and the preceding two trials, client 2's two runs were 32.19 and 32.25,
+client 0's three were 33.13–33.76, and client 3's one run was 33.40.
+This was a retrospective comparison. Arrival order was uncontrolled, and
+the data do not establish a causal effect of client identity. The trial was
+rejected for serving because the kernel gain did not produce repeatable
+cold decode gains and aggregate throughput fell in both orders.
+
+The parity receipt is `cycle-20261204-011714.json`. The unprofiled pairs span
+`011746` through `011907`, and the trace receipts span `011936` through
+`012036`. Patch, logs, metrics, and SQLite exports are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/fp8-barriers/`.
+
 ## 2026-12-04 Wider DeltaNet commit tiles
 
 The trial doubled the DeltaNet state columns handled by each batched verification
