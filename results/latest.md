@@ -1,5 +1,49 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Four-client replay with a controlled first request
+
+`scripts/bench_qwen_match.py` accepts `--cold-first-stream` and
+`--cold-lead-ms`. In that mode, peer requests launch after the configured
+offset from the replay start. Each cold turn reports its actual send offset.
+The follow-up turns keep their usual timing. Without these options the
+standard simultaneous-start replay is still available. A local HTTP stub
+matched all 12 request digests and outputs between the two modes and
+verified that only cold turns carried the new timestamps.
+
+The bounded GB10 experiment used the same archived first-wave binary
+(`9fa32f06`, SHA-256 prefix) for both arms. Both used grouped prefill and
+scheduled the compatible suffixes before first decode. The trial enabled
+guarded graph pre-capture, the NVFP4 gate/up fusion, and the fused greedy
+vocabulary head together. The client lead was 78.83–80.06 ms as measured
+immediately before each HTTP call. In all eight replays the designated
+client was the sole cold request with zero cached tokens. The other three
+clients reused 9,088 tokens, and each run grouped the three 34-token tails.
+
+All 48 native request and completion pairs matched. The workload used the
+NVIDIA Sync Qwen `dbb8f445` and DFlash2 `50307d4c` snapshots on six
+262,144-position E4M3 slots, with four clients, 9,122 initial tokens, three
+turns, a 96-token cap, temperature zero, and seed 42.
+
+| Prefix-building client | First arm | Aggregate tok/s, control / trial | Cold decode tok/s per stream, control / trial | Warm TTFT, control / trial |
+| ---: | --- | ---: | ---: | ---: |
+| 0 | Control | 70.41 / 71.11 | 33.82 / 33.73 | 260 / 242 ms |
+| 1 | Control | 70.96 / 71.58 | 33.22 / 33.85 | 253 / 241 ms |
+| 2 | Trial | 70.81 / 71.66 | 32.25 / 32.81 | 252 / 242 ms |
+| 3 | Trial | 70.79 / 71.40 | 33.91 / 33.99 | 245 / 296 ms |
+
+Across all four client identities, mean aggregate throughput rose from
+70.74 to 71.44 tok/s and mean cold decode from 33.30 to 33.59 tok/s per
+stream. Both arms used the same speculative round count at each client
+identity. The bundle stays experimental given the warm TTFT regression for
+client 3 and the remaining cold decode gap. The archived vLLM figure is
+34.88 tok/s per stream on the same request bodies with simultaneous
+launches. The vLLM run did not use the controlled lead.
+
+The Spark compile check is `cycle-20261204-012303.json`, and the eight replay
+receipts span `012304` through `012616`. The harness patch, local HTTP
+stub, replay JSON, and GPU telemetry are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/balanced-cold/`.
+
 ## 2026-12-04 Narrow FP8 projection pipeline
 
 The trial waited for the current tile's asynchronous copies and synchronized

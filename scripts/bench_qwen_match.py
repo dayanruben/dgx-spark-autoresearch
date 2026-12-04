@@ -39,7 +39,7 @@ def memory_available():
     raise RuntimeError("MemAvailable is missing")
 
 
-def run_turn(url, model, messages, max_tokens):
+def run_turn(url, model, messages, max_tokens, *, cold_start=None, cold_delay=0):
     body = {
         "model": model,
         "messages": messages,
@@ -58,6 +58,8 @@ def run_turn(url, model, messages, max_tokens):
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
+    if cold_delay:
+        time.sleep(max(0, cold_start + cold_delay - time.perf_counter()))
     start = time.perf_counter()
     emissions = []
     content = []
@@ -95,7 +97,7 @@ def run_turn(url, model, messages, max_tokens):
         raise RuntimeError(f"Incomplete benchmark stream: {finish_reason=}, {usage=}")
     decode_seconds = emissions[-1] - emissions[0]
     matched_request = {key: value for key, value in body.items() if key != "model"}
-    return {
+    result = {
         "elapsed_s": elapsed,
         "ttft_ms": 1000 * (emissions[0] - start),
         "sse_decode_tps": (completion_tokens - 1) / decode_seconds if decode_seconds > 0 else None,
@@ -112,15 +114,23 @@ def run_turn(url, model, messages, max_tokens):
         "content_sha256": hashlib.sha256("".join(content).encode()).hexdigest(),
         "reasoning_sha256": hashlib.sha256("".join(reasoning).encode()).hexdigest(),
     }
+    if cold_start is not None:
+        result["request_start_offset_ms"] = 1000 * (start - cold_start)
+    return result
 
 
-def run_stream(url, model, system, stream_id, max_tokens):
+def run_stream(url, model, system, stream_id, max_tokens, *, cold_start=None, cold_delay=0):
     history = [{"role": "system", "content": system}]
     turns = []
     started = time.perf_counter()
     for number, (user, assistant) in enumerate(TURNS, 1):
         history.append({"role": "user", "content": f"Session {stream_id}, turn {number}. {user}"})
-        turns.append(run_turn(url, model, history, max_tokens))
+        first_turn = number == 1
+        turns.append(run_turn(
+            url, model, history, max_tokens,
+            cold_start=cold_start if first_turn else None,
+            cold_delay=cold_delay if first_turn else 0,
+        ))
         history.append({"role": "assistant", "content": assistant})
     output_tokens = sum(turn["output_tokens"] for turn in turns)
     elapsed = time.perf_counter() - started
@@ -135,17 +145,30 @@ def main():
     parser.add_argument("--label", required=True)
     parser.add_argument("--concurrency", type=int, choices=[1, 4, 8], required=True)
     parser.add_argument("--max-tokens", type=int, default=96)
+    parser.add_argument("--cold-first-stream", type=int, help="client to start before its peers")
+    parser.add_argument("--cold-lead-ms", type=int, default=80, help="cold peer delay in milliseconds")
     parser.add_argument("--output", type=Path, required=True)
     options = parser.parse_args()
+    first = options.cold_first_stream
+    if first is not None and not (options.concurrency > 1 and 0 <= first < options.concurrency):
+        parser.error("--cold-first-stream must identify a client in a concurrent replay")
+    if options.cold_lead_ms <= 0:
+        parser.error("--cold-lead-ms must be positive")
 
     available_before = memory_available()
     url = options.url.rstrip("/")
     context = build_shared_repo_context(f"spark-bench-c{options.concurrency}")
     start = time.perf_counter()
     with ThreadPoolExecutor(max_workers=options.concurrency) as executor:
-        jobs = [executor.submit(run_stream, url, options.model, context, stream_id, options.max_tokens)
-                for stream_id in range(options.concurrency)]
-        streams = [job.result() for job in jobs]
+        jobs = {}
+        submission_order = sorted(range(options.concurrency), key=lambda stream_id: stream_id != first)
+        for stream_id in submission_order:
+            jobs[stream_id] = executor.submit(
+                run_stream, url, options.model, context, stream_id, options.max_tokens,
+                cold_start=start if first is not None else None,
+                cold_delay=options.cold_lead_ms / 1000 if first is not None and first != stream_id else 0,
+            )
+        streams = [jobs[stream_id].result() for stream_id in range(options.concurrency)]
     elapsed = time.perf_counter() - start
     result = {
         "label": options.label,
@@ -160,6 +183,8 @@ def main():
         "mem_available_after_bytes": memory_available(),
         "streams": streams,
     }
+    if first is not None:
+        result["cold_start"] = {"first_stream": first, "peer_delay_ms": options.cold_lead_ms}
     options.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(f"{options.label} C={options.concurrency}: {result['aggregate_end_to_end_tps']:.2f} tok/s")
 
