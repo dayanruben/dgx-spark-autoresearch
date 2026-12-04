@@ -1,5 +1,44 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Sampling directly from grouped prompt logits
+
+The trial sampled grouped prefill logits in one host round trip. It maintained
+the vocabulary projection and seed for each request and removed the three
+device copies back to the single-request scratch buffer in a three-tail
+group. The isolated sampler check matched independent greedy, seeded GPU
+top-k, and CPU fallback sampling. The separate real-weight regression matched
+2,234,880 prompt logits, 7,833,600 draft-feature words, and 2,234,880 decode
+handoff logits bit for bit.
+
+The trial was built from `29ab620` with patch SHA-256 prefix `c09831af`.
+Its serving control was the `181c0b1` release binary. Both arms used grouped
+prefill with NVIDIA Sync Qwen `dbb8f445`, DFlash2 `50307d4c`, six
+262,144-position E4M3 slots, and the fixed GB10. The four-client workload used
+9,122 initial tokens, three turns, a 96-token output cap, temperature zero,
+and seed 42. An 80 ms configured lead gave each client one paired turn as
+the sole cold request with zero cached tokens. All 48 native request and
+completion pairs matched.
+
+| Prefix-building client | Aggregate tok/s, control / trial | Cold decode tok/s per stream, control / trial | Grouped prefill, control / trial |
+| ---: | ---: | ---: | ---: |
+| 0 | 70.91 / 70.37 | 33.74 / 33.79 | 154.71 / 153.99 ms |
+| 1 | 70.79 / 70.34 | 33.19 / 33.16 | 154.06 / 153.79 ms |
+| 2 | 70.75 / 70.89 | 32.17 / 32.79 | 154.01 / 154.89 ms |
+| 3 | 70.59 / 70.71 | 33.27 / 33.28 | 155.60 / 155.09 ms |
+
+The grouped prefill mean moved from 154.59 to 154.44 ms. Aggregate throughput
+averaged 70.76 and 70.58 tok/s respectively. Cold decode averaged 33.09 and
+33.26 tok/s per stream. The serving change was discarded because the
+phase and aggregate gains did not repeat. Mixed-sampler serving latency
+and hardware counters were outside this experiment.
+
+The initial build in `cycle-20261204-012953.json` lacked the benchmark
+lockfile. The corrected sampler and real-weight checks are `013103` and
+`013105`. Serving cycles span `013135` through `013450`. The source patch,
+raw results, and passive check of the pinned vLLM image and compile-cache
+directory are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/grouped-sampler/`.
+
 ## 2026-12-04 Four-client replay with a controlled first request
 
 `scripts/bench_qwen_match.py` accepts `--cold-first-stream` and
