@@ -17,6 +17,13 @@ const OUTPUT_TILE: usize = 16;
 const SCALE_GROUP: usize = 16;
 const MAX_DECODE_ROWS: usize = 16;
 
+fn fused_gate_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("QWEN38_EXPERIMENT_FUSED_GATE").is_some_and(|value| value == "1")
+    })
+}
+
 unsafe extern "C" {
     fn qwen38_nvfp4_pack_part(
         weight: *const u8,
@@ -44,6 +51,19 @@ unsafe extern "C" {
         m: i32,
         k: i32,
         input_scale_inverse: f32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_nvfp4_gate_quant(
+        weight: *const u8,
+        activation: *const u8,
+        scales: *const u8,
+        output: *mut u8,
+        output_scales: *mut u8,
+        m: i32,
+        width: i32,
+        k: i32,
+        alpha: f32,
+        inverse: f32,
         stream: Qwen35Stream,
     ) -> i32;
     fn qwen38_nvfp4_gemm(
@@ -438,8 +458,19 @@ impl Nvfp4Linear {
         self.check_buffers(input.len(), output.len(), rows, scratch)?;
         let m = i32::try_from(rows)?;
         let k = i32::try_from(self.k)?;
-        // SAFETY: All checked buffers belong to the initialized device; the
-        // projection dimensions are aligned to the CUDA fragment geometry.
+        self.quantize_rows(input, m, k, scratch, stream)?;
+        self.project(output, m, k, scratch, stream)
+    }
+
+    fn quantize_rows(
+        &self,
+        input: &Q35Buf<u16>,
+        m: i32,
+        k: i32,
+        scratch: &mut Nvfp4DecodeScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        // SAFETY: Both callers check aligned geometry and all buffers.
         let code = unsafe {
             qwen38_nvfp4_quantize(
                 input.as_ptr(),
@@ -451,8 +482,7 @@ impl Nvfp4Linear {
                 stream.raw(),
             )
         };
-        check_cuda(code, "quantize NVIDIA NVFP4 activations")?;
-        self.project(output, m, k, scratch, stream)
+        check_cuda(code, "quantize NVIDIA NVFP4 activations")
     }
 
     fn check_buffers(
@@ -626,6 +656,62 @@ impl Nvfp4Mlp {
         )?;
         self.down.project(output, m, k, &scratch.projection, stream)
     }
+
+    pub(crate) fn verify(
+        &self,
+        input: &Q35Buf<u16>,
+        output: &mut Q35Buf<u16>,
+        rows: usize,
+        scratch: &mut Nvfp4MlpScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let Some(down) = scratch
+            .fused_down
+            .as_mut()
+            .filter(|_| (17..=64).contains(&rows))
+        else {
+            return self.prefill(input, output, rows, scratch, stream);
+        };
+        let gate = &self.gate_up;
+        let width = self.down.k;
+        ensure!(
+            gate.k == qwen35::HIDDEN_SIZE
+                && width == qwen35::FFN_INTERMEDIATE_SIZE
+                && gate.n == 2 * width
+                && input.len() >= rows * gate.k
+                && scratch.projection.activation.len() >= rows * gate.k / 2
+                && scratch.projection.scales.len() >= rows * gate.k / SCALE_GROUP,
+            "invalid fused gate projection buffers"
+        );
+        self.down
+            .check_buffers(rows * width, output.len(), rows, down)?;
+        let m = i32::try_from(rows)?;
+        let w = i32::try_from(width)?;
+        let k = i32::try_from(gate.k)?;
+        gate.quantize_rows(input, m, k, &mut scratch.projection, stream)?;
+        // SAFETY: The gate input and the down input have separate allocations,
+        // and all checked row ranges fit the correctly aligned buffers.
+        let code = unsafe {
+            qwen38_nvfp4_gate_quant(
+                gate.packed.as_ptr(),
+                scratch.projection.activation.as_ptr(),
+                scratch.projection.scales.as_ptr(),
+                down.activation.as_mut_ptr(),
+                down.scales.as_mut_ptr(),
+                m,
+                w,
+                k,
+                gate.alpha,
+                self.down.input_scale_inverse,
+                stream.raw(),
+            )
+        };
+        check_cuda(
+            code,
+            "project, activate and quantize NVIDIA NVFP4 feed-forward inputs",
+        )?;
+        self.down.project(output, m, w, down, stream)
+    }
 }
 
 /// Reusable merged BF16 projections and packed activation buffers for the feed-forward block.
@@ -633,6 +719,7 @@ impl Nvfp4Mlp {
 pub struct Nvfp4MlpScratch {
     gate_up: Q35Buf<u16>,
     projection: Nvfp4DecodeScratch,
+    fused_down: Option<Nvfp4DecodeScratch>,
 }
 
 impl Nvfp4MlpScratch {
@@ -646,6 +733,9 @@ impl Nvfp4MlpScratch {
         Ok(Self {
             gate_up: Q35Buf::alloc(rows * 2 * width)?,
             projection,
+            fused_down: (fused_gate_enabled() && (17..=64).contains(&rows))
+                .then(|| Nvfp4DecodeScratch::alloc(rows, width))
+                .transpose()?,
         })
     }
 }

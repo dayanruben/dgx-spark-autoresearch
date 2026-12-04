@@ -1,5 +1,62 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Fused NVFP4 gate/up on current main
+
+`QWEN38_EXPERIMENT_FUSED_GATE=1` enables the fused gate/up epilogue for
+supported verification batches of 17–64 rows. The kernel keeps the
+BF16 rounding points for the projections, SiLU, and the gated product
+before packing values and scales for the existing NVFP4 down projection.
+Each layer can omit a separate SwiGLU quantization launch.
+
+The test used base `6cd24c8` and patch SHA-256 prefix `4978fc66`. Both arms
+ran the same binary with tiled DFlash2 context projection and grouped
+prefill, NVIDIA Qwen `dbb8f445`, DFlash2 `50307d4c`, and six
+262,144-position E4M3 slots on the fixed GB10. Each four-client replay
+ran three turns starting with 9,122 tokens and rotated the 80 ms lead,
+with a 96-token cap, temperature zero, and seed 42. All 48 native
+request and completion pairs matched. The four-request verification
+fixture matched 8,939,520 BF16 verifier logits and 993,280 continuation
+logits bit for bit.
+
+| Mean of four client orders | Control | Fused gate/up | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 70.89 | 71.25 | 29.30 |
+| Cold decode tok/s per stream | 33.54 | 33.67 | 34.61 |
+| Warm decode tok/s per stream | 21.90 | 21.69 | 15.33 |
+| Cold TTFT | 3,622 ms | 3,627 ms | 11,605 ms |
+| Warm TTFT | 253 ms | 268 ms | 1,503 ms |
+| Cold p95 SSE gap | 130.94 ms | 130.17 ms | 154.45 ms |
+| Warm p95 SSE gap | 131.36 ms | 130.67 ms | 1,189.33 ms |
+
+Aggregate throughput and both p95 SSE gaps improved in all four pairs.
+Cold decode improved in three. Warm TTFT rose from 248 to 307 ms for
+the client-3 pair. The fusion remains opt-in. The pinned vLLM runs used
+the same request records and arrival protocol and returned different
+completions.
+
+The same-binary CUDA traces matched 12 additional native completions.
+The median gate/up projection plus SwiGLU quantization time was
+28.75 ms in 25 complete control rounds and 28.02 ms in nine complete
+trial rounds. The trial removed 64 separate SwiGLU quantization
+launches per round. Median elapsed round time was 130.03 and 129.31 ms,
+respectively. The fused kernel used 124 registers per thread versus
+126 in the control, with 27,648 shared bytes per block and zero
+reported local bytes in both. Hardware warp, stall, and DRAM counters
+were outside the measurement.
+
+The six-request fixture matched another 13,409,280 verifier logits
+and 1,489,920 continuation logits. At 9,122, 18,207, and 32,767 cached
+tokens, the tree fixture matched 31,288,320 BF16 verifier and commit
+logits in total. All 28 unit tests passed. Clippy reported only existing
+diagnostics when run with warnings capped.
+
+The four-request parity receipt is `cycle-20261204-022044.json`.
+Serving receipts span `022115` through `022419`, and trace receipts
+span `022445` through `022600`. Unit, lint, six-request, and tree
+receipts are `022601`, `022603`, `022624`, and `022639`.
+The source patch, replay records, parity receipts, and traces are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/fused-gate-main/`.
+
 ## 2026-12-04 Tiled DFlash2 with verifier fusions and graph pre-capture
 
 The archived first-wave engine based on `3687b44` was rebuilt with the

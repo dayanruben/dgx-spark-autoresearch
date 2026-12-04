@@ -444,6 +444,15 @@ impl DecoderProjections {
             )
         };
         check_cuda(code, "add NVIDIA Qwen attention residual and normalize")?;
+        if matches!(shape, BlockRows::Verification(_)) {
+            return self.mlp.verify(
+                &scratch.normed,
+                &mut activations.hidden,
+                rows,
+                &mut scratch.mlp,
+                stream,
+            );
+        }
         self.mlp.prefill(
             &scratch.normed,
             &mut activations.hidden,

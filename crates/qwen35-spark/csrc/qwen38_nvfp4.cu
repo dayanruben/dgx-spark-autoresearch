@@ -204,13 +204,58 @@ project_nvfp4_decode(
     }
 }
 
-template<int Columns, int Rows, int WarpColumns>
+template<int Columns, int Rows, int Threads, int NFragments, int MFragments>
+__device__ __forceinline__ void quantize_gate_up_tile(
+    const float (&accum)[NFragments][MFragments][4], uint32_t* output,
+    uint8_t* scales, void* shared, int m, int width, int row_base, int col_base,
+    int weight_fragment, int token_fragment, float alpha, float inverse) {
+    constexpr int Pitch = Columns + 8;
+    constexpr int Half = Columns / 2;
+    constexpr int Groups = Half / 8;
+    const int lane = threadIdx.x & 31;
+    auto* tile = static_cast<__nv_bfloat16*>(shared);
+#pragma unroll
+    for (int i = 0; i < NFragments; ++i) {
+        const int col = (weight_fragment + i) * qwen38_prefill::WEIGHT_ROWS + lane / 4;
+#pragma unroll
+        for (int j = 0; j < MFragments; ++j) {
+            const int row = (token_fragment + j) * qwen38_prefill::TOKEN_ROWS + (lane & 3) * 2;
+            const auto& v = accum[i][j];
+            tile[row * Pitch + col] = __float2bfloat16_rn(v[0] * alpha);
+            tile[(row + 1) * Pitch + col] = __float2bfloat16_rn(v[1] * alpha);
+            tile[row * Pitch + col + 8] = __float2bfloat16_rn(v[2] * alpha);
+            tile[(row + 1) * Pitch + col + 8] = __float2bfloat16_rn(v[3] * alpha);
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < Rows * Groups; i += Threads) {
+        const int row = i / Groups;
+        if (row_base + row >= m) continue;
+        const int col = i % Groups;
+        const auto* g = reinterpret_cast<const __nv_bfloat162*>(tile + row * Pitch + col * 8);
+        const auto* u = g + Half / 2;
+        float2 pairs[4];
+        float local_max = 0.0f;
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const float2 gate = __bfloat1622float2(g[pair]);
+            const float2 up = __bfloat1622float2(u[pair]);
+            pairs[pair] = make_float2(swiglu_bf16(gate.x, up.x), swiglu_bf16(gate.y, up.y));
+            local_max = fmaxf(local_max, fmaxf(fabsf(pairs[pair].x), fabsf(pairs[pair].y)));
+        }
+        const size_t offset = static_cast<size_t>(row_base + row) * (width / 8) + col_base / 8 + col;
+        quantize_nvfp4_pairs(pairs, local_max, offset, output, scales, inverse);
+    }
+}
+
+template<int Columns, int Rows, int WarpColumns, bool Fused = false>
 __global__ __launch_bounds__(32 * (Columns / WarpColumns) * (Rows / 32))
 void project_nvfp4_prefill(
     const WeightTile* __restrict__ weight,
     const uint8_t* __restrict__ activation,
     const uint32_t* __restrict__ scales,
-    __nv_bfloat16* __restrict__ output, int m, int n, int k, float alpha) {
+    __nv_bfloat16* __restrict__ output, int m, int n, int k, float alpha,
+    uint8_t* __restrict__ down_scales = nullptr, float down_inverse = 0.0f) {
     using namespace qwen38_prefill;
     constexpr int NFragments = WarpColumns / WEIGHT_ROWS;
     constexpr int MFragments = 32 / TOKEN_ROWS;
@@ -228,7 +273,7 @@ void project_nvfp4_prefill(
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int row_base = blockIdx.x * Rows;
-    const int col_base = blockIdx.y * Columns;
+    const int col_base = blockIdx.y * (Fused ? Columns / 2 : Columns);
     const int weight_fragment = ((tid / 32) / RowWarps) * NFragments;
     const int token_fragment = ((tid / 32) % RowWarps) * MFragments;
     const int k_tiles = k / K_TILE;
@@ -240,8 +285,12 @@ void project_nvfp4_prefill(
             const int fragment = i / (K_STEPS * CopiesPerWeightTile);
             const int step = (i / CopiesPerWeightTile) % K_STEPS;
             const int copy = i % CopiesPerWeightTile;
+            constexpr int HalfFragments = Columns / (2 * WEIGHT_ROWS);
+            const int physical_fragment = Fused
+                ? fragment % HalfFragments + (fragment / HalfFragments) * (n / (2 * WEIGHT_ROWS))
+                : fragment;
             const auto* source = weight + qwen38_prefill::packed_weight_index<K_STEPS>(
-                col_base / WEIGHT_ROWS + fragment, kb * K_STEPS + step, n / WEIGHT_ROWS, k_tiles);
+                col_base / WEIGHT_ROWS + physical_fragment, kb * K_STEPS + step, n / WEIGHT_ROWS, k_tiles);
             auto* dest = reinterpret_cast<uint8_t*>(&tile.weight[fragment][step]);
             auto* address = copy < ValueCopies ? fragment_address(dest, copy / 2, copy & 1)
                                                : dest + copy * COPY_BYTES;
@@ -308,8 +357,14 @@ void project_nvfp4_prefill(
         }
         __syncthreads();
     }
-    store<Columns, Rows, Threads, true>(
-        accum, output, tiles, m, n, row_base, col_base, weight_fragment, token_fragment, alpha);
+    if constexpr (Fused) {
+        quantize_gate_up_tile<Columns, Rows, Threads>(
+            accum, reinterpret_cast<uint32_t*>(output), down_scales, tiles, m, n / 2, row_base,
+            col_base, weight_fragment, token_fragment, alpha, down_inverse);
+    } else {
+        store<Columns, Rows, Threads, true>(
+            accum, output, tiles, m, n, row_base, col_base, weight_fragment, token_fragment, alpha);
+    }
 }
 
 }  // namespace
@@ -393,4 +448,19 @@ extern "C" int qwen38_nvfp4_gemm(
         project_nvfp4_decode<2><<<grid, WARPS * 32, 0, cuda_stream>>>(w, a, s, out, m, n, k / K_TILE, alpha);
     }
     return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int qwen38_nvfp4_gate_quant(
+    const uint8_t* weight, const uint8_t* activation, const uint8_t* scales,
+    uint8_t* output, uint8_t* down_scales, int m, int width, int k, float alpha,
+    float inverse, void* raw) {
+    if (m <= 16 || m > 64 || width <= 0 || width % 64 != 0 || k <= 0 || k % SCALE_K != 0)
+        return -3;
+    auto stream = static_cast<cudaStream_t>(raw);
+    const dim3 grid(1, width / 64);
+    project_nvfp4_prefill<128, 64, 32, true><<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const WeightTile*>(weight), activation,
+        reinterpret_cast<const uint32_t*>(scales), reinterpret_cast<__nv_bfloat16*>(output),
+        m, 2 * width, k, alpha, down_scales, inverse);
+    return cudaGetLastError();
 }
