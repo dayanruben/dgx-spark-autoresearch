@@ -25,6 +25,9 @@ pub const PAGE_TOKENS: usize = 16;
 /// E4M3 bytes per page and layer, storing K and V together for each head and token.
 pub const PAGE_BYTES: usize = 2 * NUM_KEY_VALUE_HEADS * PAGE_TOKENS * HEAD_DIM;
 pub(crate) const TREE_NODES: usize = 21;
+pub(crate) const SHARED_VERIFIER_SLOTS: usize = 4;
+const SHARED_PRIMARY_ROWS: usize = 7;
+const SHARED_FORK_ROWS: usize = 2;
 pub(crate) const MAX_TREE_LINEAGE: usize = MAX_ROWS;
 pub(crate) const VERIFICATION_SHADOW_PAGES: usize = 2 * QWEN38_MAX_SLOTS;
 const TREE_SHADOW_PAGES: usize = 2 * TREE_NODES;
@@ -158,6 +161,21 @@ unsafe extern "C" {
         rows: i32,
         splits: i32,
         context: i32,
+        stream: Qwen35Stream,
+    ) -> i32;
+    fn qwen38_grouped_verifier_attention(
+        q: *const u16,
+        gate: *const u16,
+        kv: *const u8,
+        table: *const i32,
+        stride: i32,
+        lengths: *const i32,
+        output: *mut u16,
+        partials: *mut f32,
+        requests: i32,
+        width: i32,
+        context: i32,
+        slot_order: u32,
         stream: Qwen35Stream,
     ) -> i32;
     fn qwen38_configure_paged_prefill() -> i32;
@@ -363,6 +381,7 @@ pub struct AttentionBatch {
     table: Q35Buf<i32>,
     lengths: Q35Buf<i32>,
     ranges: Vec<(usize, usize)>,
+    pub(crate) interleaved_verification: bool,
     arena_pages: usize,
     context: usize,
     stride: usize,
@@ -439,6 +458,7 @@ impl AttentionBatch {
             table: Q35Buf::alloc(words.len())?,
             lengths: Q35Buf::alloc(rows.len())?,
             ranges,
+            interleaved_verification: false,
             arena_pages,
             context,
             stride,
@@ -469,6 +489,47 @@ impl AttentionBatch {
             words[i] = i32::try_from(length)?;
         }
         self.lengths.copy_from_host(&words[..lengths.len()], stream)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_test_pages(&self, stream: &Q35Stream) -> Result<Vec<i32>> {
+        let mut pages = vec![0; self.table.len()];
+        self.table.copy_to_host(&mut pages, stream)?;
+        stream.sync()?;
+        Ok(pages)
+    }
+
+    /// Remap pages proven to contain identical prefix bytes in the private table.
+    /// All verification suffix writes must start after the remapped prefix.
+    pub(crate) fn mirror_prefix_pages(
+        &mut self,
+        private: &Self,
+        destination: usize,
+        source: usize,
+        pages: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        ensure!(
+            self.rows() == private.rows()
+                && self.arena_pages == private.arena_pages
+                && self.context == private.context
+                && self.stride == private.stride
+                && destination < self.rows()
+                && source < private.rows()
+                && private.ranges[source].0 == 1
+                && (1..self.stride).contains(&pages)
+                && pages * PAGE_TOKENS < self.ranges[destination].1,
+            "invalid verification KV prefix mapping"
+        );
+        self.table.copy_range_from_device(
+            destination * self.stride,
+            &private.table,
+            source * self.stride,
+            pages,
+            stream,
+        )?;
+        self.ranges[destination].0 = if source == destination { 1 } else { pages * PAGE_TOKENS + 1 };
+        Ok(())
     }
 
     /// Active row count.
@@ -792,6 +853,16 @@ impl<'a> VerificationLayout<'a> {
         &self.spans[..self.count]
     }
 
+    pub(crate) fn uses_interleaving(&self) -> bool {
+        self.batch.interleaved_verification
+            && self.spans().len() == SHARED_VERIFIER_SLOTS
+            && self.fork_rows == SHARED_FORK_ROWS
+            && self.spans().iter().enumerate().all(|(index, span)| {
+                span.rows == SHARED_PRIMARY_ROWS
+                    && span.offset == index * (SHARED_PRIMARY_ROWS + SHARED_FORK_ROWS)
+            })
+    }
+
     pub(crate) fn uses_overlap(&self) -> bool {
         self.spans()
             .iter()
@@ -920,7 +991,11 @@ impl AttentionScratch {
             (1..=QWEN38_VERIFICATION_ROWS).contains(&rows),
             "invalid verification attention row count {rows}"
         );
-        Self::alloc_with_partials(rows, rows.min(mode.partial_rows()) * MAX_SPLITS)
+        let mut partial_rows = mode.partial_rows();
+        if std::env::var_os("QWEN38_TRIAL_SHARED_VERIFIER").is_some_and(|flag| flag == "1") {
+            partial_rows = partial_rows.max(SHARED_VERIFIER_SLOTS * SHARED_PRIMARY_ROWS);
+        }
+        Self::alloc_with_partials(rows, rows.min(partial_rows) * MAX_SPLITS)
     }
 
     fn alloc_with_partials(rows: usize, partial_rows: usize) -> Result<Self> {
@@ -1037,37 +1112,36 @@ impl PagedAttention {
             };
             return check_cuda(code, "verify Qwen tree attention");
         }
-        // Each suffix is launched independently. Its active KV can fit in
-        // L2 even when the arena reserves the model's full context.
         let pipeline_context = if plan.layout.uses_overlap() {
             batch.context.min(OVERLAP_CONTEXT_TOKENS)
         } else {
             batch.context
         };
-        for (
-            index,
-            &VerificationSpan {
-                slot, offset, rows, ..
-            },
-        ) in plan.layout.spans().iter().enumerate()
-        {
+        let spans = plan.layout.spans();
+        let interleaved = plan.layout.uses_interleaving();
+        let mut slot_order = 0_u32;
+        for (index, &VerificationSpan { slot, offset, rows, .. }) in spans.iter().enumerate() {
             let query = AttentionQuery {
                 table: batch.table.as_ptr().wrapping_add(slot * batch.stride),
                 lengths: plan.lengths.as_ptr().wrapping_add(offset),
                 stride: 0,
                 offset,
                 rows,
-                // Hold each suffix to the same split order as independent verification.
                 sequences: 1,
                 context: batch.context,
                 pipeline_context,
             };
-            self.decode_queries(qkv, &query, rope, cache, scratch, stream)?;
+            if interleaved {
+                slot_order |= u32::try_from(slot)? << (4 * index);
+                self.prepare_query(qkv, &query, rope, cache, scratch, stream)?;
+            } else {
+                self.decode_queries(qkv, &query, rope, cache, scratch, stream)?;
+            }
             if plan.layout.fork_rows != 0 {
                 let offset = offset + rows;
                 let lengths = plan.lengths.as_ptr().wrapping_add(offset);
-                // SAFETY: The primary wrote the shared prefix. Only the two
-                // private branch pages receive copies or appended KV.
+                // SAFETY: The prepared primary wrote the shared prefix.
+                // Only the two private fork pages receive copies.
                 let code = unsafe {
                     qwen38_branch_copy_prefix(
                         cache.data.as_mut_ptr().cast(),
@@ -1085,10 +1159,91 @@ impl PagedAttention {
                     rows: plan.layout.fork_rows,
                     ..query
                 };
-                self.decode_queries(qkv, &fork, rope, cache, scratch, stream)?;
+                if interleaved {
+                    self.prepare_query(qkv, &fork, rope, cache, scratch, stream)?;
+                } else {
+                    self.decode_queries(qkv, &fork, rope, cache, scratch, stream)?;
+                }
             }
         }
+        if interleaved {
+            Self::interleaved_queries(plan, cache, scratch, slot_order, pipeline_context, stream)?;
+        }
         Ok(())
+    }
+
+    fn interleaved_queries(
+        plan: &VerificationPlan<'_, '_>,
+        cache: &AttentionCache,
+        scratch: &mut AttentionScratch,
+        slot_order: u32,
+        context: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let batch = plan.layout.batch;
+        let requests = plan.layout.spans().len();
+        ensure!(
+            scratch.partials.len() >= requests * SHARED_PRIMARY_ROWS * MAX_SPLITS * NUM_ATTENTION_HEADS * (HEAD_DIM + 2),
+            "insufficient interleaved Qwen verification scratch"
+        );
+        for (offset, width, table, ordering) in [
+            (0, SHARED_PRIMARY_ROWS, batch.table.as_ptr(), slot_order),
+            (SHARED_PRIMARY_ROWS, SHARED_FORK_ROWS, plan.shadow.as_ptr(), 0x0054_3210_u32),
+        ] {
+            let q_offset = offset * ATTENTION_WIDTH;
+            // SAFETY: The fork and primary rows were appended already.
+            // Each input and output word stays in the original packed row.
+            let code = unsafe {
+                qwen38_grouped_verifier_attention(
+                    scratch.q.as_ptr().wrapping_add(q_offset),
+                    scratch.gate.as_ptr().wrapping_add(q_offset),
+                    cache.data.as_ptr(),
+                    table,
+                    i32::try_from(batch.stride)?,
+                    plan.lengths.as_ptr().wrapping_add(offset),
+                    scratch.output.as_mut_ptr().wrapping_add(q_offset),
+                    scratch.partials.as_mut_ptr(),
+                    i32::try_from(requests)?,
+                    i32::try_from(width)?,
+                    i32::try_from(context)?,
+                    ordering,
+                    stream.raw(),
+                )
+            };
+            check_cuda(code, "compute interleaved Qwen verification attention")?;
+        }
+        Ok(())
+    }
+
+    fn prepare_query(
+        &self,
+        qkv: &Q35Buf<u16>,
+        query: &AttentionQuery,
+        rope: &AttentionRope,
+        cache: &mut AttentionCache,
+        scratch: &mut AttentionScratch,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let offset = query.offset * ATTENTION_WIDTH;
+        // SAFETY: The layouts validate all reachable pages and output rows.
+        let code = unsafe {
+            qwen38_prepare_attention(
+                qkv.as_ptr().wrapping_add(query.offset * QKV_WIDTH),
+                self.q_weight.as_ptr(),
+                self.k_weight.as_ptr(),
+                rope.table.as_ptr(),
+                query.table,
+                i32::try_from(query.stride)?,
+                query.lengths,
+                scratch.q.as_mut_ptr().wrapping_add(offset),
+                scratch.gate.as_mut_ptr().wrapping_add(offset),
+                cache.data.as_mut_ptr(),
+                null_mut(),
+                i32::try_from(query.rows)?,
+                stream.raw(),
+            )
+        };
+        check_cuda(code, "prepare Qwen BF16 query and append E4M3 KV")
     }
 
     fn decode_queries(
@@ -1102,52 +1257,29 @@ impl PagedAttention {
     ) -> Result<()> {
         let m = i32::try_from(query.rows)?;
         let stride = i32::try_from(query.stride)?;
-        // Keep the same split and tile ordering as the pinned XQA reference.
-        // Only the CUDA pipeline choice uses the active prefix.
+        // Keep the pinned split and tile order.
         let splits = (MAX_SPLITS / query.sequences).max(1).min(query.context.div_ceil(SPLIT_TILE));
-        ensure!(scratch.partials.len() >= query.rows * splits * NUM_ATTENTION_HEADS * (HEAD_DIM + 2),
-            "insufficient Qwen decode attention reduction scratch");
-        let splits = i32::try_from(splits)?;
-        let projected = qkv.as_ptr().wrapping_add(query.offset * QKV_WIDTH);
+        ensure!(
+            scratch.partials.len() >= query.rows * splits * NUM_ATTENTION_HEADS * (HEAD_DIM + 2),
+            "insufficient Qwen decode attention reduction scratch"
+        );
+        self.prepare_query(qkv, query, rope, cache, scratch, stream)?;
         let offset = query.offset * ATTENTION_WIDTH;
-        let q = scratch.q.as_mut_ptr().wrapping_add(offset);
-        let gate = scratch.gate.as_mut_ptr().wrapping_add(offset);
-        let output = scratch.output.as_mut_ptr().wrapping_add(offset);
-        // SAFETY: Active rows, context and all reachable pages were checked above
-        // and before the table and lengths were uploaded. Outputs are distinct.
-        let code = unsafe {
-            qwen38_prepare_attention(
-                projected,
-                self.q_weight.as_ptr(),
-                self.k_weight.as_ptr(),
-                rope.table.as_ptr(),
-                query.table,
-                stride,
-                query.lengths,
-                q,
-                gate,
-                cache.data.as_mut_ptr(),
-                null_mut(),
-                m,
-                stream.raw(),
-            )
-        };
-        check_cuda(code, "prepare Qwen BF16 query and append E4M3 KV")?;
-        // SAFETY: Preparation completed in stream order. The scratch allocation
-        // has room for every row's output and for the computed number of splits.
+        // SAFETY: Preparation ran on this stream. Reduction scratch and the
+        // projected row allocations bound every CUDA read and write.
         let code = unsafe {
             qwen38_paged_attention(
-                q,
-                gate,
+                scratch.q.as_ptr().wrapping_add(offset),
+                scratch.gate.as_ptr().wrapping_add(offset),
                 cache.data.as_ptr(),
                 query.table,
                 stride,
                 query.lengths,
-                output,
+                scratch.output.as_mut_ptr().wrapping_add(offset),
                 null_mut(),
                 scratch.partials.as_mut_ptr(),
                 m,
-                splits,
+                i32::try_from(splits)?,
                 i32::try_from(query.pipeline_context)?,
                 stream.raw(),
             )

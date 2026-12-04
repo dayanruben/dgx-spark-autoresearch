@@ -23,6 +23,7 @@ const SPECULATIVE_GRAPH: u16 = 1 << QWEN38_MAX_SLOTS;
 const OVERLAP_GRAPH: u16 = SPECULATIVE_GRAPH << 1;
 const TREE_GRAPH: u16 = OVERLAP_GRAPH << 1;
 const STARTUP_GRAPH_SLOTS: usize = 4;
+const INTERLEAVED_GRAPH: u16 = TREE_GRAPH << 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Replay {
@@ -276,6 +277,10 @@ impl Qwen38Speculation {
         self.peak_demand = if demand == 0 { 0 } else { self.peak_demand.max(demand) };
     }
 
+    pub(crate) fn four_request_burst(&self) -> bool {
+        self.peak_demand == STARTUP_GRAPH_SLOTS
+    }
+
     pub(crate) fn prepare_startup_graphs(
         &mut self,
         model: &mut Qwen38Decode,
@@ -292,6 +297,9 @@ impl Qwen38Speculation {
             let layout = VerificationLayout::new(&chunks)?.with_forks(PRIMARY_ROWS, FORK_ROWS)?;
             ensure!(layout.uses_overlap(), "startup forks require short-context verification");
             let count = chunks.len();
+            if batch.interleaved_verification && !layout.uses_interleaving() {
+                continue;
+            }
             let stream = model.stream();
             // Warm the draft GEMM with empty contexts. Capture records the
             // state-changing target nodes without executing them.
@@ -299,7 +307,11 @@ impl Qwen38Speculation {
             self.positions.copy_from_host(&[0; STARTUP_GRAPH_SLOTS][..count], stream)?;
             layout.stage(&mut self.scratch.lengths, stream)?;
             let graph = self.record(model, &layout, Replay::Draft)?;
-            self.startup_graphs.insert(mask | SPECULATIVE_GRAPH | OVERLAP_GRAPH, graph);
+            let mut key = mask | SPECULATIVE_GRAPH | OVERLAP_GRAPH;
+            if layout.uses_interleaving() {
+                key |= INTERLEAVED_GRAPH;
+            }
+            self.startup_graphs.insert(key, graph);
         }
         // Retain first-use warm-up for bursts that use lazy capture.
         self.warmed_draft_widths = 0;
@@ -361,7 +373,10 @@ impl Qwen38Speculation {
         if replay != Replay::Tree && layout.uses_overlap() {
             key |= OVERLAP_GRAPH;
         }
-        if self.peak_demand == STARTUP_GRAPH_SLOTS
+        if replay == Replay::Draft && layout.uses_interleaving() {
+            key |= INTERLEAVED_GRAPH;
+        }
+        if self.four_request_burst()
             && !self.graphs.contains_key(&key)
             && let Some(graph) = self.startup_graphs.get(&key)
         {

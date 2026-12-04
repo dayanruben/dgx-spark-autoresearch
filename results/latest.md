@@ -1,5 +1,96 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Interleaved verification over shared Qwen KV pages
+
+`QWEN38_TRIAL_SHARED_VERIFIER=1` interleaves the attention blocks
+of four ready speculative requests when most of them share the same
+physical prefix pages. The worker retains ordinary private KV copies
+and direct page tables. Before either mapped slot can overwrite a
+shared page, the verifier table reverts to its private copy. Other
+concurrencies, tree verification, and target-only decode retain their
+existing paths. The experiment preserves the stored E4M3 bytes and
+the order of attention reductions and verification commits.
+
+Both arms used release binary SHA-256 prefix `a65e0895`, base
+`22b4635`, and patch SHA-256 prefix `0882a911`. The fixed GB10
+ran NVIDIA Qwen `dbb8f445` and DFlash2 `50307d4c`. Grouped
+prefill, tiled DFlash2 context projection, fused gate/up and vocabulary,
+and guarded graph pre-capture were enabled in both arms. The flags were
+`QWEN38_EXPERIMENT_GROUPED_PREFILL=1`,
+`QWEN38_EXPERIMENT_TILED_CONTEXT_IN=1`,
+`QWEN38_EXPERIMENT_FUSED_GATE=1`,
+`QWEN38_EXPERIMENT_GREEDY_HEAD=1`, and
+`QWEN38_EXPERIMENT_PRECAPTURE=1`. Each
+process reserved six 262,144-position E4M3 slots. The paired workload
+rotated the 80 ms lead among four clients, each with 9,122 initial
+tokens and three turns at a 96-token cap, temperature zero, and
+seed 42. All 48 paired native completions matched. The pinned vLLM
+provider matched request records and returned different completions.
+
+| Mean of four client orders | Private KV reads | Shared interleaved KV | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 70.95 | 71.86 | 29.30 |
+| Cold decode tok/s per stream | 33.98 | 34.84 | 34.61 |
+| Warm decode tok/s per stream | 21.80 | 22.80 | 15.33 |
+| Cold TTFT | 3,709 ms | 3,628 ms | 11,605 ms |
+| Warm TTFT | 244 ms | 244 ms | 1,503 ms |
+| Cold p95 SSE gap | 131.81 ms | 127.87 ms | 154.45 ms |
+| Warm p95 SSE gap | 131.78 ms | 128.56 ms | 1,189.33 ms |
+
+Cold decode, aggregate throughput, and both p95 SSE gaps improved
+in all four pairs. The candidate beat vLLM on all seven means and
+two of the four individual cold-decode comparisons. It used 46–47
+interleaved rounds per replay. Median active SM clocks ranged from
+2,405 to 2,411 MHz across both arms.
+
+Both real-weight fixtures matched 8,939,520 verifier logits and
+993,280 continuation logits bit for bit. The median of six captured
+passes per fixture fell from 100.48 to 97.80 ms. The same-binary
+Nsight pair matched another 12 completions. Across 19 control and
+20 interleaved four-request rounds, summed attention-tile kernel
+time fell from 10.56 to 8.20 ms. Median elapsed round time fell
+from 130.36 to 127.24 ms. The graph used 32 attention-tile launches
+instead of 128, with 80 registers per thread instead of 90. Both
+reported 48,320 shared bytes per block and zero local bytes.
+Active warps, hardware stalls, and achieved DRAM bandwidth were
+outside the measurement.
+
+Fixture receipts are `cycle-20261204-030058.json` and `030111`.
+Controlled replays span `030143` through `030449`. Profile and
+export receipts span `030516` through `030615`.
+
+The simultaneous-start sweep matched another 78 native completions
+at one, four, and eight clients with 9,122- and 18,207-token initial
+prompts. The trial led pinned vLLM on all 42 comparisons and pinned
+llama.cpp on all 14 available short-prompt comparisons. Both
+providers returned different completions from the native arms.
+Four-client short cold decode reached 35.17 tok/s per stream,
+versus 34.60 for the native control and 34.88 for vLLM. Four-client
+long aggregate throughput reached 50.75 tok/s, versus 48.83 for
+the native control and 19.92 for vLLM. Four-client short and long
+sweeps used 47 and 43 interleaved rounds. The one- and eight-client
+cases used zero. Long eight-client warm p95 SSE gap rose from
+242.39 to 292.47 ms against the native control, with neither arm
+using the new graph. The pinned vLLM figure was 1,054.72 ms.
+
+The matrix receipts are `cycle-20261204-031215.json`, `031308`,
+`031402`, and `031511`. The cache model passed 397 states and
+caught the stale-alias mutation. Its CUDA conformance test checked
+actual page-table entries after source and destination reuse.
+All 28 ordinary Rust unit tests passed. The formal, unit, and CUDA
+conformance receipts are `031757`, `031759`, and `031830`.
+
+The final source was rebuilt as executable SHA-256 prefix `87c72e3d`.
+It repeated the real-weight fixture, matched another 12 native
+completions on the controlled client-2 pair, and used 47 interleaved
+rounds. The pair measured 72.11 versus 71.45 aggregate tok/s and
+33.85 versus 33.94 cold decode tok/s per stream. Clippy reported
+the existing warnings with warnings capped. Final lint, build,
+fixture, and replay receipts span `031844` through `031955`.
+The path remains opt-in. The runner, patches, raw replay data, and
+trace exports are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/shared-verifier-port/`.
+
 ## 2026-12-04 Explicit upload of pre-captured verifier graphs
 
 The trial added `cudaGraphUpload` for the 15 prepared DFlash2

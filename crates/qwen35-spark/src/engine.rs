@@ -218,6 +218,8 @@ pub struct EngineMetrics {
     pub dflash2_tree_rounds: AtomicU64,
     /// Speculative rounds served by a graph captured during worker startup.
     pub dflash2_precaptured_rounds: AtomicU64,
+    /// Successful rounds using shared interleaved KV verification.
+    pub dflash2_interleaved_rounds: AtomicU64,
 }
 
 #[derive(Debug)]

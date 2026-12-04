@@ -270,6 +270,27 @@ fn four_shared_forks_match_independent_causal_verification() -> Result<()> {
     check_shared_forks(&[2, 0, 5, 3])
 }
 
+fn shared_fixture_batch(
+    model: &Qwen38Decode,
+    batch: &AttentionBatch,
+    slots: &[usize],
+) -> Result<AttentionBatch> {
+    let context_pages = CONTEXT_LENGTH.div_ceil(PAGE_TOKENS);
+    let pages: Vec<Vec<_>> = (0..SLOTS)
+        .map(|slot| (slot * context_pages + 1..=(slot + 1) * context_pages).collect())
+        .collect();
+    let rows: Vec<_> = pages.iter().map(|pages| AttentionRow {
+        pages, shared_prefix_pages: 0, length: 1,
+    }).collect();
+    let stream = model.stream();
+    let mut shared = AttentionBatch::upload(&rows, model.pages, model.positions, stream)?;
+    shared.interleaved_verification = true;
+    for &slot in slots.iter().filter(|&&slot| slot != 0) {
+        shared.mirror_prefix_pages(batch, slot, 0, SAVED_PREFIX / PAGE_TOKENS, stream)?;
+    }
+    Ok(shared)
+}
+
 fn check_shared_forks(slots: &[usize]) -> Result<()> {
     let requests = slots.len();
     let rows = requests * WIDTH;
@@ -286,6 +307,11 @@ fn check_shared_forks(slots: &[usize]) -> Result<()> {
         .context("missing long Qwen verifier input")?;
     let (mut model, batch) = full_context_verifier()?;
     let saved = seed(&mut model, &batch, &case.tokens)?;
+    let shared_verifier = (requests == 4
+        && std::env::var_os("QWEN38_TRIAL_SHARED_VERIFIER").is_some_and(|flag| flag == "1"))
+        .then(|| shared_fixture_batch(&model, &batch, slots))
+        .transpose()?;
+    let verify_batch = shared_verifier.as_ref().unwrap_or(&batch);
     let mut packed = model.verification_scratch(SLOTS * WIDTH)?;
     let mut reference_scratch = model.verification_scratch(WIDTH)?;
     let mut expected = Vec::new();
@@ -322,7 +348,7 @@ fn check_shared_forks(slots: &[usize]) -> Result<()> {
         model.restore_prefix(slot, &saved)?;
         packed_ids.extend(main);
         packed_ids.extend(fork);
-        chunks.push(AttentionChunk::new(&batch, slot, prefix, WIDTH)?);
+        chunks.push(AttentionChunk::new(verify_batch, slot, prefix, WIDTH)?);
     }
     let layout = VerificationLayout::new(&chunks)?.with_forks(PRIMARY, FORK)?;
     stage_fork_inputs(&model, &layout, &chunks, &mut packed, &packed_ids, SHARED)?;
@@ -356,7 +382,7 @@ fn check_shared_forks(slots: &[usize]) -> Result<()> {
     let receipt = json!({"queries": rows, "slots": slots, "shared_rows": &SHARED[..requests],
         "committed_ancestors": &COMMITTED_ANCESTORS[..requests], "retained_rows": &RETAINED[..requests],
         "matched_logits": actual.len(), "matched_continuations": requests * VOCAB_SIZE,
-        "graph_ms": times});
+        "interleaved": layout.uses_interleaving(), "graph_ms": times});
     if let Some(path) = std::env::var_os("QWEN38_FORK_RECEIPT") {
         fs::write(path, serde_json::to_vec_pretty(&receipt)?)?;
     }

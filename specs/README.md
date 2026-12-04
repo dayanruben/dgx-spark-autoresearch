@@ -25,6 +25,7 @@ just test-conform
 | --- | --- | --- | --- |
 | `Qwen35MtpScheduler.tla` | `crates/qwen35-spark/src/engine.rs` (`run_scheduler_loop`, `decode_step_mtp_single`, `decode_step_mtp_batch`, `save_snapshot_from_slot`) | `PosWithinContext`, `SyncedImpliesExactMtpPos`, clean admit, snapshot restore, `B=1` MTP accept/rollback, `B>=2` batched desync invalidation (13,311 states, depth 17) | `Qwen35MtpSchedulerBrokenStaleSync.cfg` (exit 12: stale `mtp_synced=TRUE` after `B>=2` step), `Qwen35MtpSchedulerBrokenRollback.cfg` (exit 12: stale `mtp_pos` after rollback) |
 | `Qwen38Scheduler.tla` | `crates/qwen35-spark/src/nvfp4_server.rs` | Bounded speculative commits, exact prefix identity, and compatible prompt-checkpoint restoration | `Qwen38SchedulerBrokenPrefix.cfg`, `Qwen38SchedulerBrokenDraft.cfg`, `Qwen38SchedulerBrokenCheckpoint.cfg` |
+| `Qwen38SharedKv.tla` | `crates/qwen35-spark/src/nvfp4_server.rs` | Shared verifier reads match the private prefix across imports and slot reuse | `Qwen38SharedKvBroken.cfg` |
 | `Gb300Engine.tla` | `crates/ds-cuda/src/lib.rs` (`UvaAtsBuf::bind_range_node0`), `crates/ds-engine/src/model/` (`forward_real_prefill_large`, `flush_async_prefill`) | `NoHbmExhaustion`, `NoColdStageOverwrite`, `NoAsyncPrefillDecodeRace`, `NoEngramSpinDeadlock`, deadlock-freedom (29,120 states at 3 slots × 3 layers), plus liveness | `Gb300EngineDeadlock.cfg` (exit 11 deadlock: ATS overflow draining Node 1 HBM3e), `Gb300EngineCurrent.cfg` (exit 12: cross-layer `bi=0` cold-stage bank clobber) |
 | `SchedulerLane.tla` | `crates/ds-engine/src/lane.rs`, `crates/ds-engine/src/scheduler.rs`, `crates/ds-engine/src/kv_block.rs` | `KvAccountingExact`, `NoDecodeStarvation`, `DsparkSyncSoundness`, `CleanIdleSlots`, deadlock-freedom | `SchedulerLaneBroken.cfg` (exit 12: KV reservation leak on abort) |
 | `ResponsesSse.tla` | `crates/ds-server/src/sse_fsm.rs`, `crates/ds-server/src/lib.rs` (`stream_responses_sse`) | `SingleOpenItem`, `NoEmitAfterTerminal`, `AllItemsClosedOnTerminal`, `IndexAccounting`, exact wire `seqNum`, deadlock-freedom | `ResponsesSseBroken.cfg` (exit 12: legacy dual-open reasoning + message item bug) |
@@ -48,7 +49,7 @@ The Rust trace-conformance tests in `just test-conform` check emitted JSONL trac
 directly against the corresponding spec using `everystate conform`.
 
 - `qwen35-spark`: `engine::tests::everystate_conform_qwen35_mtp_scheduler_trace` → `specs/Qwen35MtpScheduler.tla`
-- `qwen35-spark`: `nvfp4_server::tests` exercises coarse sharing, same-shape checkpoint import, compatible local restore, and coarse fallback against `specs/Qwen38Scheduler.tla`.
+- `qwen35-spark`: `nvfp4_server::tests` exercises coarse sharing, same-shape checkpoint import, compatible local restore, and coarse fallback against `specs/Qwen38Scheduler.tla`. The fixed-GB10 test `everystate_conform_shared_kv_reuse` checks real CUDA page tables and the shared-KV trace.
 - `ds-frontend`: `template::tests::everystate_conform_prefix_cache_thinking_trace` → `specs/PrefixCacheThinking.tla`
 - `ds-frontend`: `parser::tests::everystate_conform_dsml_parser_trace` → `specs/DsmlParser.tla`
 - `ds-engine`: `model::tests::everystate_conform_engine_protocol_trace` → `specs/Gb300Engine.tla`

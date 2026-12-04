@@ -344,7 +344,8 @@ __device__ __forceinline__ uint2 load_matrix_pair(const void* ptr, bool transpos
     return r;
 }
 
-template <int Heads, bool Split, bool Overlap, bool Paired = false, bool Tree = false>
+template <int Heads, bool Split, bool Overlap, bool Paired = false,
+          bool Tree = false, int RequestRows = 0>
 __global__ void attention_tile_kernel(const BF* __restrict__ q,
                                      const BF* __restrict__ gate,
                                      const uint8_t* __restrict__ cache,
@@ -352,16 +353,30 @@ __global__ void attention_tile_kernel(const BF* __restrict__ q,
                                      const int32_t* __restrict__ lengths,
                                      BF* __restrict__ output,
                                      BF* __restrict__ debug_out,
-                                     float* __restrict__ partials, int rows) {
+                                     float* __restrict__ partials, int rows, uint32_t slot_order) {
     constexpr int QueryRows = Paired ? 2 : 1;
     static_assert(!Paired || (Split && Heads == GROUP));
-    const int first_row = blockIdx.y * QueryRows;
-    const int final_row = min(first_row + QueryRows - 1, rows - 1);
+    constexpr int PackedRows = 9;
+    int first_row = blockIdx.y * QueryRows;
+    int last = rows - 1;
+    int table_row = first_row;
+    int packed_offset = 0;
+    if constexpr (RequestRows != 0) {
+        static_assert(Split && Paired && RequestRows <= PackedRows);
+        const int requests = rows / RequestRows;
+        const int request = blockIdx.y % requests;
+        first_row = request * RequestRows + (blockIdx.y / requests) * QueryRows;
+        last = (request + 1) * RequestRows - 1;
+        table_row = (slot_order >> (4 * request)) & 15u;
+        packed_offset = request * (PackedRows - RequestRows);
+    }
+    const int final_row = min(first_row + QueryRows - 1, last);
     const int first_q = blockIdx.x * Heads;
     const int kv_head = first_q / GROUP;
     const int threads = blockDim.x, t = threadIdx.x, warp = t / WARP, lane = t % WARP;
     const int group = lane / 4, p = (lane & 3) * 2;
-    const int seq = Paired ? max(lengths[first_row], lengths[final_row]) : lengths[first_row];
+    const int first_length = lengths[first_row + packed_offset];
+    const int seq = Paired ? max(first_length, lengths[final_row + packed_offset]) : first_length;
     const int chunks = (seq + TILE - 1) / TILE;
     const int nb_splits = gridDim.z;
     if constexpr (Tree) {
@@ -378,10 +393,10 @@ __global__ void attention_tile_kernel(const BF* __restrict__ q,
         if (has_tree == Paired) return;
     }
     const int first_tile = 4 * blockIdx.z;
-    const size_t qoff = (static_cast<size_t>(first_row) * QH + first_q) * D;
+    const size_t qoff = (static_cast<size_t>(first_row + packed_offset) * QH + first_q) * D;
     const BF* q_start = q + qoff;
     const BF* gates = gate + qoff;
-    const int32_t* table = pages + static_cast<size_t>(first_row) * page_stride;
+    const int32_t* table = pages + static_cast<size_t>(table_row) * page_stride;
 
     constexpr int ScoreHeads = Paired ? Heads : 8;
     __shared__ float scores[QueryRows][ScoreHeads][TILE];
@@ -399,7 +414,7 @@ __global__ void attention_tile_kernel(const BF* __restrict__ q,
     #pragma unroll
     for (int i = 0; i < QueryRows; ++i) {
         const int token = min(first_row + i, final_row);
-        query_lengths[i] = lengths[token];
+        query_lengths[i] = lengths[token + packed_offset];
         const auto* group_query = q_start + (token - first_row) * QH * D;
         for (int g = t; g < 8 * q_grains; g += threads) {
             const int head = g / q_grains;
@@ -858,6 +873,7 @@ __global__ void combine(const float* __restrict__ partials, const int* position,
 }
 }  // namespace draft
 
+template<int RequestRows = 0>
 __global__ void join_splits(const float* __restrict__ partials, int splits,
                             const BF* __restrict__ gate, BF* __restrict__ output,
                             BF* __restrict__ debug_out) {
@@ -876,7 +892,13 @@ __global__ void join_splits(const float* __restrict__ partials, int splits,
         }
     }
     const BF result = bf(value * __frcp_rn(sum));
-    const int index = q * D + d;
+    int output_head = q;
+    if constexpr (RequestRows != 0) {
+        constexpr int PackedRows = 9;
+        const int request = q / (QH * RequestRows);
+        output_head += request * (PackedRows - RequestRows) * QH;
+    }
+    const int index = output_head * D + d;
     if (debug_out) debug_out[index] = result;
     output[index] = __hmul(result, gate[index]);
 }
@@ -1044,30 +1066,68 @@ extern "C" int qwen38_paged_attention(const void* q, const void* gate, const voi
             // to hide tile loads even when the active KV exceeds L2.
             if (overlap || rows >= 7) {
                 attention_tile_kernel<GROUP, true, true, true><<<paired_grid, THREADS, 0, st>>>(
-                    qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
+                    qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows, 0);
             } else {
                 attention_tile_kernel<GROUP, true, false, true><<<paired_grid, THREADS, 0, st>>>(
-                    qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
+                    qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows, 0);
             }
         } else if (overlap) {
             attention_tile_kernel<GROUP, true, true><<<grid, THREADS, 0, st>>>(
-                qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
+                qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows, 0);
         } else {
             attention_tile_kernel<GROUP, true, false><<<grid, THREADS, 0, st>>>(
-                qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
+                qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows, 0);
         }
         const int err = cudaGetLastError();
         if (err != cudaSuccess) return err;
-        join_splits<<<rows * QH, D, 0, st>>>(partials, splits, gg, oo, dbg);
+        join_splits<><<<rows * QH, D, 0, st>>>(partials, splits, gg, oo, dbg);
     } else if (sequences == 1 && context <= 128) {
         attention_tile_kernel<1, false, true><<<dim3(QH, rows), THREADS, 0, st>>>(
-            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
+            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows, 0);
     } else if (overlap) {
         attention_tile_kernel<GROUP, false, true><<<dim3(KVH, rows), THREADS, 0, st>>>(
-            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
+            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows, 0);
     } else {
         attention_tile_kernel<GROUP, false, false><<<dim3(KVH, rows), THREADS, 0, st>>>(
-            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows);
+            qq, gg, cc, pages, page_stride, lengths, oo, dbg, partials, rows, 0);
+    }
+    return cudaGetLastError();
+}
+
+extern "C" int qwen38_grouped_verifier_attention(
+    const void* q, const void* gate, const void* kv, const int32_t* tables, int stride,
+    const int32_t* lengths, void* output, float* partials, int requests, int width,
+    int context, uint32_t slot_order, void* stream) {
+    if ((width != 7 && width != 2) || requests < 2 || requests > 6 ||
+        stride < 1 || stride > MAX_CONTEXT / PAGE ||
+        context < 1 || context > MAX_CONTEXT) return cudaErrorInvalidValue;
+
+    const int rows = requests * width;
+    const int splits = min(MAX_SPLITS, (context + 255) / 256);
+    if (splits <= 1) return cudaErrorInvalidValue;
+    const auto st = static_cast<cudaStream_t>(stream);
+    const auto* qq = static_cast<const BF*>(q);
+    const auto* gg = static_cast<const BF*>(gate);
+    const auto* cc = static_cast<const uint8_t*>(kv);
+    auto* out = static_cast<BF*>(output);
+    const dim3 grid(KVH, requests * ((width + 1) / 2), splits);
+    if (width == 7) {
+        attention_tile_kernel<GROUP, true, true, true, false, 7><<<grid, THREADS, 0, st>>>(
+            qq, gg, cc, tables, stride, lengths, out, nullptr, partials, rows, slot_order);
+        const auto launched = cudaGetLastError();
+        if (launched != cudaSuccess) return launched;
+        join_splits<7><<<rows * QH, D, 0, st>>>(partials, splits, gg, out, nullptr);
+    } else {
+        if (context <= L2_BYTES / (KVH * 2 * D)) {
+            attention_tile_kernel<GROUP, true, true, true, false, 2><<<grid, THREADS, 0, st>>>(
+                qq, gg, cc, tables, stride, lengths, out, nullptr, partials, rows, slot_order);
+        } else {
+            attention_tile_kernel<GROUP, true, false, true, false, 2><<<grid, THREADS, 0, st>>>(
+                qq, gg, cc, tables, stride, lengths, out, nullptr, partials, rows, slot_order);
+        }
+        const auto launched = cudaGetLastError();
+        if (launched != cudaSuccess) return launched;
+        join_splits<2><<<rows * QH, D, 0, st>>>(partials, splits, gg, out, nullptr);
     }
     return cudaGetLastError();
 }
@@ -1624,15 +1684,15 @@ extern "C" int qwen38_tree_attention(
 
     attention_tile_kernel<GROUP, true, true, true, true>
         <<<dim3(KVH, (rows + 1) / 2, splits), THREADS, 0, s>>>(
-            q, gate, cache, tree_table, stride, lengths, output, nullptr, partials, rows);
+            q, gate, cache, tree_table, stride, lengths, output, nullptr, partials, rows, 0);
     const auto shared = cudaGetLastError();
     if (shared != cudaSuccess) return shared;
     attention_tile_kernel<GROUP, true, false, false, true>
         <<<dim3(KVH, rows, splits), THREADS, 0, s>>>(
-            q, gate, cache, tree_table, stride, lengths, output, nullptr, partials, rows);
+            q, gate, cache, tree_table, stride, lengths, output, nullptr, partials, rows, 0);
     const auto private_tail = cudaGetLastError();
     if (private_tail != cudaSuccess) return private_tail;
-    join_splits<<<rows * QH, D, 0, s>>>(partials, splits, gate, output, nullptr);
+    join_splits<><<<rows * QH, D, 0, s>>>(partials, splits, gate, output, nullptr);
     return cudaGetLastError();
 }
 

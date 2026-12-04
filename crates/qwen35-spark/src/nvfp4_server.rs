@@ -566,12 +566,84 @@ struct DecodeGraph {
     _slots: GdnSlotMap,
 }
 
+#[derive(Clone, Copy)]
+struct MirroredPrefix {
+    source: usize,
+    end: usize,
+}
+
+struct SharedVerifier {
+    batch: AttentionBatch,
+    prefixes: [Option<MirroredPrefix>; QWEN38_MAX_SLOTS],
+}
+
+impl SharedVerifier {
+    fn use_interleaving(&self, slots: &[usize], lengths: &[usize]) -> bool {
+        if slots.len() != 4 {
+            return false;
+        }
+        let common_minimum = lengths.iter().copied().min().unwrap_or(0) / 2;
+        let mut readers = [0; QWEN38_MAX_SLOTS];
+        for &slot in slots {
+            if let Some(prefix) = self.prefixes[slot]
+                && prefix.end >= common_minimum
+            {
+                readers[prefix.source] += 1;
+            }
+        }
+        readers.iter().enumerate().any(|(source, &count)| {
+            count + usize::from(slots.contains(&source)) > slots.len() / 2
+        })
+    }
+
+    fn invalidate_writes(
+        &mut self,
+        private: &AttentionBatch,
+        slot: usize,
+        start: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        for (destination, prefix) in self.prefixes.iter_mut().enumerate() {
+            if let Some(saved) = *prefix
+                && start < saved.end
+                && (destination == slot || saved.source == slot)
+            {
+                self.batch.mirror_prefix_pages(private, destination, destination, saved.end / PAGE_TOKENS, stream)?;
+                *prefix = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn mirror_import(
+        &mut self,
+        private: &AttentionBatch,
+        destination: usize,
+        source: usize,
+        start: usize,
+        end: usize,
+        stream: &Q35Stream,
+    ) -> Result<()> {
+        let continues_copy = match self.prefixes[destination] {
+            Some(saved) => saved.source == source && saved.end == start,
+            None => start == 0,
+        };
+        if !continues_copy {
+            return Ok(());
+        }
+        self.batch.mirror_prefix_pages(private, destination, source, end / PAGE_TOKENS, stream)?;
+        self.prefixes[destination] = Some(MirroredPrefix { source, end });
+        Ok(())
+    }
+}
+
 struct Worker {
     // Drop the graphs before releasing the allocations they reference.
     graphs: HashMap<u16, DecodeGraph>,
     speculation: Option<Qwen38Speculation>,
     model: Qwen38Decode,
     prefill: AttentionBatch,
+    shared_verifier: Option<SharedVerifier>,
     scratch: Qwen38PromptScratch,
     grouped_prompt: Option<GroupedPromptScratch>,
     snapshots: Qwen38PrefixState,
@@ -645,10 +717,31 @@ impl Worker {
             DecodeMode::Packed => None,
             DecodeMode::Speculative { .. } => Some(Qwen38Speculation::load(&model, count)?),
         };
+        let shared_verifier = if speculation.is_some()
+            && count >= 4
+            && std::env::var_os("QWEN38_TRIAL_SHARED_VERIFIER").is_some_and(|flag| flag == "1")
+        {
+            let mut batch = AttentionBatch::upload(
+                &pages.iter().map(|pages| page_row(pages)).collect::<Vec<_>>(),
+                arena_pages,
+                CONTEXT_LENGTH,
+                model.stream(),
+            )?;
+            batch.interleaved_verification = true;
+            Some(SharedVerifier {
+                batch,
+                prefixes: [None; QWEN38_MAX_SLOTS],
+            })
+        } else {
+            None
+        };
         if std::env::var_os("QWEN38_EXPERIMENT_PRECAPTURE").is_some_and(|value| value == "1")
             && let Some(draft) = &mut speculation
         {
             draft.prepare_startup_graphs(&mut model, &prefill)?;
+            if let Some(shared) = &shared_verifier {
+                draft.prepare_startup_graphs(&mut model, &shared.batch)?;
+            }
         }
         let draft_bytes = speculation
             .as_ref()
@@ -665,6 +758,7 @@ impl Worker {
             speculation,
             model,
             prefill,
+            shared_verifier,
             scratch,
             grouped_prompt,
             snapshots,
@@ -741,6 +835,11 @@ impl Worker {
                 continue;
             }
             let position = self.slots[slot].start(request);
+            // A newly admitted job may overwrite an older slot's cached KV.
+            // Restore all affected read mappings before any such writes.
+            if let Some(shared) = &mut self.shared_verifier {
+                shared.invalidate_writes(&self.prefill, slot, position, self.model.stream())?;
+            }
             let prompt_snapshot =
                 position != 0 && self.slots[slot].checkpoint.tokens.len() == position;
             if position == 0 {
@@ -1033,6 +1132,11 @@ impl Worker {
         };
         self.model
             .copy_prompt_prefix(import.slot, index, job.position..import.end, state)?;
+        // Actual E4M3 bytes were copied from the source's private arena.
+        // Keep the writable layout private and remap only the verifier's reads.
+        if let Some(shared) = &mut self.shared_verifier {
+            shared.mirror_import(&self.prefill, index, import.slot, job.position, import.end, self.model.stream())?;
+        }
         if let Some(draft) = &mut self.speculation {
             let prefix = match import.state {
                 PrefixState::Live => DraftPrefix::Live(import.slot),
@@ -1159,12 +1263,17 @@ impl Worker {
             .speculation
             .as_mut()
             .context("missing speculative workspace")?;
+        let batch = self
+            .shared_verifier
+            .as_ref()
+            .filter(|shared| !tree && draft.four_request_burst() && shared.use_interleaving(indices, lengths))
+            .map_or(&self.prefill, |shared| &shared.batch);
         let width = if tree {
             crate::attention::TREE_NODES
         } else {
             VERIFICATION_WIDTH
         };
-        let chunks = verification_chunks(&self.prefill, indices, lengths, width)?;
+        let chunks = verification_chunks(batch, indices, lengths, width)?;
         let scores = if tree {
             draft.score_tree(&mut self.model, &chunks, anchors[0])?
         } else {
@@ -1193,6 +1302,9 @@ impl Worker {
             metrics.dflash2_tree_rounds.fetch_add(1, Ordering::Relaxed);
         } else {
             draft.commit(&mut self.model, &chunks, &committed[..chunks.len()])?;
+        }
+        if batch.interleaved_verification {
+            metrics.dflash2_interleaved_rounds.fetch_add(1, Ordering::Relaxed);
         }
         metrics.dflash2_precaptured_rounds.store(draft.startup_replays, Ordering::Relaxed);
         metrics.dflash2_batches[chunks.len() - 1].fetch_add(1, Ordering::Relaxed);
@@ -1698,7 +1810,78 @@ mod tests {
         check_conformance("checkpoints", &trace)
     }
 
+    #[test]
+    #[ignore = "requires the idle fixed GB10 and everystate"]
+    fn everystate_conform_shared_kv_reuse() -> Result<()> {
+        let _device = crate::cuda::Q35Device::init()?;
+        let stream = Q35Stream::new()?;
+        let mut position = [0, 0];
+        let mut words = [[0, 0], [0, 0]];
+        let rows = [page_row(&[1, 2, 3]), page_row(&[4, 5, 6])];
+        let private = AttentionBatch::upload(&rows, 7, 3 * PAGE_TOKENS, &stream)?;
+        let mut shared = SharedVerifier {
+            batch: AttentionBatch::upload(&rows, 7, 3 * PAGE_TOKENS, &stream)?,
+            prefixes: [None; QWEN38_MAX_SLOTS],
+        };
+        let step = |shared: &SharedVerifier, position, words| {
+            let aliases = shared.prefixes[..2].iter().map(|entry| {
+                entry.map_or_else(|| json!({"source": 0, "end": 0}), |alias| {
+                    json!({"source": alias.source + 1, "end": alias.end / PAGE_TOKENS})
+                })
+            }).collect::<Vec<_>>();
+            json!({"state": {"cache": {"position": position, "words": words, "aliases": aliases}}})
+        };
+        let mut trace = vec![step(&shared, position, words)];
+        words[0][0] = 1;
+        position[0] = 1;
+        trace.push(step(&shared, position, words));
+        shared.mirror_import(&private, 1, 0, 0, PAGE_TOKENS, &stream)?;
+        words[1][0] = words[0][0];
+        position[1] = 1;
+        trace.push(step(&shared, position, words));
+        ensure!(shared.batch.read_test_pages(&stream)? == [1, 2, 3, 1, 5, 6]);
+
+        words[0][1] = 1;
+        position[0] = 2;
+        trace.push(step(&shared, position, words));
+        shared.mirror_import(&private, 1, 0, PAGE_TOKENS, 2 * PAGE_TOKENS, &stream)?;
+        words[1][1] = words[0][1];
+        position[1] = 2;
+        trace.push(step(&shared, position, words));
+        ensure!(shared.batch.read_test_pages(&stream)? == [1, 2, 3, 1, 2, 6]);
+
+        shared.invalidate_writes(&private, 0, PAGE_TOKENS, &stream)?;
+        position[0] = 1;
+        trace.push(step(&shared, position, words));
+        ensure!(shared.batch.read_test_pages(&stream)? == [1, 2, 3, 4, 5, 6]);
+        words[0][1] = 2;
+        position[0] = 2;
+        trace.push(step(&shared, position, words));
+
+        shared.invalidate_writes(&private, 1, 0, &stream)?;
+        position[1] = 0;
+        trace.push(step(&shared, position, words));
+        shared.mirror_import(&private, 1, 0, 0, 2 * PAGE_TOKENS, &stream)?;
+        words[1] = words[0];
+        position[1] = 2;
+        trace.push(step(&shared, position, words));
+        ensure!(shared.batch.read_test_pages(&stream)? == [1, 2, 3, 1, 2, 6]);
+        shared.invalidate_writes(&private, 1, PAGE_TOKENS, &stream)?;
+        position[1] = 1;
+        trace.push(step(&shared, position, words));
+        ensure!(shared.batch.read_test_pages(&stream)? == [1, 2, 3, 4, 5, 6]);
+        words[1][1] = 1;
+        position[1] = 2;
+        trace.push(step(&shared, position, words));
+
+        check_trace("shared-kv", "Qwen38SharedKv", "Qwen38SharedKv", &trace)
+    }
+
     fn check_conformance(name: &str, trace: &[Value]) -> Result<()> {
+        check_trace(name, "Qwen38SchedulerConform", "Qwen38Scheduler", trace)
+    }
+
+    fn check_trace(name: &str, cfg: &str, spec: &str, trace: &[Value]) -> Result<()> {
         if Command::new("everystate")
             .arg("--version")
             .output()
@@ -1715,12 +1898,9 @@ mod tests {
         drop(writer);
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let output = Command::new("everystate")
-            .args([
-                "conform",
-                "-config",
-                "specs/Qwen38SchedulerConform.cfg",
-                "specs/Qwen38Scheduler.tla",
-            ])
+            .args(["conform", "-config"])
+            .arg(format!("specs/{cfg}.cfg"))
+            .arg(format!("specs/{spec}.tla"))
             .arg(&file)
             .current_dir(root)
             .output()?;
