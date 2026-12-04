@@ -1,5 +1,86 @@
 # DGX Spark validation and comparison
 
+## 2026-12-04 Tiled DFlash2 with verifier fusions and graph pre-capture
+
+The archived first-wave engine based on `3687b44` was rebuilt with the
+signed DFlash2 context changes through `a67bc09`. The combined source
+patch SHA-256 begins `bd6b61da` and the release executable SHA-256 begins
+`efe5e350`. Both arms ran the same executable with grouped prefill before
+the first decode, guarded graph pre-capture, the fused NVFP4 gate/up
+epilogue, and the fused vocabulary reduction. The trial switched on
+the tiled DFlash2 context projection. The cache fixture matched
+461,373,440 E4M3 bytes, and all 48 paired native completions matched.
+
+The fixed GB10 served NVIDIA Qwen `dbb8f445` with DFlash2 `50307d4c`
+and six 262,144-position E4M3 slots. In the controlled comparison, four
+clients each ran three turns starting at 9,122 tokens and rotated the
+80 ms lead. Both providers used a 96-token cap, temperature zero, and
+seed 42. Pinned vLLM matched the request records and returned different
+completions.
+
+| First client | Cold decode tok/s per stream, control | Tiled trial | Pinned vLLM |
+| ---: | ---: | ---: | ---: |
+| 0 | 33.56 | 34.87 | 35.45 |
+| 1 | 33.52 | 34.37 | 32.50 |
+| 2 | 32.58 | 33.30 | 35.33 |
+| 3 | 33.80 | 34.45 | 35.16 |
+
+| Mean of four client orders | Control | Tiled trial | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 70.58 | 71.84 | 29.30 |
+| Cold decode tok/s per stream | 33.37 | 34.25 | 34.61 |
+| Warm decode tok/s per stream | 21.91 | 22.16 | 15.33 |
+| Cold TTFT | 3,623 ms | 3,616 ms | 11,605 ms |
+| Warm TTFT | 243 ms | 256 ms | 1,503 ms |
+| Cold p95 SSE gap | 133.05 ms | 129.71 ms | 154.45 ms |
+| Warm p95 SSE gap | 133.68 ms | 130.26 ms | 1,189.33 ms |
+
+Aggregate throughput, cold decode, and both p95 SSE gaps improved in
+all four pairs. Warm TTFT increased from 244 to 297 ms in the client-3
+pair. The separately traced trial matched 12 more native completions and
+recorded 19 complete consecutive four-request rounds. Median round
+time was 129.44 ms, of which the tiled projection took 1.26 ms.
+The tiled kernel used 78 registers and zero reported local bytes per
+thread, with 1,024 shared bytes per block. Hardware active warps,
+stalls, and DRAM bandwidth were unmeasured.
+
+The cache fixture is `cycle-20261204-020853.json`. The controlled
+replays span `020917` through `021222`, and the trace cycles are
+`021248` and `021318`. The source patch and raw replays are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/grouped-prefill/tiled-fusion-stack/`.
+
+### Wider coding matrix
+
+The same binary ran the standard simultaneous-start workload at one,
+four, and eight clients with initial prompts of 9,122 and 18,207 tokens.
+The short sweep ran the control first, and the long sweep ran the tiled
+trial first. Each workload had one replay per arm. All 78 native
+request records and completions matched.
+
+| Initial prompt and clients | Aggregate tok/s, control / trial / vLLM | Cold decode tok/s per stream, control / trial / vLLM |
+| --- | ---: | ---: |
+| 9,122 and 1 | 24.00 / 24.02 / 14.30 | 45.51 / 45.72 / 44.20 |
+| 9,122 and 4 | 70.78 / 71.43 / 27.67 | 33.81 / 34.30 / 34.88 |
+| 9,122 and 8 | 98.01 / 98.36 / 29.78 | 24.51 / 25.50 / 14.78 |
+| 18,207 and 1 | 16.84 / 16.88 / 10.81 | 45.42 / 45.59 / 43.05 |
+| 18,207 and 4 | 48.21 / 48.28 / 19.92 | 26.39 / 27.07 / 24.65 |
+| 18,207 and 8 | 68.69 / 70.53 / 29.72 | 22.11 / 22.02 / 14.40 |
+
+The combined trial led archived vLLM in 41 of 42 comparisons across
+aggregate throughput, cold and warm decode, cold and warm TTFT, and
+cold and warm p95 SSE gaps. The exception was cold decode with four
+short-prompt clients. It also led the archived llama.cpp reference in
+all 14 comparisons available for one and four short-prompt clients.
+Those provider runs matched request records and returned different
+completions. The eight-client warm SSE gap regressed from 152.22 to
+207.03 ms on the short workload and from 303.76 to 321.91 ms on the long
+workload versus the native control. One-client runs cannot invoke the
+four-request projection. The combined binary remains an experiment.
+
+Matrix cycle receipts are `cycle-20261204-021330.json`, `021423`,
+`021516`, and `021627`. `matrix-comparison.json` contains the full
+metric comparison.
+
 ## 2026-12-04 Tiling DFlash2 context projection weights
 
 `QWEN38_EXPERIMENT_TILED_CONTEXT_IN=1` selects a one-warp kernel for
