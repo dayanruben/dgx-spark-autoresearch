@@ -1,5 +1,85 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 Pre-capturing short-context DFlash2 verifier graphs
+
+Two archived four-client traces spent a combined 74.7 and
+75.0 ms capturing the two-, three-, and four-slot verifier
+graphs after the first client had started decoding.
+Subtracting overlap with all captures that the startup
+policy could prepare increases the measured cold medians
+from 32.32 to 32.87 tok/s and from 31.88 to 32.51 tok/s.
+These calculations hold request order, verification work,
+and GPU timings fixed. Removing all prefill and capture
+overlap in the same calculation gives 35.58 and 35.42
+tok/s, which estimates the opportunity in both phases.
+
+An isolated trial prepared the 15 nonempty subsets of the
+first four slots with the short-context fork geometry. Draft
+warm-up ran at position zero before any requests were admitted.
+Target graph nodes were captured ahead of service readiness,
+then ran with actual token positions and prompts
+during inference. Longer-context, tree, and other mask
+captures kept the lazy path. The same binary enabled the
+previously measured gate/up and vocabulary fusions in both arms.
+
+Both builds used NVIDIA Qwen `dbb8f445` and DFlash2 `50307d4c`
+with six 262,144-position E4M3 slots. Each main replay ran
+four streams of three coding turns with a 9,122-token first
+prompt, a 96-token output cap, temperature zero, and seed 42.
+The two replay pairs ran in opposite orders. All 24 native
+request and completion records matched. Active SM clocks
+had the same 2,405 MHz median in all four runs.
+
+| Short four-client metric | Lazy capture | Startup capture | Pinned vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate tok/s | 69.32 | 71.04 | 27.67 |
+| Cold decode tok/s per stream | 31.43 | 32.59 | 34.88 |
+| Warm decode tok/s per stream | 22.23 | 21.68 | 15.22 |
+| Cold TTFT | 3,920 ms | 3,889 ms | 13,248 ms |
+| Warm TTFT | 272 ms | 263 ms | 1,514 ms |
+| Cold SSE gap p95 | 131.26 ms | 131.36 ms | 158.40 ms |
+| Warm SSE gap p95 | 131.57 ms | 131.79 ms | 1,209.37 ms |
+
+Cold decode improved in both replay orders. The trial used
+59–60 verification rounds versus 61–62 for lazy capture,
+so the HTTP performance change also reflects scheduling and
+batch composition. Startup preparation took 325–334 ms.
+The total measured time in lazy captures fell from 162–163 ms
+to 7 ms per replay. Time to healthy service came from coarse
+polling. System memory samples included unrelated host activity.
+
+The wider short and long sweeps matched another 78 native
+completions at one, four, and eight clients. Long requests
+started at 18,207 tokens. The short sweep ran the control
+first. The long sweep ran startup capture first.
+
+| Prompt and clients | Aggregate tok/s, lazy / startup | Cold decode tok/s per stream, lazy / startup | Warm TTFT, lazy / startup |
+| --- | ---: | ---: | ---: |
+| 9,122 and 1 | 24.14 / 24.22 | 46.03 / 45.98 | 127 / 125 ms |
+| 9,122 and 4 | 68.15 / 69.93 | 31.59 / 31.75 | 294 / 297 ms |
+| 9,122 and 8 | 92.95 / 92.86 | 25.63 / 24.76 | 796 / 772 ms |
+| 18,207 and 1 | 16.97 / 16.99 | 45.88 / 46.31 | 149 / 148 ms |
+| 18,207 and 4 | 48.73 / 49.69 | 27.17 / 28.03 | 270 / 271 ms |
+| 18,207 and 8 | 69.47 / 68.58 | 21.95 / 22.61 | 1,115 / 1,501 ms |
+
+The wider startup arm led pinned vLLM in 40 of 42
+comparisons. Short four-client cold decode and long
+eight-client warm TTFT were the exceptions. Pinned vLLM
+replayed the matched requests and produced different
+completions from native. The short eight-client cold decode
+loss and the long eight-client warm TTFT increase kept
+startup pre-capture experimental.
+
+The timing reanalysis used `cycle-20261203-234351.json`.
+The binary build and standalone replays used
+`cycle-20261203-234326.json`, `cycle-20261203-234401.json`,
+`cycle-20261203-234430.json`, `cycle-20261203-234457.json`,
+and `cycle-20261203-234525.json`. The wider receipts were
+`cycle-20261203-234610.json`, `cycle-20261203-234706.json`,
+`cycle-20261203-234802.json`, and `cycle-20261203-234914.json`.
+The patch, comparison JSON, and run outputs are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/startup-graphs/`.
+
 ## 2026-12-03 DFlash2 confidence calibration and a second draft head
 
 The offline replay used 1,217 captured DFlash2 frames from eight
