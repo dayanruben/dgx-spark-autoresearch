@@ -1,5 +1,73 @@
 # DGX Spark validation and comparison
 
+## 2026-12-03 DFlash2 confidence calibration and a second draft head
+
+The offline replay used 1,217 captured DFlash2 frames from eight
+independent prompts, four short coding requests, and three long
+coding turns. Each tree kept 16 candidates per depth and nine
+target rows including the anchor. The additional features
+measured the leading score gap, entropy, agreement among prior
+rows, and next-depth candidate confidence. Eight combinations
+of features and ridge penalties used leave-one-prompt-out
+training on independent prompts. All short and long replays used
+fits from independent prompts only.
+
+| Replay policy | Independent rounds | Short rounds | Long rounds |
+| --- | ---: | ---: | ---: |
+| Standard fork | 170 | 87 | 53 |
+| Existing rank-aware tree | 159 | 83 | 50 |
+| Context model selected on independent rounds | 159 | 83 | 50 |
+| Lookahead model selected on independent log loss | 160 | 83 | 50 |
+| Existing rank-aware tree with early-commit oracle | 155 | 80 | 49 |
+
+The best fit by independent round count reduced mean per-trajectory
+short-prompt log loss from 0.685 to 0.679 and kept the same short
+round count. The early-commit oracle can shorten the already
+verified prefix with knowledge of future capture frames. Its
+80 short rounds bound this strategy for the fixed reference
+tree and captured frames.
+
+The pinned NVIDIA checkpoint
+`dbb8f445b3145f8a4c18ddc769f032d57d32867c` contains one
+multi-token prediction (MTP) layer with 15 BF16 tensors. The
+vLLM implementation separately normalizes the next token
+embedding and prior target hidden state, concatenates them,
+applies the MTP projection and full-attention decoder layer,
+then scores with the shared vocabulary head.
+[vLLM Qwen MTP implementation](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3_5_mtp.py)
+
+An oracle that concentrated the draft tree on the correct first
+token whenever present in the existing shortlist reduced the
+independent, short, and long totals to 146, 78, and 46 rounds.
+An oracle that intervened only when the top draft token was
+wrong reached 147, 80, and 47. Both policies use future tokens
+in the offline replay. The measurements describe the value of
+first-token information within the existing DFlash2 shortlist.
+
+The GB10 probe loaded the eight actual BF16 MTP matrices
+(849,346,560 bytes) read-only from the pinned checkpoint. It
+timed their BF16-input, FP32-accumulation, BF16-output cuBLAS
+projections in a captured graph. Median graph times were
+3.683, 3.700, and 3.712 ms for one, four, and eight rows across
+nine 16-launch samples each. The standalone timing graph used
+synthetic activations. It omits attention, normalization, cache
+maintenance, and vocabulary scoring. MTP token accuracy and
+serving throughput remain unmeasured.
+
+In a fixed-cost model using the prior 121.19 ms four-client
+verifier graph, the native short rate of 31.57 tok/s would need
+a 9.49% time reduction to reach vLLM's 34.88 tok/s. Replacing
+87 independent fork rounds with 78 oracle rounds permits
+about 1.16 ms of extra work per graph. Adding the measured
+3.70 ms for the projections alone gives a modeled 7.61%
+reduction. This model excludes admission and interleaving.
+An always-on secondary MTP pass was rejected for this gap.
+
+The offline and GPU cycles were `cycle-20261203-233636.json`,
+`cycle-20261203-233832.json`, `cycle-20261203-233930.json`,
+and `cycle-20261203-233932.json`. Full outputs are under
+`results/autoresearch-qwen38-resident-admission-20261203/shortlist-study/packed-verifier-stack/lookahead-calibration/`.
+
 ## 2026-12-03 Target FP8 weight traffic
 
 A read-only scan of NVIDIA Qwen `dbb8f445b3145f8a4c18ddc769f032d57d32867c`
